@@ -386,6 +386,9 @@ class CategoryService:
                     f"Невозможно удалить категорию: у неё есть {row['cnt']} связанных операций. "
                     "Используйте force=True для принудительного удаления."
                 )
+        else:
+            # Принудительное удаление: сначала удаляем операции, затем категорию
+            conn.execute("DELETE FROM transactions WHERE category_id = :id", {"id": category_id})
         
         conn.execute("DELETE FROM categories WHERE id = :id", {"id": category_id})
 
@@ -485,6 +488,7 @@ class TransactionService:
             - type: тип операции ("income"/"expense")
             - category_id: ID категории
             - search: подстрока для поиска в description и названии категории
+            - is_template: фильтр по шаблону (True/False)
         :return: Список операций
         """
         if filters is None:
@@ -512,11 +516,25 @@ class TransactionService:
             conditions.append("t.category_id = :category_id")
             params["category_id"] = filters["category_id"]
         
+        if "is_template" in filters and filters["is_template"] is not None:
+            conditions.append("t.is_template = :is_template")
+            params["is_template"] = 1 if filters["is_template"] else 0
+        
         if "search" in filters and filters["search"]:
-            search_term = f"%{filters['search']}%"
-            # Используем LOWER для регистронезависимого поиска (кириллица не работает с PRAGMA case_sensitive_like)
-            conditions.append("(LOWER(t.description) LIKE LOWER(:search) OR LOWER(c.name) LIKE LOWER(:search))")
-            params["search"] = search_term
+            search_term = filters["search"]
+            # Для поддержки кириллицы используем несколько паттернов с разным регистром,
+            # т.к. LOWER() не работает с русскими буквами в SQLite
+            conditions.append("""(
+                t.description LIKE :search_lower 
+                OR t.description LIKE :search_upper 
+                OR t.description LIKE :search_title
+                OR c.name LIKE :search_lower 
+                OR c.name LIKE :search_upper 
+                OR c.name LIKE :search_title
+            )""")
+            params["search_lower"] = f"%{search_term}%"
+            params["search_upper"] = f"%{search_term.upper()}%"
+            params["search_title"] = f"%{search_term.capitalize()}%"
         
         where_clause = ""
         if conditions:
