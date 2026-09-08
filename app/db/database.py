@@ -21,6 +21,7 @@ class Database:
             db_path: Путь к файлу базы данных. По умолчанию используется config.DB_PATH.
         """
         self.db_path = db_path or DB_PATH
+        self._row_factory = sqlite3.Row  # Для использования в сервисах
 
     def get_connection(self) -> sqlite3.Connection:
         """
@@ -29,7 +30,7 @@ class Database:
         Returns:
             sqlite3.Connection: Подключение к БД с включённой поддержкой внешних ключей.
         """
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), isolation_level=None)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.row_factory = sqlite3.Row
         return conn
