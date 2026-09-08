@@ -11,15 +11,18 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QMessageBox,
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFont
 
+from datetime import datetime
+
+from app.config import MAX_LOGIN_ATTEMPTS, LOGIN_TIMEOUT_SECONDS
 from app.db.database import Database
 from app.security.auth import SecurityModule
 
 
 class LoginDialog(QDialog):
-    """Диалоговое окно входа с вводом ПИН-кода."""
+    """Диалоговое окно входа с вводом ПИН-кода/пароля."""
 
     def __init__(self, db: Database = None, parent=None):
         super().__init__(parent)
@@ -31,9 +34,12 @@ class LoginDialog(QDialog):
         self.setFixedSize(350, 250)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
 
-        # Счётчик попыток входа
+        # Счётчик попыток входа и тайм-аут
         self.attempts = 0
-        self.max_attempts = 3
+        self.max_attempts = MAX_LOGIN_ATTEMPTS
+        self.lock_timer = QTimer(self)
+        self.lock_timer.setSingleShot(True)
+        self.lock_timer.timeout.connect(self._on_timeout_end)
 
         self._init_ui()
 
@@ -44,7 +50,7 @@ class LoginDialog(QDialog):
         layout.setContentsMargins(30, 30, 30, 30)
 
         # Заголовок
-        title_label = QLabel("Первый запуск! Создайте ПИН-код" if self.is_first_run else "Введите ПИН-код")
+        title_label = QLabel("Первый запуск! Создайте ПИН-код" if self.is_first_run else "Введите ПИН-код или пароль")
         title_label.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
         title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title_label)
@@ -56,24 +62,24 @@ class LoginDialog(QDialog):
         hint_label.setStyleSheet("color: #555; font-size: 11px;")
         layout.addWidget(hint_label)
 
-        # Поле ввода ПИН
+        # Поле ввода ПИН/пароля
         self.pin_input = QLineEdit()
-        self.pin_input.setPlaceholderText("Введите ПИН-код")
+        self.pin_input.setPlaceholderText("Введите ПИН-код или пароль")
         self.pin_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.pin_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.pin_input.setFont(QFont("Segoe UI", 18))
-        self.pin_input.setMaxLength(20)
+        self.pin_input.setMaxLength(64)
         self.pin_input.setMinimumHeight(40)
         layout.addWidget(self.pin_input)
 
         # Поле подтверждения (только при первом запуске)
         if self.is_first_run:
             self.confirm_input = QLineEdit()
-            self.confirm_input.setPlaceholderText("Подтвердите ПИН-код")
+            self.confirm_input.setPlaceholderText("Подтвердите ПИН-код или пароль")
             self.confirm_input.setEchoMode(QLineEdit.EchoMode.Password)
             self.confirm_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.confirm_input.setFont(QFont("Segoe UI", 18))
-            self.confirm_input.setMaxLength(20)
+            self.confirm_input.setMaxLength(64)
             self.confirm_input.setMinimumHeight(40)
             layout.addWidget(self.confirm_input)
 
@@ -141,100 +147,134 @@ class LoginDialog(QDialog):
         if self.is_first_run:
             self.confirm_input.returnPressed.connect(self._on_login)
 
+    def _handle_failed_attempt(self, message: str) -> None:
+        """Общая обработка неудачной попытки входа."""
+        self.attempts += 1
+        self.status_label.setText(f"{message} Попытка {self.attempts}/{self.max_attempts}.")
+
+        if self.attempts >= self.max_attempts:
+            # Запускаем тайм-аут согласно спецификации (30–60 секунд, у нас из config)
+            self._start_timeout()
+
+    def _start_timeout(self) -> None:
+        """Блокировка ввода на время тайм-аута."""
+        # Отключаем элементы ввода
+        self.pin_input.setEnabled(False)
+        if self.is_first_run:
+            self.confirm_input.setEnabled(False)
+        self.login_button.setEnabled(False)
+        if hasattr(self, "reset_button"):
+            self.reset_button.setEnabled(False)
+
+        self.status_label.setText(
+            f"Превышено количество попыток. Ввод заблокирован на {LOGIN_TIMEOUT_SECONDS} секунд."
+        )
+
+        # Запускаем таймер
+        self.lock_timer.start(int(LOGIN_TIMEOUT_SECONDS * 1000))
+
+    def _on_timeout_end(self) -> None:
+        """Разблокировка ввода после тайм-аута."""
+        self.attempts = 0
+        self.pin_input.setEnabled(True)
+        if self.is_first_run:
+            self.confirm_input.setEnabled(True)
+        self.login_button.setEnabled(True)
+        if hasattr(self, "reset_button"):
+            self.reset_button.setEnabled(True)
+        self.status_label.setText("Попробуйте снова.")
+        self.pin_input.clear()
+        if self.is_first_run:
+            self.confirm_input.clear()
+        self.pin_input.setFocus()
+
     def _on_login(self) -> None:
-        """Обработчик кнопки входа с реальной проверкой/созданием ПИН."""
+        """Обработчик кнопки входа с проверкой/созданием ПИН/пароля."""
+        # Если сейчас идёт тайм-аут — игнорируем попытки
+        if self.lock_timer.isActive():
+            return
+
         pin = self.pin_input.text().strip()
 
         if not pin:
-            self.status_label.setText("Введите ПИН-код")
+            self.status_label.setText("Введите ПИН-код или пароль")
             return
 
-        # Валидация ПИН (4-6 цифр или пароль 8+ символов)
+        # Валидация ПИН (4-6 цифр) или пароля (минимум 8 символов)
         is_valid_pin = pin.isdigit() and 4 <= len(pin) <= 6
         is_valid_password = len(pin) >= 8
         
         if not (is_valid_pin or is_valid_password):
-            self.attempts += 1
-            self.status_label.setText(f"Неверный формат. Попытка {self.attempts}/{self.max_attempts}")
-            
-            if self.attempts >= self.max_attempts:
-                QMessageBox.critical(
-                    self,
-                    "Превышено количество попыток",
-                    f"Вы превысили лимит попыток ({self.max_attempts}).\nПриложение будет закрыто."
-                )
-                self.reject()
+            self._handle_failed_attempt("Неверный формат.")
             return
 
         if self.is_first_run:
-            # Режим создания ПИН: нужно подтверждение
+            # Режим создания ПИН/пароля: нужно подтверждение
             confirm = self.confirm_input.text().strip()
             
             if pin != confirm:
-                self.status_label.setText("ПИН-коды не совпадают!")
+                self.status_label.setText("ПИН/пароль не совпадают!")
                 self.confirm_input.clear()
                 self.confirm_input.setFocus()
                 return
             
-            # Создаём ПИН через SecurityModule
+            # Создаём ПИН/пароль через SecurityModule
             try:
                 self.security.set_pin(pin)
                 self.accept()
             except Exception as e:
-                self.status_label.setText(f"Ошибка создания ПИН: {str(e)}")
+                self.status_label.setText(f"Ошибка создания ПИН/пароля: {str(e)}")
         else:
-            # Режим входа: проверка ПИН
+            # Режим входа: проверка ПИН/пароля
             try:
                 if self.security.verify_pin(pin):
                     self.accept()
                 else:
-                    self.attempts += 1
-                    self.status_label.setText(f"Неверный ПИН. Попытка {self.attempts}/{self.max_attempts}")
-                    
-                    if self.attempts >= self.max_attempts:
-                        QMessageBox.critical(
-                            self,
-                            "Превышено количество попыток",
-                            f"Вы превысили лимит попыток ({self.max_attempts}).\nПриложение будет закрыто."
-                        )
-                        self.reject()
+                    self._handle_failed_attempt("Неверный ПИН/пароль.")
             except Exception as e:
                 self.status_label.setText(f"Ошибка проверки: {str(e)}")
 
     def _on_reset(self) -> None:
-        """Обработчик кнопки сброса ПИН с реальным удалением БД."""
+        """Обработчик кнопки сброса ПИН с созданием новой пустой БД и переименованием старой."""
         reply = QMessageBox.question(
             self,
             "Сброс ПИН",
-            "ВНИМАНИЕ! Вы уверены?\n\nВсе данные будут БЕЗВОЗВРАТНО удалены!\nБудет создана новая пустая база данных.",
+            "ВНИМАНИЕ! Вы уверены?\n\nСброс ПИН-кода создаст новую пустую базу."
+            " Все текущие данные будут недоступны, но будут сохранены в резервной копии.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
         )
 
         if reply == QMessageBox.StandardButton.Yes:
-            # Закрываем БД и удаляем файл
             try:
-                self.db.close()
+                # Создаём бэкап перед любыми изменениями
+                from app.db.backup import BackupManager
+                backup_manager = BackupManager(self.db)
+                backup_manager.create_backup("before_pin_reset")
+
+                # Переименовываем текущую БД в *_old_<timestamp>.db
                 if self.db.db_path.exists():
-                    # Создаём бэкап перед удалением
-                    from app.db.backup import BackupManager
-                    backup_manager = BackupManager()
-                    backup_manager.create_backup("before_pin_reset")
-                    self.db.db_path.unlink()
-                
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    old_name = self.db.db_path.with_name(
+                        f"{self.db.db_path.stem}_old_{timestamp}.db"
+                    )
+                    self.db.db_path.rename(old_name)
+
                 # Пересоздаём БД с миграциями
                 from app.db.migrations import MigrationManager
                 db_new = Database()
                 db_new.ensure_dirs()
                 mm = MigrationManager(db_new)
                 mm.apply_all_migrations()
-                
+
                 # Сбрасываем флаг первого запуска
+                self.db = db_new
+                self.security = SecurityModule(self.db)
                 self.is_first_run = True
                 self.setWindowTitle("Казначей — Создание ПИН")
-                self.status_label.setText("База данных сброшена. Создайте новый ПИН.")
+                self.status_label.setText("База данных сброшена. Создайте новый ПИН/пароль.")
                 self.pin_input.clear()
-                if hasattr(self, 'confirm_input'):
+                if hasattr(self, "confirm_input"):
                     self.confirm_input.clear()
                 self.pin_input.setFocus()
                 
@@ -246,5 +286,5 @@ class LoginDialog(QDialog):
                 )
 
     def get_pin(self) -> str:
-        """Получение введённого ПИН-кода."""
+        """Получение введённого ПИН-кода/пароля."""
         return self.pin_input.text().strip()
