@@ -2,7 +2,6 @@
 Тесты для миграций базы данных.
 """
 
-import pytest
 from pathlib import Path
 
 from app.db.database import Database
@@ -12,20 +11,27 @@ from app.db.migrations import MigrationManager
 class TestMigrations:
     """Тесты для системы миграций."""
 
-    def test_apply_migration_001(self, temp_db_path):
-        """Тест применения миграции 001_init.sql на пустой БД."""
+    def test_apply_all_migrations_sets_version_and_db_version(self, temp_db_path):
+        """Применение всех миграций на пустой БД должно установить версию схемы и db_version."""
         db = Database(temp_db_path)
         db.ensure_dirs()
 
         migration_manager = MigrationManager(db)
         applied_count = migration_manager.apply_all_migrations()
 
-        # Должна примениться как минимум одна миграция
+        # Должна примениться как минимум одна миграция (001, 002, 003)
         assert applied_count >= 1
 
-        # Проверка текущей версии
+        # Проверка текущей версии схемы: после 001, 002, 003 должна быть как минимум 3
         current_version = migration_manager.get_current_version()
-        assert current_version >= 1
+        assert current_version >= 3
+
+        # Проверка того, что db_version обновлён в app_settings
+        rows = db.execute_query(
+            "SELECT value FROM app_settings WHERE key = 'db_version'"
+        )
+        assert len(rows) == 1
+        assert int(rows[0]["value"]) >= 3
 
     def test_schema_version_table_exists(self, migrated_db):
         """Тест наличия таблицы schema_version."""
@@ -96,7 +102,7 @@ class TestMigrations:
         assert len(pending) == 0
 
     def test_migration_transaction_rollback(self, temp_db_path):
-        """Тест отката миграции при ошибке (интеграционный)."""
+        """Базовый интеграционный тест: после применения миграций версия схемы установлена."""
         db = Database(temp_db_path)
         db.ensure_dirs()
 
@@ -104,6 +110,6 @@ class TestMigrations:
         migration_manager = MigrationManager(db)
         migration_manager.apply_all_migrations()
 
-        # Проверяем что версия установлена
+        # Проверяем, что версия установлена (как минимум 3)
         version = migration_manager.get_current_version()
-        assert version >= 1
+        assert version >= 3
