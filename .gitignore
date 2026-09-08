@@ -201,3 +201,4 @@ dmypy.json
 *.tar.zst
 ```node_modules/
 .next/
+node_modules/
