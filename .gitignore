@@ -1,22 +1,6 @@
 ```
-# Backup database files
-backup/
-
-# Environment files
-.env
-.env.local
-*.env.*
-
-# Logs
-*.log
-
-# Temporary files
-*.tmp
-*.swp
-
-# IDE files
-.vscode/
-.idea/
+# Database files
+*.db
 
 # Python
 __pycache__/
@@ -24,21 +8,40 @@ __pycache__/
 *.pyo
 *.pyd
 .Python
-*.so
+env/
+venv/
+.venv/
+.ENV
+.env
+.env.local
+.env.*
+.pytest_cache/
+.mypy_cache/
 .coverage
-coverage/
 htmlcov/
 
-# Database
-*.db
-*.db-journal
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
 
-# Dependencies
-.venv/
-venv/
-.env/
-node_modules/
-```.next/
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Build artifacts
 dist/
 build/
-.next/
+*.o
+*.obj
+*.so
+*.a
+*.dll
+*.exe
+*.out
+```
