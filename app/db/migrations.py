@@ -103,6 +103,15 @@ class MigrationManager:
                 (version, now),
             )
 
+            # Обновление db_version в app_settings
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO app_settings (key, value)
+                VALUES (?, ?)
+                """,
+                ("db_version", str(version)),
+            )
+
     def apply_all_migrations(self) -> int:
         """
         Применение всех ожидающих миграций.
@@ -125,3 +134,4 @@ class MigrationManager:
         """
         self.db.ensure_dirs()
         self.apply_all_migrations()
+    
