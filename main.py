@@ -57,36 +57,32 @@ def main() -> int:
 
     # Инициализация базы данных
     ensure_directories()
-    initialize_database()
+    db = Database()
+    db.ensure_dirs()
+    
+    migration_manager = MigrationManager(db)
+    applied_count = migration_manager.apply_all_migrations()
 
-    # Показ диалога входа
-    login_dialog = LoginDialog()
+    if applied_count > 0:
+        print(f"Применено миграций: {applied_count}")
+
+    current_version = migration_manager.get_current_version()
+    print(f"Текущая версия схемы БД: {current_version}")
+
+    # Показ диалога входа (передаём объект БД)
+    login_dialog = LoginDialog(db=db)
     result = login_dialog.exec()
 
     # Проверка результата входа
     if result == LoginDialog.DialogCode.Accepted:
         # Успешный вход — показываем главное окно
-        main_window = MainWindow()
+        main_window = MainWindow(db=db)
         main_window.show()
         return app.exec()
-    elif result == 2:  # Код для сброса ПИН
-        # Сброс ПИН — создание новой пустой БД
-        from app.db.backup import BackupManager
-
-        backup_manager = BackupManager()
-        if DB_PATH.exists():
-            backup_manager.create_backup("before_pin_reset")
-            DB_PATH.unlink()
-
-        # Повторная инициализация БД
-        initialize_database()
-
-        # Перезапуск диалога входа
-        login_dialog = LoginDialog()
-        if login_dialog.exec() == LoginDialog.DialogCode.Accepted:
-            main_window = MainWindow()
-            main_window.show()
-            return app.exec()
+    elif result == 2:  # Код для сброса ПИН (устаревший путь, теперь handled внутри диалога)
+        # Этот блок больше не нужен, так как сброс обрабатывается внутри диалога
+        # Но оставляем для совместимости
+        return main()
     else:
         # Отмена или закрытие — выход
         return 0
