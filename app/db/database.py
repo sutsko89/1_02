@@ -19,6 +19,7 @@ class Database:
 
         Args:
             db_path: Путь к файлу базы данных. По умолчанию используется config.DB_PATH.
+                     Для in-memory БД используйте ":memory:".
         """
         self.db_path = db_path or DB_PATH
         self._row_factory = sqlite3.Row  # Для использования в сервисах
@@ -30,7 +31,11 @@ class Database:
         Returns:
             sqlite3.Connection: Подключение к БД с включённой поддержкой внешних ключей.
         """
-        conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        # Для :memory: используем общий кэш через URI, чтобы соединения видели одни и те же данные
+        if str(self.db_path) == ":memory:":
+            conn = sqlite3.connect("file::memory:?cache=shared", uri=True, isolation_level=None)
+        else:
+            conn = sqlite3.connect(str(self.db_path), isolation_level=None)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.row_factory = sqlite3.Row
         return conn
@@ -42,11 +47,10 @@ class Database:
 
         Автоматически делает commit при успешном завершении
         или rollback при возникновении исключения.
-
-        Yields:
-            sqlite3.Connection: Подключение к БД в рамках транзакции.
         """
         conn = self.get_connection()
+        # Отключаем autocommit для возможности отката
+        conn.isolation_level = "DEFERRED"
         try:
             yield conn
             conn.commit()
@@ -92,8 +96,10 @@ class Database:
 
     def ensure_dirs(self) -> None:
         """Создание необходимых директорий (БД, бэкапы)."""
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        # Для :memory: БД не создаём директорию
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def get_db_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
