@@ -1,10 +1,9 @@
 """
 Domain layer for Kaznachei application.
-Contains business logic, models, services, and validators.
 """
 
 from app.domain.models import Category, Transaction, AppSettings
-from app.domain.exceptions import ValidationError, DatabaseError
+from app.domain.exceptions import ValidationError
 
 from app.domain.services import (
     CategoryService,
@@ -14,18 +13,7 @@ from app.domain.services import (
 )
 
 __all__ = [
-    # Models
-    'Category',
-    'Transaction',
-    'AppSettings',
-    
-    # Exceptions
+    'Category', 'Transaction', 'AppSettings',
     'ValidationError',
-    'DatabaseError',
-    
-    # Services
-    'CategoryService',
-    'TransactionService',
-    'BalanceService',
-    'AppSettingsService',
+    'CategoryService', 'TransactionService', 'BalanceService', 'AppSettingsService',
 ]
