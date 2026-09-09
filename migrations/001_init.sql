@@ -1,67 +1,67 @@
--- Миграция 001: Инициализация базы данных
--- Создание основных таблиц: schema_version, app_settings, categories, transactions
+-- Migration 001: Initial schema
 
--- Таблица версий схемы БД
-CREATE TABLE IF NOT EXISTS schema_version (
-    version INTEGER NOT NULL PRIMARY KEY,
-    applied_at TEXT NOT NULL
-);
-
--- Таблица настроек приложения
-CREATE TABLE IF NOT EXISTS app_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
--- Таблица категорий
 CREATE TABLE IF NOT EXISTS categories (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    type TEXT NOT NULL CHECK(type IN ('income', 'expense')),
+    type TEXT NOT NULL,
     is_active INTEGER DEFAULT 1,
     monthly_limit REAL DEFAULT 0,
     created_at TEXT NOT NULL,
     UNIQUE(name, type)
 );
 
--- Таблица операций
 CREATE TABLE IF NOT EXISTS transactions (
-    id INTEGER PRIMARY KEY,
-    type TEXT NOT NULL CHECK(type IN ('income', 'expense')),
-    amount REAL NOT NULL CHECK(amount > 0),
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    amount REAL NOT NULL,
     category_id INTEGER NOT NULL,
     date TEXT NOT NULL,
     description TEXT,
     currency TEXT DEFAULT 'RUB',
     is_template INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NULL,
-    FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE RESTRICT
+    updated_at TEXT,
+    FOREIGN KEY (category_id) REFERENCES categories(id)
 );
 
--- Индексы для ускорения поиска
-CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);
-CREATE INDEX IF NOT EXISTS idx_transactions_type ON transactions(type);
-CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category_id);
-CREATE INDEX IF NOT EXISTS idx_categories_type ON categories(type);
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
--- Начальные данные: категории по умолчанию
-INSERT OR IGNORE INTO categories (name, type, created_at) VALUES
-    ('Зарплата', 'income', datetime('now')),
-    ('Премия', 'income', datetime('now')),
-    ('Подработка', 'income', datetime('now')),
-    ('Инвестиции', 'income', datetime('now')),
-    ('Прочие доходы', 'income', datetime('now')),
-    ('Продукты', 'expense', datetime('now')),
-    ('Транспорт', 'expense', datetime('now')),
-    ('Жильё', 'expense', datetime('now')),
-    ('Коммунальные услуги', 'expense', datetime('now')),
-    ('Связь', 'expense', datetime('now')),
-    ('Развлечения', 'expense', datetime('now')),
-    ('Одежда', 'expense', datetime('now')),
-    ('Здоровье', 'expense', datetime('now')),
-    ('Образование', 'expense', datetime('now')),
-    ('Прочие расходы', 'expense', datetime('now'));
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER NOT NULL PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
 
--- Настройка версии схемы
-INSERT OR REPLACE INTO schema_version (version, applied_at) VALUES (1, datetime('now'));
+-- Insert default categories
+INSERT OR IGNORE INTO categories (name, type, is_active, monthly_limit, created_at) VALUES
+    ('Продукты', 'expense', 1, 0, datetime('now')),
+    ('Рестораны', 'expense', 1, 0, datetime('now')),
+    ('Транспорт', 'expense', 1, 0, datetime('now')),
+    ('Такси', 'expense', 1, 0, datetime('now')),
+    ('Бензин', 'expense', 1, 0, datetime('now')),
+    ('ЖКХ', 'expense', 1, 0, datetime('now')),
+    ('Интернет', 'expense', 1, 0, datetime('now')),
+    ('Телефон', 'expense', 1, 0, datetime('now')),
+    ('Подписки', 'expense', 1, 0, datetime('now')),
+    ('Развлечения', 'expense', 1, 0, datetime('now')),
+    ('Одежда', 'expense', 1, 0, datetime('now')),
+    ('Электроника', 'expense', 1, 0, datetime('now')),
+    ('Здоровье', 'expense', 1, 0, datetime('now')),
+    ('Лекарства', 'expense', 1, 0, datetime('now')),
+    ('Спорт', 'expense', 1, 0, datetime('now')),
+    ('Образование', 'expense', 1, 0, datetime('now')),
+    ('Путешествия', 'expense', 1, 0, datetime('now')),
+    ('Подарки', 'expense', 1, 0, datetime('now')),
+    ('Прочее', 'expense', 1, 0, datetime('now')),
+    ('Зарплата', 'income', 1, 0, datetime('now')),
+    ('Премия', 'income', 1, 0, datetime('now')),
+    ('Дивиденды', 'income', 1, 0, datetime('now')),
+    ('Кэшбэк', 'income', 1, 0, datetime('now')),
+    ('Продажи', 'income', 1, 0, datetime('now')),
+    ('Прочее доход', 'income', 1, 0, datetime('now'));
+
+-- Insert initial settings
+INSERT OR REPLACE INTO app_settings (key, value) VALUES ('db_version', '1');
+INSERT OR REPLACE INTO app_settings (key, value) VALUES ('base_currency', 'RUB');
