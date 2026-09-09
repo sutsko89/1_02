@@ -24,7 +24,6 @@ from datetime import datetime
 from typing import Optional, TYPE_CHECKING
 
 from app.domain.services import TransactionService, BalanceService, CategoryService
-from app.domain.validators import ValidationError
 from app.domain.models import Transaction
 from app.ui.dialogs import TransactionDialog
 
