@@ -1,5 +1,5 @@
 """
-Вкладка "Бюджеты и категории" — заглушка.
+Вкладка "Бюджеты и категории" — базовая реализация.
 """
 
 from PyQt6.QtWidgets import (
@@ -9,15 +9,28 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QLabel,
     QTableWidget,
+    QTableWidgetItem,
     QProgressBar,
 )
 
+from PyQt6.QtCore import Qt
+
+from app.domain.services import BudgetService
+from app.db.database import Database
+
 
 class BudgetsTab(QWidget):
-    """Вкладка для управления бюджетами и категориями."""
+    """Вкладка для управления бюджетами и категориями.
 
-    def __init__(self, parent=None):
+    Пока использует только базовый вывод сводки по бюджетам,
+    но уже принимает db, чтобы избежать ошибок и подготовить
+    дальнейшую реализацию.
+    """
+
+    def __init__(self, db: Database | None = None, parent=None):
         super().__init__(parent)
+        self.db = db or Database()
+        self.budget_service = BudgetService(self.db)
         self._init_ui()
 
     def _init_ui(self) -> None:
@@ -54,8 +67,12 @@ class BudgetsTab(QWidget):
             "Категория", "Тип", "Потрачено", "Лимит", "Прогресс"
         ])
         self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table)
 
+        # Пока просто пустая таблица; позже сюда
+        # будет подгружаться сводка через BudgetService.
+        
         self.setLayout(layout)
 
     def _on_add(self) -> None:

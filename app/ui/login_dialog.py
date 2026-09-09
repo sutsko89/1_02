@@ -31,7 +31,8 @@ class LoginDialog(QDialog):
         self.is_first_run = not self.security.pin_exists()
         
         self.setWindowTitle("Казначей — " + ("Создание ПИН" if self.is_first_run else "Вход"))
-        self.setFixedSize(350, 250)
+        # Чуть увеличиваем окно, чтобы текст заголовка не обрезался
+        self.setFixedSize(420, 260)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
 
         # Счётчик попыток входа и тайм-аут
@@ -47,11 +48,13 @@ class LoginDialog(QDialog):
         """Инициализация интерфейса."""
         layout = QVBoxLayout()
         layout.setSpacing(15)
-        layout.setContentsMargins(30, 30, 30, 30)
+        layout.setContentsMargins(30, 20, 30, 20)
 
         # Заголовок
-        title_label = QLabel("Первый запуск! Создайте ПИН-код" if self.is_first_run else "Введите ПИН-код или пароль")
-        title_label.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
+        title_label = QLabel(
+            "Первый запуск! Создайте ПИН-код" if self.is_first_run else "Введите ПИН-код или пароль"
+        )
+        title_label.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
         title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title_label)
 
@@ -67,7 +70,7 @@ class LoginDialog(QDialog):
         self.pin_input.setPlaceholderText("Введите ПИН-код или пароль")
         self.pin_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.pin_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.pin_input.setFont(QFont("Segoe UI", 18))
+        self.pin_input.setFont(QFont("Segoe UI", 16))
         self.pin_input.setMaxLength(64)
         self.pin_input.setMinimumHeight(40)
         layout.addWidget(self.pin_input)
@@ -78,7 +81,7 @@ class LoginDialog(QDialog):
             self.confirm_input.setPlaceholderText("Подтвердите ПИН-код или пароль")
             self.confirm_input.setEchoMode(QLineEdit.EchoMode.Password)
             self.confirm_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.confirm_input.setFont(QFont("Segoe UI", 18))
+            self.confirm_input.setFont(QFont("Segoe UI", 16))
             self.confirm_input.setMaxLength(64)
             self.confirm_input.setMinimumHeight(40)
             layout.addWidget(self.confirm_input)
