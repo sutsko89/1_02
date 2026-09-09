@@ -12,9 +12,10 @@ from app.ui.tabs.settings_tab import SettingsTab
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, db_connection: sqlite3.Connection, parent=None):
+    def __init__(self, db_connection: sqlite3.Connection, db_path: str, parent=None):
         super().__init__(parent)
         self.db = db_connection
+        self.db_path = db_path
         self._init_ui()
     
     def _init_ui(self):
@@ -25,7 +26,6 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
         layout = QVBoxLayout(central_widget)
         
-        # Header
         header_layout = QHBoxLayout()
         header_label = QLabel("Казначей")
         header_label.setStyleSheet("font-size: 18px; font-weight: bold;")
@@ -38,7 +38,6 @@ class MainWindow(QMainWindow):
         
         layout.addLayout(header_layout)
         
-        # Tabs
         self.tabs = QTabWidget()
         
         self.operations_tab = OperationsTab(self.db)
@@ -50,7 +49,7 @@ class MainWindow(QMainWindow):
         self.templates_tab = TemplatesTab(self.db)
         self.tabs.addTab(self.templates_tab, "📋 Шаблоны")
         
-        self.settings_tab = SettingsTab(self.db)
+        self.settings_tab = SettingsTab(self.db, self.db_path)
         self.tabs.addTab(self.settings_tab, "⚙️ Настройки")
         
         layout.addWidget(self.tabs)
