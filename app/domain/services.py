@@ -1,44 +1,54 @@
 """
 Domain services for Kaznachei application.
-Handles business logic for categories, transactions, templates, budgets, and exports.
 """
 import csv
 import sqlite3
 from datetime import datetime, date
 from typing import List, Dict, Any, Optional
-from pathlib import Path
+import re
 
 from app.domain.models import Category, Transaction, AppSettings
-from app.domain.validators import (
-    validate_transaction_amount, validate_transaction_date, validate_category_type,
-    validate_pin_format, validate_category_name, validate_category_limit
-)
-from app.domain.exceptions import ValidationError, DatabaseError
+from app.domain.exceptions import ValidationError
+
+
+def _validate_amount(amount: float, allow_zero: bool = False):
+    if not isinstance(amount, (int, float)) or amount < 0:
+        raise ValidationError("Сумма должна быть неотрицательным числом")
+    if not allow_zero and amount <= 0:
+        raise ValidationError("Сумма должна быть больше нуля")
+
+def _validate_date(date_str: str):
+    if not re.match(r'^\d{4}-\d{2}-\d{2}$', date_str):
+        raise ValidationError("Дата должна быть в формате YYYY-MM-DD")
+
+def _validate_category_type(type_str: str):
+    if type_str not in ('income', 'expense'):
+        raise ValidationError("Тип категории должен быть 'income' или 'expense'")
+
+def _validate_category_name(name: str):
+    if not name or not name.strip():
+        raise ValidationError("Имя категории не может быть пустым")
 
 
 class CategoryService:
-    """Service for category operations."""
-    
     def __init__(self, db_connection: sqlite3.Connection):
         self.db = db_connection
     
     def get_categories(self, active_only: bool = False) -> List[Category]:
         query = "SELECT id, name, type, is_active, monthly_limit, created_at FROM categories"
-        params = []
         if active_only:
             query += " WHERE is_active = 1"
         query += " ORDER BY type, name"
-        cursor = self.db.execute(query, params)
+        cursor = self.db.execute(query)
         rows = cursor.fetchall()
-        return [
-            Category(id=row[0], name=row[1], type=row[2], is_active=bool(row[3]),
-                     monthly_limit=row[4] or 0.0, created_at=row[5])
-            for row in rows
-        ]
+        return [Category(id=r[0], name=r[1], type=r[2], is_active=bool(r[3]),
+                         monthly_limit=r[4] or 0.0, created_at=r[5]) for r in rows]
     
     def get_category_by_id(self, category_id: int) -> Optional[Category]:
-        query = "SELECT id, name, type, is_active, monthly_limit, created_at FROM categories WHERE id = ?"
-        cursor = self.db.execute(query, (category_id,))
+        cursor = self.db.execute(
+            "SELECT id, name, type, is_active, monthly_limit, created_at FROM categories WHERE id = ?",
+            (category_id,)
+        )
         row = cursor.fetchone()
         if row is None:
             return None
@@ -46,18 +56,15 @@ class CategoryService:
                         monthly_limit=row[4] or 0.0, created_at=row[5])
     
     def create_category(self, name: str, type: str, monthly_limit: float = 0.0) -> Category:
-        validate_category_name(name)
-        validate_category_type(type)
-        validate_category_limit(monthly_limit)
-        existing = self.db.execute(
-            "SELECT id FROM categories WHERE name = ? AND type = ?", (name, type)
-        ).fetchone()
+        _validate_category_name(name)
+        _validate_category_type(type)
+        _validate_amount(monthly_limit, allow_zero=True)
+        existing = self.db.execute("SELECT id FROM categories WHERE name = ? AND type = ?", (name, type)).fetchone()
         if existing:
             raise ValidationError(f"Категория '{name}' типа '{type}' уже существует")
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor = self.db.execute(
-            """INSERT INTO categories (name, type, is_active, monthly_limit, created_at)
-               VALUES (?, ?, 1, ?, ?)""",
+            "INSERT INTO categories (name, type, is_active, monthly_limit, created_at) VALUES (?, ?, 1, ?, ?)",
             (name, type, monthly_limit, created_at)
         )
         self.db.commit()
@@ -66,31 +73,25 @@ class CategoryService:
     
     def update_category(self, category_id: int, name: str, type: str,
                         monthly_limit: float, is_active: bool) -> Category:
-        validate_category_name(name)
-        validate_category_type(type)
-        validate_category_limit(monthly_limit)
+        _validate_category_name(name)
+        _validate_category_type(type)
+        _validate_amount(monthly_limit, allow_zero=True)
         existing = self.db.execute(
-            "SELECT id FROM categories WHERE name = ? AND type = ? AND id != ?",
-            (name, type, category_id)
+            "SELECT id FROM categories WHERE name = ? AND type = ? AND id != ?", (name, type, category_id)
         ).fetchone()
         if existing:
             raise ValidationError(f"Категория '{name}' типа '{type}' уже существует")
         self.db.execute(
-            """UPDATE categories SET name = ?, type = ?, monthly_limit = ?, is_active = ? WHERE id = ?""",
+            "UPDATE categories SET name = ?, type = ?, monthly_limit = ?, is_active = ? WHERE id = ?",
             (name, type, monthly_limit, 1 if is_active else 0, category_id)
         )
         self.db.commit()
         return self.get_category_by_id(category_id)
     
     def delete_category(self, category_id: int) -> bool:
-        count = self.db.execute(
-            "SELECT COUNT(*) FROM transactions WHERE category_id = ?", (category_id,)
-        ).fetchone()[0]
+        count = self.db.execute("SELECT COUNT(*) FROM transactions WHERE category_id = ?", (category_id,)).fetchone()[0]
         if count > 0:
-            raise ValidationError(
-                f"Невозможно удалить категорию: есть {count} связанных операций. "
-                f"Рекомендуется сначала деактивировать категорию."
-            )
+            raise ValidationError(f"Невозможно удалить категорию: есть {count} связанных операций.")
         self.db.execute("DELETE FROM categories WHERE id = ?", (category_id,))
         self.db.commit()
         return True
@@ -101,23 +102,18 @@ class CategoryService:
         return True
     
     def has_transactions(self, category_id: int) -> bool:
-        count = self.db.execute(
-            "SELECT COUNT(*) FROM transactions WHERE category_id = ?", (category_id,)
-        ).fetchone()[0]
+        count = self.db.execute("SELECT COUNT(*) FROM transactions WHERE category_id = ?", (category_id,)).fetchone()[0]
         return count > 0
 
 
 class TransactionService:
-    """Service for transaction operations."""
-    
     def __init__(self, db_connection: sqlite3.Connection):
         self.db = db_connection
     
     def get_transactions(self, filters: Dict[str, Any] = None) -> List[Transaction]:
         query = """
             SELECT t.id, t.type, t.amount, t.category_id, t.date, t.description,
-                   t.currency, t.is_template, t.created_at, t.updated_at,
-                   c.name as category_name
+                   t.currency, t.is_template, t.created_at, t.updated_at, c.name as category_name
             FROM transactions t
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE 1=1
@@ -146,46 +142,38 @@ class TransactionService:
         query += " ORDER BY t.date DESC, t.created_at DESC"
         cursor = self.db.execute(query, params)
         rows = cursor.fetchall()
-        return [
-            Transaction(id=row[0], type=row[1], amount=row[2], category_id=row[3],
-                        date=row[4], description=row[5] or "", currency=row[6] or "RUB",
-                        is_template=bool(row[7]), created_at=row[8], updated_at=row[9],
-                        category_name=row[10])
-            for row in rows
-        ]
+        return [Transaction(id=r[0], type=r[1], amount=r[2], category_id=r[3], date=r[4],
+                            description=r[5] or "", currency=r[6] or "RUB", is_template=bool(r[7]),
+                            created_at=r[8], updated_at=r[9], category_name=r[10]) for r in rows]
     
     def get_transaction_by_id(self, transaction_id: int) -> Optional[Transaction]:
         query = """
             SELECT t.id, t.type, t.amount, t.category_id, t.date, t.description,
-                   t.currency, t.is_template, t.created_at, t.updated_at,
-                   c.name as category_name
-            FROM transactions t
-            LEFT JOIN categories c ON t.category_id = c.id
+                   t.currency, t.is_template, t.created_at, t.updated_at, c.name as category_name
+            FROM transactions t LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.id = ?
         """
         cursor = self.db.execute(query, (transaction_id,))
         row = cursor.fetchone()
         if row is None:
             return None
-        return Transaction(id=row[0], type=row[1], amount=row[2], category_id=row[3],
-                           date=row[4], description=row[5] or "", currency=row[6] or "RUB",
-                           is_template=bool(row[7]), created_at=row[8], updated_at=row[9],
-                           category_name=row[10])
+        return Transaction(id=row[0], type=row[1], amount=row[2], category_id=row[3], date=row[4],
+                           description=row[5] or "", currency=row[6] or "RUB", is_template=bool(row[7]),
+                           created_at=row[8], updated_at=row[9], category_name=row[10])
     
     def create_transaction(self, type: str, amount: float, category_id: int,
                            date: str, description: str = "", currency: str = "RUB",
                            is_template: bool = False) -> Transaction:
-        validate_transaction_amount(amount)
-        validate_transaction_date(date)
-        validate_category_type(type)
+        _validate_amount(amount)
+        _validate_date(date)
+        _validate_category_type(type)
         cat = self.db.execute("SELECT id FROM categories WHERE id = ?", (category_id,)).fetchone()
         if not cat:
             raise ValidationError(f"Категория с ID {category_id} не найдена")
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor = self.db.execute(
-            """INSERT INTO transactions (type, amount, category_id, date, description,
-                                        currency, is_template, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            "INSERT INTO transactions (type, amount, category_id, date, description, currency, is_template, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (type, amount, category_id, date, description, currency, 1 if is_template else 0, now)
         )
         self.db.commit()
@@ -194,13 +182,12 @@ class TransactionService:
     def update_transaction(self, transaction_id: int, type: str, amount: float,
                            category_id: int, date: str, description: str = "",
                            currency: str = "RUB") -> Transaction:
-        validate_transaction_amount(amount)
-        validate_transaction_date(date)
-        validate_category_type(type)
+        _validate_amount(amount)
+        _validate_date(date)
+        _validate_category_type(type)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.db.execute(
-            """UPDATE transactions SET type = ?, amount = ?, category_id = ?, date = ?,
-                   description = ?, currency = ?, updated_at = ? WHERE id = ?""",
+            "UPDATE transactions SET type = ?, amount = ?, category_id = ?, date = ?, description = ?, currency = ?, updated_at = ? WHERE id = ?",
             (type, amount, category_id, date, description, currency, now, transaction_id)
         )
         self.db.commit()
@@ -214,18 +201,16 @@ class TransactionService:
     def get_templates(self) -> List[Transaction]:
         return self.get_transactions({"is_template": True})
     
-    def create_template(self, category_id: int, type: str, amount: float,
-                        description: str = "") -> Transaction:
+    def create_template(self, category_id: int, type: str, amount: float, description: str = "") -> Transaction:
         return self.create_transaction(type=type, amount=amount, category_id=category_id,
                                        date=date.today().strftime("%Y-%m-%d"),
                                        description=description, is_template=True)
     
     def update_template(self, transaction_id: int, category_id: int, type: str,
                         amount: float, description: str = "") -> Transaction:
-        return self.update_transaction(transaction_id=transaction_id, type=type,
-                                        amount=amount, category_id=category_id,
-                                        date=date.today().strftime("%Y-%m-%d"),
-                                        description=description)
+        return self.update_transaction(transaction_id=transaction_id, type=type, amount=amount,
+                                       category_id=category_id, date=date.today().strftime("%Y-%m-%d"),
+                                       description=description)
     
     def create_from_template(self, template_id: int) -> Transaction:
         template = self.get_transaction_by_id(template_id)
@@ -245,13 +230,11 @@ class TransactionService:
             for trans in transactions:
                 type_label = 'Доход' if trans.type == 'income' else 'Расход'
                 writer.writerow([trans.date, type_label, trans.category_name or '',
-                                 f"{trans.amount:.2f}", trans.currency or 'RUB',
-                                 trans.description or ''])
+                                 f"{trans.amount:.2f}", trans.currency or 'RUB', trans.description or ''])
         return len(transactions)
 
 
 class BalanceService:
-    """Service for balance and budget calculations."""
     def __init__(self, db_connection: sqlite3.Connection):
         self.db = db_connection
     
@@ -260,8 +243,7 @@ class BalanceService:
             SELECT
                 COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as income,
                 COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as expense
-            FROM transactions
-            WHERE is_template = 0
+            FROM transactions WHERE is_template = 0
         """
         params = []
         if date_from:
@@ -277,13 +259,10 @@ class BalanceService:
     def get_category_progress(self, category_id: int, month: str = None) -> Dict[str, Any]:
         if month is None:
             month = date.today().strftime("%Y-%m")
-        cat_row = self.db.execute(
-            """SELECT id, name, type, monthly_limit FROM categories WHERE id = ?""",
-            (category_id,)
-        ).fetchone()
+        cat_row = self.db.execute("SELECT id, name, type, monthly_limit FROM categories WHERE id = ?", (category_id,)).fetchone()
         if not cat_row:
             return None
-        category_id, name, type, monthly_limit = cat_row
+        cat_id, name, type, monthly_limit = cat_row
         if type == 'expense' and monthly_limit > 0:
             month_start = f"{month}-01"
             if month.endswith('-12'):
@@ -292,30 +271,20 @@ class BalanceService:
                 next_month = int(month.split('-')[1]) + 1
                 month_end = f"{month.split('-')[0]}-{next_month:02d}-01"
             spent_row = self.db.execute(
-                """SELECT COALESCE(SUM(amount), 0)
-                   FROM transactions
-                   WHERE category_id = ? AND type = 'expense' AND is_template = 0
-                     AND date >= ? AND date < ?""",
-                (category_id, month_start, month_end)
+                "SELECT COALESCE(SUM(amount), 0) FROM transactions
+                 WHERE category_id = ? AND type = 'expense' AND is_template = 0 AND date >= ? AND date < ?",
+                (cat_id, month_start, month_end)
             ).fetchone()
             spent = spent_row[0] or 0.0
             progress = (spent / monthly_limit * 100) if monthly_limit > 0 else 0
-            return {
-                'category_id': category_id, 'category_name': name, 'type': type,
-                'monthly_limit': monthly_limit, 'spent': spent,
-                'remaining': monthly_limit - spent, 'progress_percent': min(progress, 100),
-                'is_exceeded': spent > monthly_limit
-            }
-        return {
-            'category_id': category_id, 'category_name': name, 'type': type,
-            'monthly_limit': monthly_limit, 'spent': 0.0, 'remaining': monthly_limit,
-            'progress_percent': 0, 'is_exceeded': False
-        }
+            return {'category_id': cat_id, 'category_name': name, 'type': type, 'monthly_limit': monthly_limit,
+                    'spent': spent, 'remaining': monthly_limit - spent, 'progress_percent': min(progress, 100),
+                    'is_exceeded': spent > monthly_limit}
+        return {'category_id': cat_id, 'category_name': name, 'type': type, 'monthly_limit': monthly_limit,
+                'spent': 0.0, 'remaining': monthly_limit, 'progress_percent': 0, 'is_exceeded': False}
     
     def get_all_categories_progress(self, month: str = None) -> List[Dict[str, Any]]:
-        categories = self.db.execute(
-            "SELECT id FROM categories WHERE is_active = 1 ORDER BY type, name"
-        ).fetchall()
+        categories = self.db.execute("SELECT id FROM categories WHERE is_active = 1 ORDER BY type, name").fetchall()
         return [p for p in [self.get_category_progress(cat_id, month) for (cat_id,) in categories] if p]
     
     def get_exceeded_categories(self, month: str = None) -> List[Dict[str, Any]]:
@@ -323,7 +292,6 @@ class BalanceService:
 
 
 class AppSettingsService:
-    """Service for application settings."""
     def __init__(self, db_connection: sqlite3.Connection):
         self.db = db_connection
     
@@ -333,8 +301,7 @@ class AppSettingsService:
     
     def set_setting(self, key: str, value: str) -> None:
         self.db.execute(
-            """INSERT INTO app_settings (key, value) VALUES (?, ?)
-               ON CONFLICT(key) DO UPDATE SET value = ?""",
+            "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?",
             (key, value, value)
         )
         self.db.commit()
