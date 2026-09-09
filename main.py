@@ -1,54 +1,55 @@
 """
-Точка входа в приложение.
-Инициализация QApplication, применение миграций и открытие окна входа.
+Kaznachei - Personal Finance Tracker
+Main entry point
 """
-
 import sys
+import os
+from pathlib import Path
 
-from PyQt6.QtWidgets import QApplication
+# Add app to path
+app_path = Path(__file__).parent
+sys.path.insert(0, str(app_path))
 
-from app.db.database import Database
-from app.db.migrations import MigrationManager
 from app.ui.login_dialog import LoginDialog
 from app.ui.main_window import MainWindow
+from app.db.database import Database
+from app.db.migrations import MigrationManager
+from app.security.auth import SecurityModule
+from PyQt6.QtWidgets import QApplication
 
 
-def main() -> int:
-    """
-    Главная функция приложения.
-
-    Returns:
-        int: Код выхода приложения.
-    """
-    # Создание приложения
+def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Казначей")
     app.setOrganizationName("Kaznachei")
-
-    # Инициализация базы данных и применение миграций
-    db = Database()
-    migration_manager = MigrationManager(db)
-    applied_count = migration_manager.apply_all_migrations()
-
-    if applied_count > 0:
-        print(f"Применено миграций: {applied_count}")
-
-    current_version = migration_manager.get_current_version()
-    print(f"Текущая версия схемы БД: {current_version}")
-
-    # Показ диалога входа (передаём объект БД)
-    login_dialog = LoginDialog(db=db)
-    result = login_dialog.exec()
-
-    # Проверка результата входа
-    if result == LoginDialog.DialogCode.Accepted:
-        # Успешный вход — показываем главное окно
-        main_window = MainWindow(db=db)
-        main_window.show()
-        return app.exec()
-
-    # Отмена или закрытие — выход
-    return 0
+    
+    # Get database path
+    db_path = app.applicationDirPath() / "kaznachei.db"
+    db_path = str(db_path)
+    
+    # Ensure database directory exists
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    
+    # Apply migrations
+    try:
+        migration_manager = MigrationManager(db_path)
+        migration_manager.apply_all_migrations()
+    except Exception as e:
+        print(f"Migration error: {e}")
+    
+    # Create database connection
+    db = Database(db_path)
+    
+    # Show login dialog
+    login = LoginDialog(db, db_path)
+    if login.exec() != LoginDialog.DialogCode.Accepted:
+        return 1
+    
+    # Show main window
+    window = MainWindow(db, db_path)
+    window.show()
+    
+    return app.exec()
 
 
 if __name__ == "__main__":
