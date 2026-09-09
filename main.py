@@ -3,7 +3,6 @@ Kaznachei - Personal Finance Tracker
 Main entry point
 """
 import sys
-import os
 from pathlib import Path
 
 app_path = Path(__file__).parent
@@ -38,7 +37,7 @@ def main():
     if login.exec() != LoginDialog.DialogCode.Accepted:
         return 1
     
-    window = MainWindow(conn)
+    window = MainWindow(conn, db_path_str)
     window.show()
     
     return app.exec()
