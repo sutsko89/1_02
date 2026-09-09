@@ -6,7 +6,6 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, List
 
-from app.db.database import Database
 from app.db.backup import BackupManager
 
 
@@ -23,6 +22,7 @@ class MigrationManager:
             row = cursor.fetchone()
             return int(row[0]) if row else 0
         except sqlite3.OperationalError:
+            # Tables don't exist yet
             return 0
     
     def get_available_migrations(self) -> List[Path]:
@@ -41,15 +41,16 @@ class MigrationManager:
                 if version <= current_version:
                     continue
                 
-                # Create backup before migration
-                self.backup_manager.create_backup(label=f"before_v{version}")
+                # Create backup before migration (skip if DB doesn't exist yet)
+                if self.db_path.exists():
+                    self.backup_manager.create_backup(label=f"before_v{version}")
                 
                 # Read and execute migration
                 sql = migration_file.read_text(encoding='utf-8')
                 self.db.executescript(sql)
                 self.db.commit()
                 
-                # Update version
+                # Update or insert version
                 self.db.execute(
                     "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('db_version', ?)",
                     (str(version),)
