@@ -1,5 +1,5 @@
 """
-Вкладка "Настройки" — заглушка.
+Вкладка "Настройки" — базовая реализация.
 """
 
 from PyQt6.QtWidgets import (
@@ -13,12 +13,19 @@ from PyQt6.QtWidgets import (
     QFileDialog,
 )
 
+from app.db.database import Database
+
 
 class SettingsTab(QWidget):
-    """Вкладка настроек приложения."""
+    """Вкладка настроек приложения.
 
-    def __init__(self, parent=None):
+    Пока заглушка, но уже принимает db, чтобы позже
+    работать с настройками и бэкапами через DAL.
+    """
+
+    def __init__(self, db: Database | None = None, parent=None):
         super().__init__(parent)
+        self.db = db or Database()
         self._init_ui()
 
     def _init_ui(self) -> None:
@@ -42,7 +49,7 @@ class SettingsTab(QWidget):
         # Путь к БД
         db_layout = QHBoxLayout()
         db_layout.addWidget(QLabel("Путь к базе данных:"))
-        self.db_path_input = QLineEdit()
+        self.db_path_input = QLineEdit(str(self.db.db_path))
         self.db_path_input.setReadOnly(True)
         db_layout.addWidget(self.db_path_input)
 
