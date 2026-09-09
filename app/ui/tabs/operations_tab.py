@@ -24,6 +24,7 @@ from datetime import datetime
 from typing import Optional, TYPE_CHECKING
 
 from app.domain.services import TransactionService, BalanceService, CategoryService
+from app.domain.validators import ValidationError
 from app.domain.models import Transaction
 
 if TYPE_CHECKING:
@@ -246,8 +247,37 @@ class OperationsTab(QWidget):
         self._apply_filters()
 
     def _on_add(self) -> None:
-        """Обработчик кнопки добавления операции."""
-        QMessageBox.information(self, "Добавление", "Диалог добавления операции будет реализован на следующем этапе.")
+        """Обработчик кнопки добавления операции: добавляет строку в БД и обновляет таблицу."""
+        # Пример: создаём простую операцию расхода "Продукты" на текущую дату
+        try:
+            # Находим/создаём категорию "Продукты" расходов
+            categories = self.category_service.get_categories(type="expense", active_only=True)
+            category = next((c for c in categories if c.name == "Продукты"), None)
+            if category is None:
+                category = self.category_service.create_category("Продукты", "expense", 0.0)
+
+            # Создаём операцию расхода 100 RUB на сегодня
+            today = datetime.now().strftime("%Y-%m-%d")
+            self.transaction_service.create_transaction(
+                type="expense",
+                category_id=category.id,
+                amount=100.0,
+                date=today,
+                description="Тестовая операция",
+                currency="RUB",
+                is_template=False,
+            )
+            
+            self._load_data()
+            QMessageBox.information(
+                self,
+                "Операция добавлена",
+                "Создана тестовая операция расхода 100.00 ₽ по категории 'Продукты'."
+            )
+        except ValidationError as e:
+            QMessageBox.warning(self, "Ошибка валидации", str(e))
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось добавить операцию: {e}")
 
     def _on_template(self) -> None:
         """Обработчик кнопки создания операции по шаблону."""
