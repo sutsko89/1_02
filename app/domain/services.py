@@ -111,13 +111,7 @@ class TransactionService:
         self.db = db_connection
     
     def get_transactions(self, filters: Dict[str, Any] = None) -> List[Transaction]:
-        query = """
-            SELECT t.id, t.type, t.amount, t.category_id, t.date, t.description,
-                   t.currency, t.is_template, t.created_at, t.updated_at, c.name as category_name
-            FROM transactions t
-            LEFT JOIN categories c ON t.category_id = c.id
-            WHERE 1=1
-        """
+        query = "SELECT t.id, t.type, t.amount, t.category_id, t.date, t.description, t.currency, t.is_template, t.created_at, t.updated_at, c.name as category_name FROM transactions t LEFT JOIN categories c ON t.category_id = c.id WHERE 1=1"
         params = []
         if filters:
             if filters.get("type"):
@@ -147,12 +141,7 @@ class TransactionService:
                             created_at=r[8], updated_at=r[9], category_name=r[10]) for r in rows]
     
     def get_transaction_by_id(self, transaction_id: int) -> Optional[Transaction]:
-        query = """
-            SELECT t.id, t.type, t.amount, t.category_id, t.date, t.description,
-                   t.currency, t.is_template, t.created_at, t.updated_at, c.name as category_name
-            FROM transactions t LEFT JOIN categories c ON t.category_id = c.id
-            WHERE t.id = ?
-        """
+        query = "SELECT t.id, t.type, t.amount, t.category_id, t.date, t.description, t.currency, t.is_template, t.created_at, t.updated_at, c.name as category_name FROM transactions t LEFT JOIN categories c ON t.category_id = c.id WHERE t.id = ?"
         cursor = self.db.execute(query, (transaction_id,))
         row = cursor.fetchone()
         if row is None:
@@ -238,12 +227,7 @@ class BalanceService:
         self.db = db_connection
     
     def calculate_balance(self, date_from: str = None, date_to: str = None) -> Dict[str, float]:
-        query = """
-            SELECT
-                COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as income,
-                COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as expense
-            FROM transactions WHERE is_template = 0
-        """
+        query = "SELECT COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0), COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) FROM transactions WHERE is_template = 0"
         params = []
         if date_from:
             query += " AND date >= ?"
@@ -270,8 +254,7 @@ class BalanceService:
                 next_month = int(month.split('-')[1]) + 1
                 month_end = f"{month.split('-')[0]}-{next_month:02d}-01"
             spent_row = self.db.execute(
-                "SELECT COALESCE(SUM(amount), 0) FROM transactions
-                 WHERE category_id = ? AND type = 'expense' AND is_template = 0 AND date >= ? AND date < ?",
+                "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE category_id = ? AND type = 'expense' AND is_template = 0 AND date >= ? AND date < ?",
                 (cat_id, month_start, month_end)
             ).fetchone()
             spent = spent_row[0] or 0.0
