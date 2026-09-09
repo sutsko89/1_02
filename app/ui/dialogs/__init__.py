@@ -2,4 +2,4 @@
 Диалоговые окна.
 """
 
-# Заглушки для будущих диалогов
+from .transaction_dialog import TransactionDialog
