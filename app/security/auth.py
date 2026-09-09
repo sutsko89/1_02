@@ -1,144 +1,95 @@
 """
-Модуль безопасности: хэширование и проверка ПИН/пароля.
+Security module for Kaznachei application.
+Handles PIN/password hashing and verification.
 """
-
+import sqlite3
 import hashlib
-import secrets
+import os
+import time
 from typing import Optional
-
-from app.db.database import Database
 
 
 class SecurityModule:
-    """Модуль для безопасного хэширования и проверки ПИН/пароля."""
-
-    def __init__(self, db: Database = None):
-        """Инициализация модуля безопасности."""
-        self.db = db
-        self.salt_length = 32
-
+    """Manages PIN/password security."""
+    
+    MAX_LOGIN_ATTEMPTS = 10
+    LOGIN_TIMEOUT_SECONDS = 60
+    
+    def __init__(self, db_connection: sqlite3.Connection):
+        self.db = db_connection
+        self.attempts = 0
+        self.last_attempt_time: Optional[float] = None
+        self.is_locked = False
+    
     def _generate_salt(self) -> str:
-        """
-        Генерация криптографически стойкой соли.
-
-        Returns:
-            str: Соль в виде hex-строки.
-        """
-        return secrets.token_hex(self.salt_length)
-
-    def hash_pin(self, pin: str) -> str:
-        """
-        Хэширование ПИН-кода или пароля.
-
-        Args:
-            pin: ПИН-код (4-6 цифр) или пароль (8+ символов).
-
-        Returns:
-            str: Хэш в формате "salt$hash".
-        """
-        salt = self._generate_salt()
-        # Использование SHA-256 с солью
-        salted_hash = hashlib.sha256((salt + pin).encode('utf-8')).hexdigest()
-        return f"{salt}${salted_hash}"
-
-    def verify_pin(self, pin: str, stored_hash: Optional[str] = None) -> bool:
-        """
-        Проверка ПИН-кода или пароля.
-
-        Args:
-            pin: Введённый ПИН-код или пароль.
-            stored_hash: Сохранённый хэш в формате "salt$hash". 
-                         Если None, берётся из БД.
-
-        Returns:
-            bool: True, если ПИН/пароль верный.
-        """
-        if stored_hash is None:
-            if self.db is None:
-                return False
-            # Получаем хэш из БД
-            conn = self.db.get_connection()
-            result = conn.execute(
-                "SELECT value FROM app_settings WHERE key = ?",
-                ('pin_hash',)
-            ).fetchone()
-            if result is None:
-                return False
-            stored_hash = result['value']
-        
-        try:
-            salt, expected_hash = stored_hash.split('$')
-            computed_hash = hashlib.sha256((salt + pin).encode('utf-8')).hexdigest()
-            return secrets.compare_digest(computed_hash, expected_hash)
-        except ValueError:
-            # Неверный формат хэша
-            return False
-
-    def pin_exists(self) -> bool:
-        """
-        Проверка наличия установленного ПИН в БД.
-
-        Returns:
-            bool: True, если ПИН уже установлен.
-        """
-        if self.db is None:
-            return False
-        conn = self.db.get_connection()
-        result = conn.execute(
-            "SELECT value FROM app_settings WHERE key = ?",
-            ('pin_hash',)
-        ).fetchone()
-        return result is not None and len(result['value']) > 0
-
+        return os.urandom(16).hex()
+    
+    def _hash_pin(self, pin: str, salt: str) -> str:
+        return hashlib.pbkdf2_hmac('sha256', pin.encode(), salt.encode(), 100000).hex()
+    
     def set_pin(self, pin: str) -> None:
-        """
-        Установка нового ПИН в БД.
-
-        Args:
-            pin: ПИН-код или пароль для установки.
-        """
-        if self.db is None:
-            raise ValueError("Database not initialized")
+        """Set or update PIN/password."""
+        salt = self._generate_salt()
+        pin_hash = self._hash_pin(pin, salt)
         
-        # Проверяем формат
-        is_valid, error_msg = self.validate_pin_format(pin)
-        if not is_valid:
-            raise ValueError(error_msg)
-        
-        # Хэшируем и сохраняем
-        pin_hash = self.hash_pin(pin)
-        conn = self.db.get_connection()
-        conn.execute(
-            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
-            ('pin_hash', pin_hash)
+        self.db.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('pin_hash', ?)",
+            (f"{salt}:{pin_hash}",)
         )
-        conn.commit()
-
-    def validate_pin_format(self, pin: str) -> tuple[bool, str]:
-        """
-        Проверка формата ПИН-кода или пароля.
-
-        Args:
-            pin: Строка для проверки.
-
-        Returns:
-            tuple[bool, str]: (успех, сообщение об ошибке).
-        """
-        if not pin:
-            return False, "ПИН-код не может быть пустым"
-
-        # Проверка на ПИН (только цифры, 4-6 символов)
-        if pin.isdigit():
-            if len(pin) < 4 or len(pin) > 6:
-                return False, "ПИН-код должен содержать от 4 до 6 цифр"
-            return True, ""
-
-        # Проверка на пароль (минимум 8 символов)
-        if len(pin) < 8:
-            return False, "Пароль должен содержать минимум 8 символов"
-
-        return True, ""
-
-
-# Глобальный экземпляр
-security_module = SecurityModule()
+        self.db.commit()
+    
+    def verify_pin(self, pin: str) -> bool:
+        """Verify PIN/password. Returns True if correct."""
+        if self.is_locked:
+            return False
+        
+        row = self.db.execute(
+            "SELECT value FROM app_settings WHERE key = 'pin_hash'"
+        ).fetchone()
+        
+        if not row:
+            return False
+        
+        stored = row[0]
+        salt, stored_hash = stored.split(':', 1)
+        pin_hash = self._hash_pin(pin, salt)
+        
+        if pin_hash == stored_hash:
+            self.attempts = 0
+            return True
+        else:
+            self.attempts += 1
+            self.last_attempt_time = time.time()
+            
+            if self.attempts >= self.MAX_LOGIN_ATTEMPTS:
+                self.is_locked = True
+            
+            return False
+    
+    def pin_exists(self) -> bool:
+        """Check if PIN is set."""
+        row = self.db.execute(
+            "SELECT value FROM app_settings WHERE key = 'pin_hash'"
+        ).fetchone()
+        return row is not None and row[0] is not None
+    
+    def get_remaining_lock_time(self) -> int:
+        """Get remaining lock time in seconds."""
+        if not self.is_locked or not self.last_attempt_time:
+            return 0
+        
+        elapsed = time.time() - self.last_attempt_time
+        remaining = self.LOGIN_TIMEOUT_SECONDS - elapsed
+        
+        if remaining <= 0:
+            self.is_locked = False
+            self.attempts = 0
+            return 0
+        
+        return int(remaining)
+    
+    def reset_attempts(self):
+        """Reset login attempts counter."""
+        self.attempts = 0
+        self.is_locked = False
+        self.last_attempt_time = None
