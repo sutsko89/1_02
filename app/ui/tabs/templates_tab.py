@@ -1,5 +1,5 @@
 """
-Вкладка "Шаблоны" — заглушка.
+Вкладка "Шаблоны" — базовая реализация.
 """
 
 from PyQt6.QtWidgets import (
@@ -10,12 +10,22 @@ from PyQt6.QtWidgets import (
     QTableWidget,
 )
 
+from app.db.database import Database
+from app.domain.services import TransactionService
+
 
 class TemplatesTab(QWidget):
-    """Вкладка для управления шаблонами операций."""
+    """Вкладка для управления шаблонами операций.
 
-    def __init__(self, parent=None):
+    Пока использует базовый интерфейс, но уже принимает db,
+    чтобы работать с TransactionService и избежать ошибок
+    при передаче db из MainWindow.
+    """
+
+    def __init__(self, db: Database | None = None, parent=None):
         super().__init__(parent)
+        self.db = db or Database()
+        self.transaction_service = TransactionService(self.db)
         self._init_ui()
 
     def _init_ui(self) -> None:
