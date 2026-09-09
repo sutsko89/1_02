@@ -1,57 +1,31 @@
 """
-Доменный слой приложения "Казначей".
-
-Экспорт основных классов и функций.
+Domain layer for Kaznachei application.
+Contains business logic, models, services, and validators.
 """
-from app.domain.models import Category, Transaction, AppSettings, SchemaVersion
-from app.domain.validators import (
-    validate_category_name,
-    validate_transaction_amount,
-    validate_date_iso,
-    validate_monthly_limit,
-    validate_pin_code,
-    validate_password,
-    validate_currency,
-    validate_type,
-)
-from app.domain.exceptions import (
-    DomainError,
-    ValidationError,
-    CategoryHasTransactionsError,
-    NotFoundError,
-    BusinessRuleError,
-)
+
+from app.domain.models import Category, Transaction, AppSettings
+from app.domain.exceptions import ValidationError, DatabaseError
+
 from app.domain.services import (
-    BalanceService,
     CategoryService,
     TransactionService,
-    BudgetService,
+    BalanceService,
+    AppSettingsService,
 )
 
 __all__ = [
-    # Модели
-    "Category",
-    "Transaction",
-    "AppSettings",
-    "SchemaVersion",
-    # Валидаторы
-    "validate_category_name",
-    "validate_transaction_amount",
-    "validate_date_iso",
-    "validate_monthly_limit",
-    "validate_pin_code",
-    "validate_password",
-    "validate_currency",
-    "validate_type",
-    # Исключения
-    "DomainError",
-    "ValidationError",
-    "CategoryHasTransactionsError",
-    "NotFoundError",
-    "BusinessRuleError",
-    # Сервисы
-    "BalanceService",
-    "CategoryService",
-    "TransactionService",
-    "BudgetService",
+    # Models
+    'Category',
+    'Transaction',
+    'AppSettings',
+    
+    # Exceptions
+    'ValidationError',
+    'DatabaseError',
+    
+    # Services
+    'CategoryService',
+    'TransactionService',
+    'BalanceService',
+    'AppSettingsService',
 ]
