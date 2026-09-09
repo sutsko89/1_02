@@ -24,29 +24,29 @@ def main():
     app.setOrganizationName("Kaznachei")
     
     # Get database path
-    db_path = app.applicationDirPath() / "kaznachei.db"
-    db_path = str(db_path)
+    db_path = Path(app.applicationDirPath()) / "kaznachei.db"
+    db_path_str = str(db_path)
     
     # Ensure database directory exists
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     
     # Apply migrations
     try:
-        migration_manager = MigrationManager(db_path)
+        migration_manager = MigrationManager(db_path_str)
         migration_manager.apply_all_migrations()
     except Exception as e:
         print(f"Migration error: {e}")
     
     # Create database connection
-    db = Database(db_path)
+    db = Database(db_path_str)
     
     # Show login dialog
-    login = LoginDialog(db, db_path)
+    login = LoginDialog(db, db_path_str)
     if login.exec() != LoginDialog.DialogCode.Accepted:
         return 1
     
     # Show main window
-    window = MainWindow(db, db_path)
+    window = MainWindow(db, db_path_str)
     window.show()
     
     return app.exec()
