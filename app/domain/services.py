@@ -10,8 +10,8 @@ from pathlib import Path
 
 from app.domain.models import Category, Transaction, AppSettings
 from app.domain.validators import (
-    validate_amount, validate_date, validate_category_type,
-    validate_pin_format, validate_category_name
+    validate_transaction_amount, validate_date, validate_category_type,
+    validate_pin_format, validate_category_name, validate_category_limit
 )
 from app.domain.exceptions import ValidationError, DatabaseError
 
@@ -69,7 +69,7 @@ class CategoryService:
         """Create a new category."""
         validate_category_name(name)
         validate_category_type(type)
-        validate_amount(monthly_limit, allow_zero=True)
+        validate_category_limit(monthly_limit)
         
         existing = self.db.execute(
             "SELECT id FROM categories WHERE name = ? AND type = ?",
@@ -102,7 +102,7 @@ class CategoryService:
         """Update an existing category."""
         validate_category_name(name)
         validate_category_type(type)
-        validate_amount(monthly_limit, allow_zero=True)
+        validate_category_limit(monthly_limit)
         
         existing = self.db.execute(
             "SELECT id FROM categories WHERE name = ? AND type = ? AND id != ?",
@@ -257,7 +257,7 @@ class TransactionService:
                            date: str, description: str = "", currency: str = "RUB",
                            is_template: bool = False) -> Transaction:
         """Create a new transaction."""
-        validate_amount(amount)
+        validate_transaction_amount(amount)
         validate_date(date)
         validate_category_type(type)
         
@@ -286,7 +286,7 @@ class TransactionService:
                            category_id: int, date: str, description: str = "",
                            currency: str = "RUB") -> Transaction:
         """Update an existing transaction."""
-        validate_amount(amount)
+        validate_transaction_amount(amount)
         validate_date(date)
         validate_category_type(type)
         
