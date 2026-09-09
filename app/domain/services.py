@@ -172,8 +172,7 @@ class TransactionService:
             raise ValidationError(f"Категория с ID {category_id} не найдена")
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor = self.db.execute(
-            "INSERT INTO transactions (type, amount, category_id, date, description, currency, is_template, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO transactions (type, amount, category_id, date, description, currency, is_template, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (type, amount, category_id, date, description, currency, 1 if is_template else 0, now)
         )
         self.db.commit()
