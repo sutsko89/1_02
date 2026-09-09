@@ -26,6 +26,7 @@ from typing import Optional, TYPE_CHECKING
 from app.domain.services import TransactionService, BalanceService, CategoryService
 from app.domain.validators import ValidationError
 from app.domain.models import Transaction
+from app.ui.dialogs import TransactionDialog
 
 if TYPE_CHECKING:
     from app.db.database import Database
@@ -247,37 +248,10 @@ class OperationsTab(QWidget):
         self._apply_filters()
 
     def _on_add(self) -> None:
-        """Обработчик кнопки добавления операции: добавляет строку в БД и обновляет таблицу."""
-        # Пример: создаём простую операцию расхода "Продукты" на текущую дату
-        try:
-            # Находим/создаём категорию "Продукты" расходов
-            categories = self.category_service.get_categories(type="expense", active_only=True)
-            category = next((c for c in categories if c.name == "Продукты"), None)
-            if category is None:
-                category = self.category_service.create_category("Продукты", "expense", 0.0)
-
-            # Создаём операцию расхода 100 RUB на сегодня
-            today = datetime.now().strftime("%Y-%m-%d")
-            self.transaction_service.create_transaction(
-                type="expense",
-                category_id=category.id,
-                amount=100.0,
-                date=today,
-                description="Тестовая операция",
-                currency="RUB",
-                is_template=False,
-            )
-            
+        """Обработчик кнопки добавления операции: открывает диалог и сохраняет в БД."""
+        dlg = TransactionDialog(self.db, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
             self._load_data()
-            QMessageBox.information(
-                self,
-                "Операция добавлена",
-                "Создана тестовая операция расхода 100.00 ₽ по категории 'Продукты'."
-            )
-        except ValidationError as e:
-            QMessageBox.warning(self, "Ошибка валидации", str(e))
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка", f"Не удалось добавить операцию: {e}")
 
     def _on_template(self) -> None:
         """Обработчик кнопки создания операции по шаблону."""
@@ -288,10 +262,19 @@ class OperationsTab(QWidget):
         QMessageBox.information(self, "Экспорт", "Функция экспорта в CSV будет реализована на следующем этапе.")
 
     def _on_edit(self, index) -> None:
-        """Обработчик двойного клика для редактирования."""
+        """Обработчик двойного клика для редактирования: открывает диалог с текущей операцией."""
         row = index.row()
         trans_id = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-        QMessageBox.information(self, "Редактирование", f"Редактирование операции #{trans_id} будет реализовано на следующем этапе.")
+        
+        try:
+            transaction = self.transaction_service.get_transaction_by_id(trans_id)
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось загрузить операцию: {e}")
+            return
+        
+        dlg = TransactionDialog(self.db, transaction=transaction, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._load_data()
 
     def _show_context_menu(self, pos):
         """Контекстное меню для удаления операции."""
