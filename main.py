@@ -41,12 +41,12 @@ def main():
     db = Database(db_path_str)
     
     # Show login dialog
-    login = LoginDialog(db, db_path_str)
+    login = LoginDialog(db.connection)
     if login.exec() != LoginDialog.DialogCode.Accepted:
         return 1
     
     # Show main window
-    window = MainWindow(db, db_path_str)
+    window = MainWindow(db.connection, db_path_str)
     window.show()
     
     return app.exec()
