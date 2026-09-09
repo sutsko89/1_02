@@ -39,14 +39,15 @@ def main():
     
     # Create database connection
     db = Database(db_path_str)
+    conn = db.get_connection()
     
     # Show login dialog
-    login = LoginDialog(db.connection)
+    login = LoginDialog(conn)
     if login.exec() != LoginDialog.DialogCode.Accepted:
         return 1
     
     # Show main window
-    window = MainWindow(db.connection, db_path_str)
+    window = MainWindow(conn, db_path_str)
     window.show()
     
     return app.exec()
