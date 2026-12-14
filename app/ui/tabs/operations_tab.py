@@ -16,6 +16,8 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QMessageBox,
     QDateEdit,
+    QFileDialog,
+    QDialog,
 )
 from PyQt6.QtCore import Qt, QDate
 from PyQt6.QtGui import QColor
@@ -46,20 +48,16 @@ class OperationsTab(QWidget):
         self._load_data()
 
     def _init_ui(self) -> None:
-        """Инициализация интерфейса вкладки."""
         layout = QVBoxLayout()
         layout.setContentsMargins(10, 10, 10, 10)
 
-        # Панель фильтров
         filter_layout = QHBoxLayout()
 
-        # Поиск
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Поиск по описанию...")
         self.search_input.textChanged.connect(self._on_search_changed)
         filter_layout.addWidget(self.search_input)
 
-        # Тип операции
         self.type_filter = QComboBox()
         self.type_filter.addItem("Все типы", "")
         self.type_filter.addItem("Доходы", "income")
@@ -67,14 +65,12 @@ class OperationsTab(QWidget):
         self.type_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.type_filter)
 
-        # Категория
         self.category_filter = QComboBox()
         self.category_filter.addItem("Все категории", None)
         self._load_categories()
         self.category_filter.currentIndexChanged.connect(self._on_filter_changed)
         filter_layout.addWidget(self.category_filter)
 
-        # Дата от
         self.date_from = QDateEdit()
         self.date_from.setDate(QDate.currentDate().addMonths(-1))
         self.date_from.setCalendarPopup(True)
@@ -82,7 +78,6 @@ class OperationsTab(QWidget):
         filter_layout.addWidget(QLabel("С:"))
         filter_layout.addWidget(self.date_from)
 
-        # Дата до
         self.date_to = QDateEdit()
         self.date_to.setDate(QDate.currentDate())
         self.date_to.setCalendarPopup(True)
@@ -90,7 +85,6 @@ class OperationsTab(QWidget):
         filter_layout.addWidget(QLabel("По:"))
         filter_layout.addWidget(self.date_to)
 
-        # Кнопки
         self.add_button = QPushButton("Добавить")
         self.add_button.clicked.connect(self._on_add)
         filter_layout.addWidget(self.add_button)
@@ -99,13 +93,12 @@ class OperationsTab(QWidget):
         self.template_button.clicked.connect(self._on_template)
         filter_layout.addWidget(self.template_button)
 
-        self.export_button = QPushButton("Экспорт")
+        self.export_button = QPushButton("Экспорт CSV")
         self.export_button.clicked.connect(self._on_export)
         filter_layout.addWidget(self.export_button)
 
         layout.addLayout(filter_layout)
 
-        # Таблица операций
         self.table = QTableWidget()
         self.table.setColumnCount(6)
         self.table.setHorizontalHeaderLabels([
@@ -118,11 +111,9 @@ class OperationsTab(QWidget):
         self.table.doubleClicked.connect(self._on_edit)
         layout.addWidget(self.table)
 
-        # Контекстное меню для удаления
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
 
-        # Сводка за период
         summary_layout = QHBoxLayout()
 
         self.income_label = QLabel("Доходы: 0.00 ₽")
@@ -143,7 +134,6 @@ class OperationsTab(QWidget):
         self.setLayout(layout)
 
     def _load_categories(self) -> None:
-        """Загрузка списка категорий в фильтр."""
         try:
             categories = self.category_service.get_categories(active_only=True)
             for cat in categories:
@@ -152,7 +142,6 @@ class OperationsTab(QWidget):
             print(f"Ошибка загрузки категорий: {e}")
 
     def _load_data(self) -> None:
-        """Загрузка операций из БД с применением фильтров."""
         self.table.setRowCount(0)
         
         try:
@@ -161,12 +150,10 @@ class OperationsTab(QWidget):
             for row, trans in enumerate(transactions):
                 self.table.insertRow(row)
                 
-                # Дата
                 date_item = QTableWidgetItem(trans.date)
                 date_item.setData(Qt.ItemDataRole.UserRole, trans.id)
                 self.table.setItem(row, 0, date_item)
                 
-                # Тип
                 type_text = "Доход" if trans.type == "income" else "Расход"
                 type_item = QTableWidgetItem(type_text)
                 if trans.type == "income":
@@ -175,21 +162,17 @@ class OperationsTab(QWidget):
                     type_item.setForeground(QColor("red"))
                 self.table.setItem(row, 1, type_item)
                 
-                # Категория
                 category = self.category_service.get_category_by_id(trans.category_id)
                 cat_item = QTableWidgetItem(category.name)
                 self.table.setItem(row, 2, cat_item)
                 
-                # Сумма
                 amount_item = QTableWidgetItem(f"{trans.amount:,.2f}")
                 amount_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.table.setItem(row, 3, amount_item)
                 
-                # Валюта
                 currency_item = QTableWidgetItem(trans.currency or "RUB")
                 self.table.setItem(row, 4, currency_item)
                 
-                # Комментарий
                 desc_item = QTableWidgetItem(trans.description or "")
                 self.table.setItem(row, 5, desc_item)
             
@@ -199,7 +182,6 @@ class OperationsTab(QWidget):
             QMessageBox.critical(self, "Ошибка", f"Не удалось загрузить операции: {e}")
 
     def _update_summary(self) -> None:
-        """Обновление сводки за период."""
         try:
             result = self.balance_service.calculate_balance(
                 date_from=self._current_filters.get("date_from"),
@@ -213,20 +195,16 @@ class OperationsTab(QWidget):
             print(f"Ошибка расчёта сводки: {e}")
 
     def _apply_filters(self) -> None:
-        """Применение текущих фильтров."""
         self._current_filters = {}
         
-        # Тип
         type_val = self.type_filter.currentData()
         if type_val:
             self._current_filters["type"] = type_val
         
-        # Категория
         cat_id = self.category_filter.currentData()
         if cat_id is not None:
             self._current_filters["category_id"] = cat_id
         
-        # Даты
         date_from = self.date_from.date().toString("yyyy-MM-dd")
         date_to = self.date_to.date().toString("yyyy-MM-dd")
         self._current_filters["date_from"] = date_from
@@ -235,7 +213,6 @@ class OperationsTab(QWidget):
         self._load_data()
 
     def _on_search_changed(self, text: str) -> None:
-        """Обработчик изменения поискового запроса."""
         if text:
             self._current_filters["search"] = text
         elif "search" in self._current_filters:
@@ -243,25 +220,64 @@ class OperationsTab(QWidget):
         self._load_data()
 
     def _on_filter_changed(self) -> None:
-        """Обработчик изменения фильтров."""
         self._apply_filters()
 
     def _on_add(self) -> None:
-        """Обработчик кнопки добавления операции: открывает диалог и сохраняет в БД."""
         dlg = TransactionDialog(self.db, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._load_data()
+            self._load_categories()
 
     def _on_template(self) -> None:
-        """Обработчик кнопки создания операции по шаблону."""
-        QMessageBox.information(self, "Шаблон", "Диалог выбора шаблона будет реализован на следующем этапе.")
+        """Создание операции по шаблону — меню с выбором существующих шаблонов."""
+        from PyQt6.QtWidgets import QMenu
+        templates = self.transaction_service.get_templates()
+        if not templates:
+            QMessageBox.information(self, "Шаблоны", "Нет сохранённых шаблонов. Создайте шаблон во вкладке «Шаблоны».")
+            return
+        menu = QMenu(self)
+        for t in templates:
+            cat = self.category_service.get_category_by_id(t.category_id)
+            label = f"{cat.name}: {t.amount:,.2f} {t.currency or 'RUB'} — {t.description or 'без описания'}"
+            action = menu.addAction(label)
+            action.triggered.connect(lambda checked=False, tid=t.id: self._create_from_template(tid))
+        menu.exec(self.mapToGlobal(self.template_button.pos()))
+
+    def _create_from_template(self, template_id: int) -> None:
+        try:
+            template = self.transaction_service.get_transaction_by_id(template_id)
+            self.transaction_service.create_transaction(
+                type=template.type,
+                category_id=template.category_id,
+                amount=template.amount,
+                date=datetime.now().strftime("%Y-%m-%d"),
+                description=template.description,
+                currency=template.currency or "RUB",
+                is_template=False,
+            )
+            self._load_data()
+            QMessageBox.information(self, "Готово", "Операция создана по шаблону.")
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось создать операцию: {e}")
 
     def _on_export(self) -> None:
-        """Обработчик кнопки экспорта."""
-        QMessageBox.information(self, "Экспорт", "Функция экспорта в CSV будет реализована на следующем этапе.")
+        """Экспорт отфильтрованных операций в CSV."""
+        default_name = f"operations_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Экспорт в CSV", default_name, "CSV Files (*.csv);;All Files (*)"
+        )
+        if not file_path:
+            return
+        try:
+            count = self.transaction_service.export_to_csv(file_path, self._current_filters)
+            QMessageBox.information(
+                self, "Экспорт завершён",
+                f"Экспортировано {count} операций в:\n{file_path}"
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка экспорта", f"Не удалось экспортировать данные:\n{e}")
 
     def _on_edit(self, index) -> None:
-        """Обработчик двойного клика для редактирования: открывает диалог с текущей операцией."""
         row = index.row()
         trans_id = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
         
@@ -276,7 +292,6 @@ class OperationsTab(QWidget):
             self._load_data()
 
     def _show_context_menu(self, pos):
-        """Контекстное меню для удаления операции."""
         row = self.table.rowAt(pos.y())
         if row < 0:
             return

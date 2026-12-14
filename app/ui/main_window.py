@@ -10,9 +10,10 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QHBoxLayout,
+    QMessageBox,
 )
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QFont, QShortcut, QKeySequence
 
 from app.ui.tabs.operations_tab import OperationsTab
 from app.ui.tabs.budgets_tab import BudgetsTab
@@ -27,16 +28,14 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.db = db
         
-        # Заголовок с версией
         from app import APP_VERSION
         self.setWindowTitle(f"Казначей v{APP_VERSION} — Учёт личных финансов")
         self.setMinimumSize(1000, 700)
 
         self._init_ui()
+        self._setup_shortcuts()
 
     def _init_ui(self) -> None:
-        """Инициализация интерфейса главного окна."""
-        # Центральный виджет
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
 
@@ -44,7 +43,6 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         central_widget.setLayout(layout)
 
-        # Заголовок
         header_layout = QHBoxLayout()
 
         title_label = QLabel("Казначей")
@@ -54,7 +52,6 @@ class MainWindow(QMainWindow):
 
         header_layout.addStretch()
 
-        # Кнопка выхода
         logout_button = QPushButton("Выход")
         logout_button.clicked.connect(self._on_logout)
         logout_button.setStyleSheet("""
@@ -75,11 +72,9 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(header_layout)
 
-        # Вкладки
         self.tabs = QTabWidget()
         self.tabs.setFont(QFont("Segoe UI", 11))
         
-        # Передаём db во все вкладки
         if self.db:
             self.operations_tab = OperationsTab(db=self.db)
             self.budgets_tab = BudgetsTab(db=self.db)
@@ -98,10 +93,41 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self.tabs)
 
-    def _on_logout(self) -> None:
-        """Обработчик кнопки выхода (заглушка)."""
-        from PyQt6.QtWidgets import QMessageBox
+    def _setup_shortcuts(self) -> None:
+        """Настройка горячих клавиш."""
+        # Ctrl+N — добавить операцию
+        QShortcut(QKeySequence("Ctrl+N"), self, activated=self._sc_add_operation)
+        # Ctrl+F — фокус на поиск
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._sc_focus_search)
+        # Ctrl+E — экспорт в CSV
+        QShortcut(QKeySequence("Ctrl+E"), self, activated=self._sc_export)
+        # Ctrl+B — создать бэкап
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self._sc_backup)
+        # Ctrl+1..4 — переключение вкладок
+        for i in range(4):
+            QShortcut(
+                QKeySequence(f"Ctrl+{i+1}"),
+                self,
+                activated=lambda idx=i: self.tabs.setCurrentIndex(idx),
+            )
 
+    def _sc_add_operation(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.operations_tab.add_button.click()
+
+    def _sc_focus_search(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.operations_tab.search_input.setFocus()
+
+    def _sc_export(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.operations_tab._on_export()
+
+    def _sc_backup(self) -> None:
+        self.tabs.setCurrentIndex(3)
+        self.settings_tab._on_create_backup()
+
+    def _on_logout(self) -> None:
         reply = QMessageBox.question(
             self,
             "Выход",
@@ -114,9 +140,7 @@ class MainWindow(QMainWindow):
             self.close()
 
     def get_current_tab_index(self) -> int:
-        """Получение индекса текущей вкладки."""
         return self.tabs.currentIndex()
 
     def set_current_tab_index(self, index: int) -> None:
-        """Установка текущей вкладки по индексу."""
         self.tabs.setCurrentIndex(index)
