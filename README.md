@@ -1,116 +1,179 @@
-# Казначей — приложение для учёта личных финансов
+# Казначей — Учёт личных финансов
 
-## Структура проекта
+Локальное desktop-приложение для учёта личных финансов на Python + PyQt6 + SQLite.
+Работает полностью оффлайн, хранит данные в локальном файле и защищает их
+ПИН-кодом/паролем (хэш bcrypt).
+
+![Python](https://img.shields.io/badge/python-3.11+-green)
+![PyQt6](https://img.shields.io/badge/PyQt6-6.5+-blue)
+![Лицензия](https://img.shields.io/badge/license-MIT-yellow)
+
+## ✨ Возможности
+
+- **Учёт доходов и расходов** — быстрый ввод операций с категориями
+- **Категории с лимитами** — месячные лимиты по категориям расходов, прогресс-бары
+- **Шаблоны операций** — создавайте шаблоны для регулярных трат (ЖКХ, подписки)
+- **Поиск и фильтры** — по дате, типу, категории, тексту в описании
+- **Экспорт в CSV** — выгрузка отфильтрованных операций (UTF-8, разделитель `;`)
+- **Резервное копирование** — ручные и автоматические бэкапы перед миграциями, восстановление
+- **Смена ПИН/пароля** — через настройки с проверкой текущего
+- **Безопасность** — bcrypt (work-factor 12), блокировка при 10 неудачных попытках
+
+## 📋 Требования
+
+- Windows 10/11 / Linux / macOS
+- Python 3.11+
+- PyQt6
+
+## 🚀 Установка и запуск
+
+```bash
+git clone https://github.com/sutsko89/1_02.git
+cd 1_02
+python -m venv venv
+source venv/bin/activate   # Linux/macOS
+venv\Scripts\activate      # Windows
+pip install -r requirements.txt
+python main.py
+```
+
+При первом запуске будет предложено создать ПИН-код (4-6 цифр) или пароль (8+ символов).
+
+## 📁 Структура проекта
 
 ```
-kaznachei/
-├── main.py                 # Точка входа, инициализация QApplication, проверка БД и миграций
-├── requirements.txt        # Зависимости проекта
-├── pytest.ini             # Конфигурация pytest
-├── .gitignore             # Игнорируемые файлы
-│
-├── app/                    # Основной пакет приложения
+1_02/
+├── main.py                       # Точка входа
+├── requirements.txt
+├── pytest.ini
+├── app/
 │   ├── __init__.py
-│   ├── config.py          # Константы и настройки
-│   │
-│   ├── db/                # Data Access Layer
-│   │   ├── __init__.py
-│   │   ├── database.py    # Подключение к БД, транзакции
-│   │   ├── migrations.py  # Применение миграций
-│   │   └── backup.py      # Бэкапы БД
-│   │
-│   ├── security/          # Модуль безопасности
-│   │   ├── __init__.py
-│   │   └── auth.py        # Хэширование и проверка ПИН/пароля
-│   │
-│   ├── domain/            # Бизнес-логика
-│   │   ├── __init__.py
-│   │   ├── models.py      # Классы моделей данных
-│   │   ├── validators.py  # Валидация данных
-│   │   └── calculations.py # Подсчёт балансов, лимитов
-│   │
-│   └── ui/                # Presentation Layer
-│       ├── __init__.py
-│       ├── main_window.py # Главное окно с вкладками
-│       ├── login_dialog.py # Окно входа
-│       │
-│       ├── tabs/          # Вкладки главного окна
-│       │   ├── __init__.py
+│   ├── config.py                 # Константы
+│   ├── db/
+│   │   ├── database.py           # Обёртка SQLite, транзакции
+│   │   ├── migrations.py         # Применение SQL-миграций
+│   │   └── backup.py             # Бэкапы и восстановление
+│   ├── domain/
+│   │   ├── models.py             # Category, Transaction, AppSettings
+│   │   ├── services.py           # CRUD + баланс + бюджеты + CSV-экспорт
+│   │   ├── validators.py         # Валидация входных данных
+│   │   └── exceptions.py
+│   ├── security/auth.py          # bcrypt-хэширование ПИН/пароля
+│   └── ui/
+│       ├── login_dialog.py
+│       ├── main_window.py
+│       ├── tabs/
 │       │   ├── operations_tab.py
 │       │   ├── budgets_tab.py
 │       │   ├── templates_tab.py
 │       │   └── settings_tab.py
-│       │
-│       └── dialogs/       # Диалоговые окна
-│           ├── __init__.py
+│       └── dialogs/
 │           ├── transaction_dialog.py
-│           ├── category_dialog.py
-│           └── template_dialog.py
-│
-├── migrations/             # SQL-скрипты миграций
-│   ├── 001_init.sql       # Инициализация БД
+│           └── category_dialog.py
+├── migrations/
+│   ├── 001_init.sql
 │   ├── 002_add_templates.sql
-│   └── 003_add_limits.sql
-│
-├── tests/                  # Тесты
-│   ├── __init__.py
-│   ├── conftest.py        # Фикстуры pytest
-│   ├── test_db.py         # Тесты DAL
-│   ├── test_migrations.py # Тесты миграций
-│   ├── test_domain.py     # Тесты бизнес-логики
-│   └── test_security.py   # Тесты безопасности
-│
-├── scripts/                # Скрипты
-│   ├── generate_test_data.py # Генерация тестовой БД
-│   └── run_tests.sh       # Запуск тестов
-│
-├── backup/                 # Автоматические бэкапы БД (создаётся автоматически)
-└── kaznachei.db           # Файл БД SQLite (создаётся автоматически)
+│   ├── 003_add_limits.sql
+│   └── 004_enforce_constraints.sql   # CHECK-ограничения целостности
+├── tests/                        # pytest-тесты DAL, домена, безопасности
+└── backup/                       # Авто-бэкапы (gitignored)
 ```
 
-## План реализации
+## 🔒 Безопасность
 
-### Этап 1: Базовый скелет (сейчас)
-1. ✅ Создать структуру папок
-2. ✅ Создать `requirements.txt`
-3. ✅ Создать `main.py` — точка входа
-4. ✅ Создать `app/config.py` — конфигурация
-5. ✅ Создать `app/__init__.py`
-6. ✅ Создать `app/db/database.py` — подключение к БД
-7. ✅ Создать `app/db/migrations.py` — применение миграций
-8. ✅ Создать `app/db/backup.py` — бэкапы
-9. ✅ Создать `migrations/001_init.sql` — первая миграция
-10. ✅ Создать `app/security/auth.py` — хэширование ПИН (заглушка)
-11. ✅ Создать `app/ui/login_dialog.py` — окно входа (заглушка)
-12. ✅ Создать `app/ui/main_window.py` — главное окно с вкладками (заглушки)
-13. ✅ Создать базовые тесты в `tests/`
+- ПИН-код/пароль хэшируется **bcrypt** с автоматической солью и work-factor 12
+- Формат хэша в БД: `$2b$12$...` (в `app_settings` по ключу `pin_hash`)
+- Ограничение попыток входа: 10 неудачных → блокировка на 60 секунд
+- Блокировка хранится в памяти процесса — после перезапуска счётчик обнуляется.
+  Для личного компьютера с защитой сеанса это приемлемо; для серверного
+  сценария потребуется персистентное хранение счётчика в БД
+- Все изменения БД — только через параметризованные SQL-запросы и транзакции
+- Автоматический бэкап перед применением каждой миграции
+- Внешние ключи включены (`PRAGMA foreign_keys = ON`),
+  `ON DELETE RESTRICT` на `transactions.category_id`
 
-### Этап 2: Модели данных и бизнес-логика
-1. Реализовать `app/domain/models.py`
-2. Реализовать `app/domain/validators.py`
-3. Реализовать `app/domain/calculations.py`
+## 📊 Модель данных
 
-### Этап 3: Полная реализация UI
-1. Окно операций с таблицей и фильтрами
-2. Окно бюджетов с прогресс-барами
-3. Окно шаблонов
-4. Окно настроек
-5. Диалоги добавления/редактирования
+### categories
+- `id` PRIMARY KEY
+- `name` — название (UNIQUE с type)
+- `type` — `income` | `expense` (CHECK)
+- `is_active` — 1/0
+- `monthly_limit` — лимит месяца (0 = без лимита)
+- `created_at`
 
-### Этап 4: Безопасность
-1. Реальная проверка ПИН с ограничением попыток
-2. Экран создания ПИН при первом запуске
-3. Функция сброса ПИН
+### transactions
+- `id` PRIMARY KEY
+- `type` — `income` | `expense` (CHECK)
+- `amount` — > 0 (CHECK)
+- `category_id` — FK → `categories.id` (ON DELETE RESTRICT)
+- `date` — `YYYY-MM-DD`
+- `description`, `currency`, `is_template`
+- `created_at`, `updated_at`
 
-### Этап 5: Дополнительные миграции
-1. `002_add_templates.sql`
-2. `003_add_limits.sql`
+### app_settings
+- `key` PRIMARY KEY (`pin_hash`, `db_version`, `base_currency`)
+- `value` TEXT
 
-### Этап 6: Тестирование и скрипты
-1. Расширенные тесты
-2. Скрипт генерации тестовых данных
-3. Замеры производительности
+### schema_version
+- `version` PRIMARY KEY
+- `applied_at`
 
----
+## 🧪 Тестирование
 
-Начинаю реализацию Этапа 1.
+```bash
+pytest tests/ -v
+```
+
+Покрытие: DAL (Database), миграции (001–004), доменные модели, сервисы
+(CategoryService, TransactionService, BalanceService, BudgetService),
+валидаторы, безопасность (SecurityModule).
+
+UI-слой на PyQt6 unit-тестами не покрывается.
+
+## ⌨️ Горячие клавиши
+
+| Клавиши | Действие |
+|---|---|
+| `Ctrl+N` | Добавить операцию |
+| `Ctrl+F` | Фокус на поле поиска |
+| `Ctrl+E` | Экспорт в CSV |
+| `Ctrl+B` | Создать бэкап |
+| `Ctrl+1`..`Ctrl+4` | Переключение вкладок |
+
+## 🔧 Миграции БД
+
+SQL-файлы в `migrations/`, именование `NNN_description.sql`. Применяются
+автоматически при запуске `main.py`. Перед каждой миграцией создаётся
+бэкап в `backup/`.
+
+| Версия | Что делает |
+|---|---|
+| 1 | Начальная схема + 15 категорий по умолчанию |
+| 2 | Индексы для выборки шаблонов |
+| 3 | Индексы для отчётов по бюджетам |
+| 4 | CHECK-ограничения `type IN (...)` и `amount > 0`, очистка некорректных строк |
+
+## 📤 Экспорт данных
+
+Кнопка «Экспорт CSV» во вкладке «Операции» (или `Ctrl+E`).
+
+Формат: CSV (UTF-8, разделитель `;`). Колонки:
+Дата, Тип (Доход/Расход), Категория, Сумма, Валюта, Комментарий.
+
+## 🛠️ Сборка исполняемого файла
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --windowed --name Kaznachei main.py
+```
+
+Исполняемый файл появится в `dist/`.
+
+## 📝 Лицензия
+
+MIT. См. [LICENSE](LICENSE).
+
+## 👨‍💻 Автор
+
+sutsko89
