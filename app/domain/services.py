@@ -101,7 +101,6 @@ class BalanceService:
         :param month: Месяц в формате YYYY-MM
         :return: dict с ключами spent, limit, percent, is_over_limit
         """
-        # Валидация формата месяца
         try:
             datetime.strptime(month, "%Y-%m")
         except ValueError:
@@ -110,7 +109,6 @@ class BalanceService:
         conn = self.db.get_connection()
         conn.row_factory = self.db._row_factory
         
-        # Получаем лимит категории
         cursor = conn.execute(
             "SELECT monthly_limit FROM categories WHERE id = :id",
             {"id": category_id}
@@ -122,9 +120,7 @@ class BalanceService:
         
         limit = float(row["monthly_limit"] or 0)
         
-        # Считаем сумму расходов за месяц
         date_from = f"{month}-01"
-        # Последний день месяца
         if month.endswith("-12"):
             date_to = f"{int(month.split('-')[0]) + 1}-01-01"
         else:
@@ -152,7 +148,6 @@ class BalanceService:
         result = cursor.fetchone()
         spent = float(result["spent"])
         
-        # Расчёт процента
         if limit > 0:
             percent = (spent / limit) * 100
         else:
@@ -182,16 +177,6 @@ class CategoryService:
         type: str,
         monthly_limit: float = 0.0,
     ) -> Category:
-        """
-        Создание новой категории.
-        
-        :param name: Имя категории
-        :param type: Тип ("income" или "expense")
-        :param monthly_limit: Месячный лимит (для расходов)
-        :return: Созданная категория
-        :raises ValidationError: Если данные некорректны
-        """
-        # Валидация
         validate_category_name(name)
         validate_type(type)
         validate_monthly_limit(monthly_limit)
@@ -201,7 +186,6 @@ class CategoryService:
         conn = self.db.get_connection()
         conn.row_factory = self.db._row_factory
         
-        # Проверка на уникальность (name, type)
         cursor = conn.execute(
             "SELECT id FROM categories WHERE name = :name AND type = :type",
             {"name": name_stripped, "type": type}
@@ -241,13 +225,6 @@ class CategoryService:
         type: Optional[str] = None,
         active_only: bool = True,
     ) -> List[Category]:
-        """
-        Получение списка категорий.
-        
-        :param type: Фильтр по типу ("income" или "expense")
-        :param active_only: Только активные категории
-        :return: Список категорий
-        """
         conn = self.db.get_connection()
         conn.row_factory = self.db._row_factory
         
@@ -278,13 +255,6 @@ class CategoryService:
         return [Category.from_db_row(row) for row in rows]
     
     def get_category_by_id(self, category_id: int) -> Category:
-        """
-        Получение категории по ID.
-        
-        :param category_id: ID категории
-        :return: Категория
-        :raises NotFoundError: Если категория не найдена
-        """
         conn = self.db.get_connection()
         conn.row_factory = self.db._row_factory
         
@@ -306,18 +276,6 @@ class CategoryService:
         monthly_limit: Optional[float] = None,
         is_active: Optional[bool] = None,
     ) -> Category:
-        """
-        Обновление категории.
-        
-        :param category_id: ID категории
-        :param name: Новое имя (None = не менять)
-        :param monthly_limit: Новый лимит (None = не менять)
-        :param is_active: Новый статус активности (None = не менять)
-        :return: Обновлённая категория
-        :raises NotFoundError: Если категория не найдена
-        :raises ValidationError: Если данные некорректны
-        """
-        # Проверяем существование
         existing = self.get_category_by_id(category_id)
         
         updates = {}
@@ -326,7 +284,6 @@ class CategoryService:
             validate_category_name(name)
             name_stripped = name.strip()
             
-            # Проверка на уникальность (если имя меняется)
             if name_stripped != existing.name:
                 conn = self.db.get_connection()
                 conn.row_factory = self.db._row_factory
@@ -360,21 +317,11 @@ class CategoryService:
         return self.get_category_by_id(category_id)
     
     def delete_category(self, category_id: int, force: bool = False) -> None:
-        """
-        Удаление категории.
-        
-        :param category_id: ID категории
-        :param force: Принудительное удаление (игнорируя наличие операций)
-        :raises NotFoundError: Если категория не найдена
-        :raises CategoryHasTransactionsError: Если у категории есть операции и force=False
-        """
-        # Проверяем существование
         self.get_category_by_id(category_id)
         
         conn = self.db.get_connection()
         conn.row_factory = self.db._row_factory
         
-        # Проверяем наличие операций
         if not force:
             cursor = conn.execute(
                 "SELECT COUNT(*) as cnt FROM transactions WHERE category_id = :id",
@@ -387,7 +334,6 @@ class CategoryService:
                     "Используйте force=True для принудительного удаления."
                 )
         else:
-            # Принудительное удаление: сначала удаляем операции, затем категорию
             conn.execute("DELETE FROM transactions WHERE category_id = :id", {"id": category_id})
         
         conn.execute("DELETE FROM categories WHERE id = :id", {"id": category_id})
@@ -412,26 +358,10 @@ class TransactionService:
         currency: str = "RUB",
         is_template: bool = False,
     ) -> Transaction:
-        """
-        Создание новой операции.
-        
-        :param type: Тип операции ("income" или "expense")
-        :param category_id: ID категории
-        :param amount: Сумма
-        :param date: Дата (YYYY-MM-DD)
-        :param description: Описание (опционально)
-        :param currency: Валюта (по умолчанию RUB)
-        :param is_template: Является ли шаблоном
-        :return: Созданная операция
-        :raises ValidationError: Если данные некорректны
-        :raises NotFoundError: Если категория не найдена
-        """
-        # Валидация
         validate_type(type)
         validate_transaction_amount(amount)
         validate_date_iso(date)
         
-        # Проверка существования категории
         self.category_service.get_category_by_id(category_id)
         
         if description is not None and len(description) > 500:
@@ -479,18 +409,6 @@ class TransactionService:
         self,
         filters: Optional[Dict[str, Any]] = None,
     ) -> List[Transaction]:
-        """
-        Получение списка операций с фильтрами.
-        
-        :param filters: Словарь фильтров:
-            - date_from: начальная дата (YYYY-MM-DD)
-            - date_to: конечная дата (YYYY-MM-DD)
-            - type: тип операции ("income"/"expense")
-            - category_id: ID категории
-            - search: подстрока для поиска в description и названии категории
-            - is_template: фильтр по шаблону (True/False)
-        :return: Список операций
-        """
         if filters is None:
             filters = {}
         
@@ -522,8 +440,6 @@ class TransactionService:
         
         if "search" in filters and filters["search"]:
             search_term = filters["search"]
-            # Для поддержки кириллицы используем несколько паттернов с разным регистром,
-            # т.к. LOWER() не работает с русскими буквами в SQLite
             conditions.append("""(
                 t.description LIKE :search_lower 
                 OR t.description LIKE :search_upper 
@@ -555,13 +471,6 @@ class TransactionService:
         return [Transaction.from_db_row(row) for row in rows]
     
     def get_transaction_by_id(self, transaction_id: int) -> Transaction:
-        """
-        Получение операции по ID.
-        
-        :param transaction_id: ID операции
-        :return: Операция
-        :raises NotFoundError: Если операция не найдена
-        """
         conn = self.db.get_connection()
         conn.row_factory = self.db._row_factory
         
@@ -586,21 +495,10 @@ class TransactionService:
         transaction_id: int,
         **kwargs,
     ) -> Transaction:
-        """
-        Обновление операции.
-        
-        :param transaction_id: ID операции
-        :param kwargs: Поля для обновления (type, amount, category_id, date, description, currency, is_template)
-        :return: Обновлённая операция
-        :raises NotFoundError: Если операция не найдена
-        :raises ValidationError: Если данные некорректны
-        """
-        # Проверяем существование
         existing = self.get_transaction_by_id(transaction_id)
         
         updates = {}
         
-        # Валидация и подготовка обновлений
         if "type" in kwargs and kwargs["type"] is not None:
             validate_type(kwargs["type"])
             updates["type"] = kwargs["type"]
@@ -644,24 +542,54 @@ class TransactionService:
         return self.get_transaction_by_id(transaction_id)
     
     def delete_transaction(self, transaction_id: int) -> None:
-        """
-        Удаление операции.
-        
-        :param transaction_id: ID операции
-        :raises NotFoundError: Если операция не найдена
-        """
-        # Проверяем существование
         self.get_transaction_by_id(transaction_id)
         
         conn = self.db.get_connection()
         conn.execute("DELETE FROM transactions WHERE id = :id", {"id": transaction_id})
+
+    def export_to_csv(
+        self,
+        filepath: str,
+        filters: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """
+        Экспорт операций в CSV-файл (UTF-8, разделитель ';').
+        
+        :param filepath: Путь к выходному файлу.
+        :param filters: Опциональные фильтры (как в get_transactions).
+        :return: Количество экспортированных операций.
+        """
+        import csv
+
+        transactions = self.get_transactions(filters)
+
+        categories = {
+            c.id: c.name
+            for c in self.category_service.get_categories(active_only=False)
+        }
+
+        with open(filepath, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f, delimiter=";")
+            writer.writerow(
+                ["Дата", "Тип", "Категория", "Сумма", "Валюта", "Комментарий"]
+            )
+            for trans in transactions:
+                type_label = "Доход" if trans.type == "income" else "Расход"
+                cat_name = categories.get(trans.category_id, "")
+                writer.writerow(
+                    [
+                        trans.date,
+                        type_label,
+                        cat_name,
+                        f"{trans.amount:.2f}",
+                        trans.currency or "RUB",
+                        trans.description or "",
+                    ]
+                )
+
+        return len(transactions)
     
     def get_templates(self) -> List[Transaction]:
-        """
-        Получение списка шаблонов операций.
-        
-        :return: Список шаблонов
-        """
         return self.get_transactions({"is_template": True})
 
 
@@ -678,26 +606,11 @@ class BudgetService:
         self.category_service = CategoryService(db)
     
     def get_budgets_summary(self, month: str) -> List[Dict[str, Any]]:
-        """
-        Получение сводки по бюджетам за месяц.
-        
-        :param month: Месяц в формате YYYY-MM
-        :return: Список словарей с информацией по каждой категории расходов:
-            - category_id
-            - name
-            - spent
-            - limit
-            - percent
-            - is_over_limit
-            Отсортировано: сначала категории с is_over_limit=True
-        """
-        # Валидация формата месяца
         try:
             datetime.strptime(month, "%Y-%m")
         except ValueError:
             raise ValidationError("Месяц должен быть в формате YYYY-MM")
         
-        # Получаем все активные категории расходов
         categories = self.category_service.get_categories(type="expense", active_only=True)
         
         budgets = []
@@ -716,7 +629,6 @@ class BudgetService:
                 "is_over_limit": progress["is_over_limit"],
             })
         
-        # Сортировка: сначала превысившие лимит
         budgets.sort(key=lambda x: (not x["is_over_limit"], -x["percent"]))
         
         return budgets
