@@ -5,7 +5,7 @@ import { ReactNode, useCallback, useEffect, useState } from "react";
 import { RecurringDialog, TransactionDialog, applyTemplate } from "@/components/dialogs";
 import { confirmRequest, toast } from "@/components/feedback";
 import { Category, RecurringRule, TxInput } from "@/types-ui";
-import { FREQUENCY_LABELS } from "@/domain/format";
+import { FREQUENCY_LABELS, todayIso } from "@/domain/format";
 import { formatMoney } from "@/domain/money";
 import {
   deleteRecurringRule,
@@ -13,6 +13,7 @@ import {
   listCategories,
   listRecurringRules,
   listTemplates,
+  nextRecurringDate,
 } from "@/db/repo";
 
 type TemplateRow = {
@@ -34,6 +35,7 @@ export function TemplatesTab(): ReactNode {
   const [txEditing, setTxEditing] = useState<TxInput & { id?: string } | null>(null);
   const [recurringOpen, setRecurringOpen] = useState(false);
   const [recurringEditing, setRecurringEditing] = useState<RecurringRule | null>(null);
+  const [nextDates, setNextDates] = useState<Map<string, string | null>>(new Map());
 
   const load = useCallback(async () => {
     const [tpl, rulesList, cats] = await Promise.all([
@@ -43,6 +45,14 @@ export function TemplatesTab(): ReactNode {
     ]);
     setCategoryNames(new Map(cats.map((c) => [c.id, c.name])));
     setRules(rulesList);
+    // v1.5.1: «след.» — вычисленная ближайшая дата платежа (с учётом
+    // endDate/skippedDates), а не статичный startDate правила.
+    const today = todayIso();
+    const nextMap = new Map<string, string | null>();
+    for (const r of rulesList) {
+      nextMap.set(r.id, await nextRecurringDate(r, today));
+    }
+    setNextDates(nextMap);
     setTemplates(
       tpl.map((t) => ({
         id: t.id,
@@ -59,6 +69,14 @@ export function TemplatesTab(): ReactNode {
 
   useEffect(() => {
     load().catch(() => undefined);
+  }, [load]);
+
+  // v1.5.1: быстрый ввод «+» с любой вкладки — перечитываем данные по событию
+  // (раньше событие kaznachei-data-changed слушала только вкладка «Операции»).
+  useEffect(() => {
+    const onDataChanged = () => void load().catch(() => undefined);
+    window.addEventListener("kaznachei-data-changed", onDataChanged);
+    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
   }, [load]);
 
   return (
@@ -107,7 +125,8 @@ export function TemplatesTab(): ReactNode {
                   </p>
                   <p className="truncate text-xs text-muted">
                     {FREQUENCY_LABELS[r.frequency] ?? r.frequency}
-                    {(r.interval ?? 1) > 1 ? ` ×${r.interval}` : ""} · след.: {r.startDate}
+                    {(r.interval ?? 1) > 1 ? ` ×${r.interval}` : ""} · след.: {nextDates.get(r.id) ?? "—"}
+                    {r.endDate ? ` · до ${r.endDate}` : ""}
                     {r.isPaused ? " · пауза" : ""}
                   </p>
                 </div>
@@ -156,7 +175,7 @@ export function TemplatesTab(): ReactNode {
                   onClick={() =>
                     void (async () => {
                       const { skipNextRecurring } = await import("@/db/repo");
-                      const date = await skipNextRecurring(r.id, new Date().toISOString().slice(0, 10));
+                      const date = await skipNextRecurring(r.id, todayIso());
                       await load();
                       toast(date ? `Ближайший платёж ${date} пропущен` : "Нет будущих платежей", date ? "success" : "info");
                     })()
@@ -169,7 +188,7 @@ export function TemplatesTab(): ReactNode {
                   onClick={() =>
                     void (async () => {
                       const { applyRecurringNow } = await import("@/db/repo");
-                      const tx = await applyRecurringNow(r.id, new Date().toISOString().slice(0, 10));
+                      const tx = await applyRecurringNow(r.id, todayIso());
                       await load();
                       toast(tx ? `Создано на ${tx.date}` : "Нет будущих платежей", tx ? "success" : "info");
                     })()

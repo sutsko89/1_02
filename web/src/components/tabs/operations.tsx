@@ -527,12 +527,20 @@ export function OperationsTab(): ReactNode {
                     key={t.id}
                     onClick={() =>
                       void (async () => {
+                        // v1.5.1: accountId обязателен по схеме — шаблон без счёта
+                        // при фильтре «Все счета» больше не создаёт операцию с
+                        // пустым accountId (молчаливая битая запись).
+                        const accountId = t.accountId || (accountFilter !== "all" ? accountFilter : "");
+                        if (!accountId) {
+                          toast("У шаблона не указан счёт — выберите счёт в фильтре или откройте операцию вручную", "error", 4500);
+                          return;
+                        }
                         const { saveTransaction } = await import("@/db/repo");
                         await saveTransaction({
                           type: t.type,
                           amountMinor: t.amountMinor,
                           currency: t.currency,
-                          accountId: t.accountId || (accountFilter !== "all" ? accountFilter : ""),
+                          accountId,
                           toAccountId: null,
                           categoryId: t.categoryId,
                           date: todayIso(),

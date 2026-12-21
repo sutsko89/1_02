@@ -42,4 +42,20 @@ describe("suggestCategory", () => {
     ];
     expect(suggestCategory("продукты", manyFood, categories)?.id).toBe("cat-food");
   });
+
+  it("окно 500 берёт СВЕЖИЕ операции (массив newest-first, v1.5.1)", () => {
+    // 500 свежих операций «Продукты» в начале массива (newest-first),
+    // «бензин» — самая СТАРАЯ (index 500, за границей окна). Раньше окно
+    // шло с конца массива и подсказка находила именно старый «бензин».
+    const fresh = Array.from({ length: 500 }, (_, i) => ({
+      description: `прочее траты номер ${i}`,
+      categoryId: "cat-food",
+      deletedAt: null,
+    }));
+    const txs = [
+      ...fresh,
+      { description: "Лукойл бензин", categoryId: "cat-gas", deletedAt: null },
+    ];
+    expect(suggestCategory("бензин", txs, categories)).toBeNull();
+  });
 });

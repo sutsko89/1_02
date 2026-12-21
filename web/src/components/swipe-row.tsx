@@ -72,16 +72,20 @@ export function SwipeRow({
 
   return (
     <div className="relative overflow-hidden rounded-xl">
-      {/* Подложки-подсказки под строкой */}
+      {/* Подложки-подсказки под строкой. v1.5.1: выравнивание исправлено —
+          свайп ВЛЕВО сдвигает строку влево и открывает ПРАВЫЙ край, поэтому
+          «Удалить» стоит у правого края (justify-end); свайп ВПРАВО открывает
+          левый край — «Дублировать» у левого (justify-start). Раньше метки
+          были на противоположных краях: при свайпе открывался пустой фон. */}
       <div
-        className={`absolute inset-0 flex items-center justify-start rounded-xl bg-red-500 px-4 transition-opacity ${
+        className={`absolute inset-0 flex items-center justify-end rounded-xl bg-red-500 px-4 transition-opacity ${
           showLeft ? "opacity-100" : "opacity-0"
         }`}
       >
         <span className="text-sm font-semibold text-white">🗑 {leftLabel}</span>
       </div>
       <div
-        className={`absolute inset-0 flex items-center justify-end rounded-xl bg-emerald-600 px-4 transition-opacity ${
+        className={`absolute inset-0 flex items-center justify-start rounded-xl bg-emerald-600 px-4 transition-opacity ${
           showRight ? "opacity-100" : "opacity-0"
         }`}
       >
