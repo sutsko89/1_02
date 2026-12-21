@@ -18,7 +18,9 @@ import android.webkit.WebViewClient;
 
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -126,16 +128,34 @@ public class MainActivity extends Activity {
         return mask == Configuration.UI_MODE_NIGHT_YES;
     }
 
-    /** Фон root-контейнера и WebView: без белых полос на вырезах/панелях до загрузки web-темы. */
+    /** Фон root-контейнера и WebView: без белых полос на вырезах/панелях до загрузки web-темы.
+     *  v1.5.1: иконки статус-бара контрастируют с фоном — на светлом фоне
+     *  тёмные иконки (setAppearanceLightStatusBars), на тёмном — светлые. */
     void applyThemeBackground(boolean dark) {
         int color = dark ? BG_DARK : BG_LIGHT;
         if (rootContainer != null) rootContainer.setBackgroundColor(color);
         if (webView != null) webView.setBackgroundColor(color);
+        updateStatusBarAppearance(!dark);
     }
 
     /** Вызов из KaznacheiBridge.setContainerBackground: фон контейнера синхронизируется с web-темой. */
     void setContainerBackgroundColor(int color) {
         if (rootContainer != null) rootContainer.setBackgroundColor(color);
+        // v1.5.1: web-тема может отличаться от системной — контраст иконок
+        // статус-бара считаем по яркости фона контейнера.
+        updateStatusBarAppearance(android.graphics.Color.luminance(color) > 0.5f);
+    }
+
+    /** v1.5.1: светлый фон → тёмные иконки статус-бара (и наоборот). */
+    private void updateStatusBarAppearance(boolean lightBackground) {
+        if (getWindow() == null) return;
+        try {
+            WindowInsetsControllerCompat controller =
+                    WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+            controller.setAppearanceLightStatusBars(lightBackground);
+        } catch (IllegalStateException ignored) {
+            // окно ещё не прикреплено — пропускаем
+        }
     }
 
     @Override
