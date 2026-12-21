@@ -5,6 +5,7 @@
  * процесс идемпотентным (повторный запуск не создаёт дубликаты).
  */
 import { RecurringRule } from "@/db/schema";
+import { localTodayIso } from "./format";
 
 export type Frequency = RecurringRule["frequency"];
 
@@ -20,8 +21,13 @@ export function isoToDate(iso: string): Date {
   return new Date(`${iso}T00:00:00Z`);
 }
 
+/**
+ * Сегодняшняя дата — ЛОКАЛЬНЫЙ календарный день (v1.5.1: во Владивостоке
+ * (UTC+10) UTC-вариант до 10:00 утра давал «вчерашний» день — автоплатежи
+ * создавались за завтра/вчера).
+ */
 export function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+  return localTodayIso();
 }
 
 export function addDays(iso: string, days: number): string {
@@ -92,12 +98,17 @@ export function isoWeekday(iso: string): number {
 /**
  * Даты к применению: (lastAppliedDate, today] либо [startDate, today],
  * если правило ещё ни разу не применялось.
+ *
+ * v1.5.1 (P1): правило с endDate не создаёт операции после даты окончания —
+ * раньше endDate игнорировался, и «завершённые» правила продолжали заливать
+ * пропущенные даты (до капа 200).
  */
 export function dueDates(rule: RecurringRule, today: string, cap = 200): string[] {
   const dates: string[] = [];
   let cursor = rule.lastAppliedDate ? nextOccurrence(rule, rule.lastAppliedDate) : rule.startDate;
   let guard = 0;
   while (cursor <= today && dates.length < cap && guard < cap * 2) {
+    if (rule.endDate && cursor > rule.endDate) break;
     if (!rule.skippedDates.includes(cursor)) dates.push(cursor);
     cursor = nextOccurrence(rule, cursor);
     guard++;

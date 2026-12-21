@@ -1,13 +1,27 @@
 /** Форматирование дат/месяцев (реплика v1.4.0) и служебные константы UI. */
 
+/**
+ * Локальная ISO-дата из Date (v1.5.1, P1): календарный день в ЧАСОВОМ ПОЯСЕ
+ * устройства, а не в UTC. `toISOString().slice(0, 10)` во Владивостоке (UTC+10)
+ * до 10:00 утра возвращает ВЧЕРАШНИЙ день: «Сегодня» в ленте, свайп-дублирование
+ * на сегодня и даты автоплатежей уезжали на сутки назад.
+ */
+export function localIso(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+export function localTodayIso(): string {
+  return localIso(new Date());
+}
+
 export function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+  return localTodayIso();
 }
 
 export function yesterdayIso(): string {
   const d = new Date();
   d.setDate(d.getDate() - 1);
-  return d.toISOString().slice(0, 10);
+  return localIso(d);
 }
 
 /** "Сегодня" / "Вчера" / "5 марта". */
