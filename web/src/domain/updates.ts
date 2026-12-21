@@ -89,6 +89,11 @@ export function parseChecksums(text: string): Map<string, string> {
   return map;
 }
 
+/** URL файла checksums.txt рядом с APK в том же релизе (v1.5.1). */
+export function checksumUrlFor(downloadUrl: string): string {
+  return downloadUrl.replace(/\/[^/]+$/, "/checksums.txt");
+}
+
 export async function checkForUpdates(): Promise<UpdateInfo> {
   try {
     const res = await fetch(LATEST_API, {
@@ -133,6 +138,12 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
  * Запуск обновления (T0.3): скачивает checksums.txt из релиза, извлекает SHA-256
  * для APK и передаёт в нативный KaznacheiBridge.installUpdate(url, version, sha256).
  * Нативная сторона повторно проверяет allowlist домена и контрольную сумму.
+ *
+ * ФИКС v1.5.1: fetch checksums.txt из WebView падал по CORS — github.com
+ * редиректит на release-assets.githubusercontent.com БЕЗ Access-Control-Allow-Origin
+ * (api.github.com работает, поэтому «обновление доступно» было видно, а сумма — нет).
+ * Теперь после неудачного window.fetch текст запрашивается нативно через
+ * KaznacheiBridge.fetchText (HTTP без CORS, домен ограничен allowlist).
  */
 export async function startUpdate(info: UpdateInfo): Promise<string | null> {
   if (info.status !== "update-available") return null;
@@ -142,16 +153,25 @@ export async function startUpdate(info: UpdateInfo): Promise<string | null> {
   if (bridge && info.downloadUrl) {
     let sha256 = info.sha256 ?? "";
     if (!sha256) {
+      const checksumUrl = checksumUrlFor(info.downloadUrl);
+      const apkName = info.downloadUrl.split("/").pop()?.toLowerCase() ?? "";
+      let text: string | null = null;
       try {
-        const checksumUrl = info.downloadUrl.replace(/\/[^/]+$/, "/checksums.txt");
+        // Обычный fetch: работает в браузере; в WebView часто блокируется CORS.
         const res = await fetch(checksumUrl, { cache: "no-store" });
-        if (res.ok) {
-          const apkName = info.downloadUrl.split("/").pop()?.toLowerCase() ?? "";
-          sha256 = parseChecksums(await res.text()).get(apkName) ?? "";
-        }
+        if (res.ok) text = await res.text();
       } catch {
-        // checksums.txt недоступен — ниже будет отказ с понятной ошибкой.
+        // CORS/сеть — пробуем нативный мост ниже.
       }
+      if (text === null && typeof bridge.fetchText === "function") {
+        // Нативный GET: CORS не применяется; allowlist домена проверен в Java.
+        try {
+          text = bridge.fetchText(checksumUrl) || null;
+        } catch {
+          // allowlist/сеть — ниже отказ с понятной ошибкой.
+        }
+      }
+      if (text) sha256 = parseChecksums(text).get(apkName) ?? "";
     }
     if (!sha256) return "Не удалось получить контрольную сумму обновления (checksums.txt)";
     try {
