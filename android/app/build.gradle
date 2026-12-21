@@ -1,0 +1,69 @@
+plugins {
+    id 'com.android.application'
+}
+
+// signingConfigs читаются ТОЛЬКО из переменных окружения (T0.2):
+// KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD.
+// В CI (release.yml) keystore разворачивается из секрета KEYSTORE_BASE64.
+def keystorePath = System.getenv("KEYSTORE_PATH")
+def keystorePassword = System.getenv("KEYSTORE_PASSWORD")
+def keyAlias = System.getenv("KEY_ALIAS")
+def keyPassword = System.getenv("KEY_PASSWORD")
+
+android {
+    namespace 'site.zai_ai.kaznachei_si8l.twa'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'site.zai_ai.kaznachei_si8l.twa'
+        minSdk 24          // T0.2: совместимость с выпущенным v1.4.0
+        targetSdk 35       // T0.2: целевой API 35
+        versionCode 7      // строго +1 к v1.4.0 (versionCode 6)
+        versionName "1.4.1"
+    }
+
+    signingConfigs {
+        release {
+            if (keystorePath != null) {
+                storeFile file(keystorePath)
+                storePassword keystorePassword
+                keyAlias keyAlias
+                keyPassword keyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (keystorePath != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            // Без applicationIdSuffix: сборка должна оставаться тем же пакетом
+            // (site.zai_ai.kaznachei_si8l.twa) для установки поверх релиза.
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    // Статический экспорт Next.js содержит каталоги `_next/` и `.well-known/`,
+    // которые aapt2 по умолчанию игнорирует (паттерн `_*` и `.*`).
+    // Переопределяем ignore-assets: Next.js-экспорт упаковывается полностью.
+    androidResources {
+        ignoreAssetsPattern '!.svn:!.git:!.gitignore:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~'
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.13.1' // FileProvider (UpdateFileProvider, T0.2)
+}

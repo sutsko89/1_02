@@ -1,0 +1,334 @@
+package site.zai_ai.kaznachei_si8l.twa;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.util.Base64;
+import android.webkit.JavascriptInterface;
+import android.widget.Toast;
+
+import androidx.core.content.ContextCompat;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.regex.Pattern;
+
+/**
+ * Мост JS → нативный код (addJavascriptInterface("KaznacheiBridge")).
+ *
+ * T0.3/T0.4:
+ *  - installUpdate(url, version, expectedSha256): allowlist домена
+ *    https://github.com/sutsko89/1_02/releases/download/ только; SHA-256
+ *    сверяется повторно в нативном коде после скачивания (UpdateCompleteReceiver);
+ *  - saveFile(filename, contentBase64, mimeType): basename + белый список
+ *    символов, запрет «..» и «/», лимит 50 МБ, MediaStore.Downloads (API 29+)
+ *    или legacy-ветка Downloads с runtime-разрешением (API 24–28);
+ *  - версия сравнивается по semver на стороне JS (T0.3.4).
+ */
+public class KaznacheiBridge {
+
+    /** T0.3.2: единственный разрешённый префикс URL обновления. */
+    public static final String ALLOWED_UPDATE_PREFIX =
+            "https://github.com/sutsko89/1_02/releases/download/";
+    private static final long MAX_SAVE_BYTES = 50L * 1024 * 1024; // T0.4.5: ≤ 50 МБ
+    private static final Pattern SAFE_FILENAME = Pattern.compile("[^A-Za-z0-9._\\- ]");
+    private static final Pattern HEX_64 = Pattern.compile("^[0-9a-fA-F]{64}$");
+    private static final Pattern SEMVER = Pattern.compile("^\\d+(\\.\\d+){0,3}$");
+
+    public static final String PREFS = "kaznachei_updates";
+    public static final String KEY_PENDING_ID = "pendingUpdateId";
+    public static final String KEY_PENDING_SHA = "pendingUpdateSha";
+    public static final String KEY_PENDING_VERSION = "pendingUpdateVersion";
+    public static final String KEY_PENDING_NAME = "pendingUpdateName";
+    public static final String UPDATES_DIR = "updates";
+    public static final String UPDATE_APK_NAME = "kaznachei-update.apk";
+    public static final String CHANNEL_UPDATES = "updates";
+
+    static final int REQUEST_WRITE_STORAGE = 2001;
+
+    private final MainActivity activity;
+    private PendingSave pendingSave;
+
+    KaznacheiBridge(MainActivity activity) {
+        this.activity = activity;
+    }
+
+    // ------------------------------------------------------------------
+    // Обновление APK (T0.3)
+    // ------------------------------------------------------------------
+
+    /**
+     * JS вызывает: KaznacheiBridge.installUpdate(url, version, expectedSha256).
+     * Возвращает "ok" или текст ошибки (тост показывает JS).
+     */
+    @JavascriptInterface
+    public String installUpdate(String url, String version, String expectedSha256) {
+        if (url == null || version == null || expectedSha256 == null) {
+            return "Некорректные параметры обновления";
+        }
+        if (!url.startsWith(ALLOWED_UPDATE_PREFIX)) {
+            return "Домен обновления не входит в allowlist";
+        }
+        if (!url.startsWith("https://")) {
+            return "Разрешены только https-ссылки";
+        }
+        if (!SEMVER.matcher(version.trim()).matches()) {
+            return "Некорректная версия обновления";
+        }
+        if (!HEX_64.matcher(expectedSha256.trim()).matches()) {
+            return "Некорректная контрольная сумма обновления";
+        }
+        // Разрешение уведомлений (API 33+) — запрос в момент запуска обновления (T0.2).
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                    REQUEST_WRITE_STORAGE + 1);
+        }
+
+        try {
+            cleanupUpdatesDir(activity);
+            DownloadManager dm = (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) return "DownloadManager недоступен";
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            request.setTitle("Казначей v" + version.trim());
+            request.setDescription("Скачивание обновления приложения");
+            request.setMimeType("application/vnd.android.package-archive");
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            // Приватный внешний каталог приложения: без разрешений на API 29+.
+            request.setDestinationInExternalFilesDir(activity, Environment.DIRECTORY_DOWNLOADS,
+                    UPDATES_DIR + "/" + UPDATE_APK_NAME);
+
+            long id = dm.enqueue(request);
+            activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_PENDING_ID, id)
+                    .putString(KEY_PENDING_SHA, expectedSha256.trim().toLowerCase(java.util.Locale.ROOT))
+                    .putString(KEY_PENDING_VERSION, version.trim())
+                    .putString(KEY_PENDING_NAME, UPDATE_APK_NAME)
+                    .apply();
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка запуска скачивания: " + e.getMessage();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Сохранение файлов (T0.4.5)
+    // ------------------------------------------------------------------
+
+    /**
+     * JS вызывает: KaznacheiBridge.saveFile(filename, contentBase64, mimeType).
+     * Результат тостом из нативного кода (как в v1.4.0).
+     */
+    @JavascriptInterface
+    public void saveFile(String filename, String contentBase64, String mimeType) {
+        final String safeName = sanitizeFilename(filename);
+        final String mime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
+        final byte[] bytes;
+        try {
+            bytes = Base64.decode(contentBase64 == null ? "" : contentBase64, Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            toast("Не удалось сохранить: некорректные данные");
+            return;
+        }
+        if (bytes.length == 0) {
+            toast("Не удалось сохранить: пустой файл");
+            return;
+        }
+        if (bytes.length > MAX_SAVE_BYTES) {
+            toast("Не удалось сохранить: файл больше 50 МБ");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            // API 29+: MediaStore.Downloads без разрешений (T0.2).
+            saveViaMediaStore(safeName, mime, bytes);
+        } else if (ContextCompat.checkSelfPermission(activity, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED) {
+            saveLegacy(safeName, bytes);
+        } else {
+            // API 24–28: запрашиваем разрешение и завершаем запись после ответа.
+            pendingSave = new PendingSave(safeName, bytes);
+            activity.requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                    REQUEST_WRITE_STORAGE);
+        }
+    }
+
+    void onRequestPermissionsResult(int requestCode, int[] grantResults) {
+        if (requestCode == REQUEST_WRITE_STORAGE && pendingSave != null) {
+            PendingSave save = pendingSave;
+            pendingSave = null;
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                saveLegacy(save.filename, save.bytes);
+            } else {
+                toast("Нет разрешения на запись в Downloads");
+            }
+        }
+    }
+
+    void onActivityResult(int requestCode, int resultCode, Intent data) {
+        // Зарезервировано: файловый выбор обрабатывается в MainActivity.
+    }
+
+    private static final class PendingSave {
+        final String filename;
+        final byte[] bytes;
+
+        PendingSave(String filename, byte[] bytes) {
+            this.filename = filename;
+            this.bytes = bytes;
+        }
+    }
+
+    /** T0.4.5: basename + белый список символов, запрет «..» и «/». */
+    static String sanitizeFilename(String filename) {
+        String name = filename == null ? "file" : filename;
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0) name = name.substring(slash + 1);
+        name = name.replace("..", "_").trim();
+        if (name.isEmpty() || name.equals(".")) name = "file";
+        String cleaned = SAFE_FILENAME.matcher(name).replaceAll("_");
+        return cleaned.isEmpty() ? "file" : cleaned;
+    }
+
+    private void saveViaMediaStore(String filename, String mime, byte[] bytes) {
+        try {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, filename);
+            values.put(android.provider.MediaStore.Downloads.MIME_TYPE, mime);
+            android.net.Uri uri;
+            if (Build.VERSION.SDK_INT >= 29) {
+                uri = activity.getContentResolver().insert(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            } else {
+                uri = null;
+            }
+            if (uri == null) {
+                toast("Не удалось сохранить файл");
+                return;
+            }
+            try (OutputStream os = activity.getContentResolver().openOutputStream(uri)) {
+                if (os == null) throw new IOException("null stream");
+                os.write(bytes);
+            }
+            toast("Сохранено в Downloads: " + filename);
+        } catch (Exception e) {
+            toast("Не удалось сохранить: " + e.getMessage());
+        }
+    }
+
+    private void saveLegacy(String filename, byte[] bytes) {
+        try {
+            File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!downloads.exists() && !downloads.mkdirs()) {
+                throw new IOException("не удалось создать каталог Downloads");
+            }
+            File target = new File(downloads, filename);
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(target)) {
+                fos.write(bytes);
+            }
+            toast("Сохранено в Downloads: " + filename);
+        } catch (Exception e) {
+            toast("Не удалось сохранить: " + e.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Вспомогательное
+    // ------------------------------------------------------------------
+
+    /** Текущая версия нативной обёртки (versionName). */
+    @JavascriptInterface
+    public String getAppVersion() {
+        return BuildConfig.VERSION_NAME;
+    }
+
+    /** T0.3.3: удаление старых скачанных APK из updates/ (files-path). */
+    static void cleanupUpdatesDir(Context context) {
+        File dir = updatesDir(context);
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+        }
+    }
+
+    static File updatesDir(Context context) {
+        File dir = new File(context.getFilesDir(), UPDATES_DIR);
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    static void ensureNotificationChannel(Context context) {
+        if (Build.VERSION.SDK_INT >= 26) { // T0.2: ветвление API 24–25
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null && nm.getNotificationChannel(CHANNEL_UPDATES) == null) {
+                android.app.NotificationChannel channel = new android.app.NotificationChannel(
+                        CHANNEL_UPDATES,
+                        context.getString(R.string.channel_updates),
+                        android.app.NotificationManager.IMPORTANCE_DEFAULT);
+                nm.createNotificationChannel(channel);
+            }
+        }
+    }
+
+    static void showNotification(Context context, String title, String text) {
+        ensureNotificationChannel(context);
+        android.app.Notification.Builder builder =
+                Build.VERSION.SDK_INT >= 26
+                        ? new android.app.Notification.Builder(context, CHANNEL_UPDATES)
+                        : new android.app.Notification.Builder(context);
+        builder.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setAutoCancel(true);
+        android.app.NotificationManager nm =
+                (android.app.NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.notify(1001, builder.build());
+        }
+    }
+
+    private void toast(String message) {
+        Activity a = activity;
+        a.runOnUiThread(() -> Toast.makeText(a, message, Toast.LENGTH_LONG).show());
+    }
+
+    /** SHA-256 файла потоком (T0.3.2). */
+    static String sha256Hex(java.io.InputStream in) throws IOException, NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            digest.update(buffer, 0, read);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (byte b : digest.digest()) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
+
+    /** Постоянное сравнение контрольных сумм (timing-safe, T0.3.2). */
+    static boolean checksumEquals(String expected, String actual) {
+        byte[] a = (expected == null ? "" : expected).getBytes(StandardCharsets.US_ASCII);
+        byte[] b = (actual == null ? "" : actual).getBytes(StandardCharsets.US_ASCII);
+        return MessageDigest.isEqual(a, b);
+    }
+}

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- T0.2: allowBackup=false; правила страхуют WebView/IndexedDB от облачных бэкапов (API 24–30). -->
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+</full-backup-content>

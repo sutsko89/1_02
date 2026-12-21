@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- API 24–28: запись экспортов в Downloads (T0.2 / T0.4.5). API 29+: MediaStore.Downloads без разрешений. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <!-- Установка скачанного обновления APK (T0.3). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- API 33+: уведомления о готовности обновления. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|screenLayout|smallestScreenSize"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            T0.2.4: приёмник DOWNLOAD_COMPLETE. Broadcast отправляет DownloadManager
+            (другое приложение), поэтому exported=true, НО каждая доставка строго
+            проверяется: EXTRA_DOWNLOAD_ID должен совпасть с pendingId из
+            SharedPreferences, который генерируется только при нашем собственном
+            скачивании и сбрасывается сразу после первой проверки. Поддельные
+            broadcast с произвольным id (например, extra_download_id 99999)
+            игнорируются.
+        -->
+        <receiver
+            android:name=".UpdateCompleteReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.DOWNLOAD_COMPLETE" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+            T0.2: UpdateFileProvider ограничен ровно одной подпапкой
+            files-path updates/ (см. res/xml/file_paths.xml), никаких root-path.
+        -->
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="${applicationId}.update"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>
