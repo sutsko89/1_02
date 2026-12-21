@@ -33,6 +33,7 @@ import {
 } from "./db";
 import { uuid, recurringTxId } from "./ids";
 import { accountBalance as domainAccountBalance } from "@/domain/balance";
+import { localTodayIso } from "@/domain/format";
 import { pickRate, toRateLike } from "@/domain/rates";
 import { matchesSearch } from "@/domain/search";
 
@@ -154,8 +155,10 @@ export async function archiveCategory(id: string, archived = true): Promise<void
 }
 
 /**
- * Жёсткое удаление — ТОЛЬКО для категорий без операций (T1.2.3: удаление
- * категории с операциями заменено архивацией). Иначе бросает ошибку.
+ * Удаление категории — tombstone (v1.5.1: подготовка к синку Этапа 2 —
+ * жёсткое удаление при синке «воскресает» записи на других устройствах).
+ * Категории с операциями по-прежнему не удаляются (T1.2.3: архивация вместо
+ * удаления) — иначе бросает ошибку.
  */
 export async function deleteCategory(id: string): Promise<void> {
   const existing = await getOne<Category>(getDb(), STORE.categories, id);
@@ -164,7 +167,7 @@ export async function deleteCategory(id: string): Promise<void> {
   if (txs.some((t) => t.categoryId === id && !t.deletedAt)) {
     throw new Error("Категория с операциями не удаляется — используйте архивацию");
   }
-  await deleteKey(getDb(), STORE.categories, id);
+  await putOne(getDb(), STORE.categories, stamp(existing, true));
 }
 
 // ---------------------------------------------------------------------------
@@ -428,7 +431,7 @@ export async function duplicateTransactionToday(id: string): Promise<Transaction
       toAmountMinor: existing.toAmountMinor,
       feeMinor: existing.feeMinor,
       categoryId: existing.categoryId,
-      date: nowUtc().slice(0, 10),
+      date: localTodayIso(), // v1.5.1: локальный день (UTC давал «вчера» до 10:00 Владивостока)
       description: existing.description,
       tagIds: existing.tagIds,
       exchangeRateToBase: existing.exchangeRateToBase,
@@ -507,10 +510,15 @@ export async function saveRecurringRule(input: Partial<RecurringRule> & { id?: s
     ...(existing ?? {}),
     ...input,
     id: input.id ?? uuid(),
-    interval: input.interval ?? 1,
+    // v1.5.1 (P0): частичное обновление ({ id, isPaused }, { id, skippedDates },
+    // { id, lastAppliedDate }) обязано СОХРАНЯТЬ interval и endDate существующей
+    // записи: раньше interval молча сбрасывался в 1, а endDate — в null
+    // («каждые 3 месяца» превращалось в «каждый месяц», дата окончания
+    // исчезала). Явная передача endDate: null по-прежнему очищает дату.
+    interval: input.interval ?? existing?.interval ?? 1,
     daysOfWeek: input.daysOfWeek ?? existing?.daysOfWeek ?? null,
     dayOfMonth: input.dayOfMonth ?? existing?.dayOfMonth ?? null,
-    endDate: input.endDate ?? null,
+    endDate: input.endDate !== undefined ? input.endDate : (existing?.endDate ?? null),
     lastAppliedDate: input.lastAppliedDate ?? existing?.lastAppliedDate ?? null,
     skippedDates: input.skippedDates ?? existing?.skippedDates ?? [],
     isPaused: input.isPaused ?? existing?.isPaused ?? false,
@@ -629,7 +637,13 @@ export async function applyDueRecurring(due: DueRecurring[], cap = 200): Promise
       if (created >= cap) return created;
       const id = recurringTxId(rule.id, date);
       const existing = await getOne<Transaction>(getDb(), STORE.transactions, id);
-      if (existing && !existing.deletedAt) {
+      if (existing) {
+        // v1.5.1: дата уже обработана — включая tombstone. Раньше для
+        // tombstone в saveTransaction передавался undefined вместо id и
+        // создавалась запись с НОВЫМ UUID — обход дедупа детерминированных
+        // ID (rec:<ruleId>:<date>): удалённый автоплатёж «воскресал» при
+        // прямом вызове. collectDueRecurring tombstones отфильтровывает;
+        // здесь тоже не пересоздаём.
         lastApplied = date;
         continue;
       }
@@ -647,7 +661,7 @@ export async function applyDueRecurring(due: DueRecurring[], cap = 200): Promise
           tagIds: rule.tagIds,
           recurringRuleId: rule.id,
         },
-        existing && existing.deletedAt ? undefined : id,
+        id,
       );
       lastApplied = date;
       created++;
@@ -724,7 +738,10 @@ export async function upsertBudget(
   }
   const fs = await loadFamilySettingsRaw();
   if (amountMinor == null || amountMinor <= 0) {
-    if (existing) await deleteKey(db, STORE.budgets, existing.id);
+    // v1.5.1: tombstone вместо жёсткого удаления (подготовка к синку
+    // Этапа 2 — удалённый лимит уходит в sync как deletedAt-запись;
+    // budgetsForMonth/listTransactions tombstones не показывают).
+    if (existing) await putOne(db, STORE.budgets, stamp(existing, true));
     return;
   }
   const budget: Budget = stamp({
