@@ -15,9 +15,13 @@ import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -30,6 +34,10 @@ import java.util.regex.Pattern;
  *  - installUpdate(url, version, expectedSha256): allowlist домена
  *    https://github.com/sutsko89/1_02/releases/download/ только; SHA-256
  *    сверяется повторно в нативном коде после скачивания (UpdateCompleteReceiver);
+ *  - fetchText(url) (v1.5.1): нативный GET текстового файла (checksums.txt
+ *    релиза) — window.fetch из WebView блокируется CORS, т.к. github.com
+ *    редиректит на release-assets.githubusercontent.com без
+ *    Access-Control-Allow-Origin; тот же allowlist домена;
  *  - saveFile(filename, contentBase64, mimeType): basename + белый список
  *    символов, запрет «..» и «/», лимит 50 МБ, MediaStore.Downloads (API 29+)
  *    или legacy-ветка Downloads с runtime-разрешением (API 24–28);
@@ -41,6 +49,8 @@ public class KaznacheiBridge {
     public static final String ALLOWED_UPDATE_PREFIX =
             "https://github.com/sutsko89/1_02/releases/download/";
     private static final long MAX_SAVE_BYTES = 50L * 1024 * 1024; // T0.4.5: ≤ 50 МБ
+    /** v1.5.1: лимит размера текста для fetchText (checksums.txt) — 1 МБ. */
+    private static final long MAX_FETCH_BYTES = 1024L * 1024;
     /** Верхняя граница длины base64-строки для 50 МБ: (размер/3 + 1) * 4 + запас на padding. */
     private static final long MAX_SAVE_BASE64_CHARS = (MAX_SAVE_BYTES / 3 + 1) * 4 + 4;
     private static final Pattern SAFE_FILENAME = Pattern.compile("[^A-Za-z0-9._\\- ]");
@@ -125,6 +135,50 @@ public class KaznacheiBridge {
             return "ok";
         } catch (Exception e) {
             return "Ошибка запуска скачивания: " + e.getMessage();
+        }
+    }
+
+    /**
+     * v1.5.1: JS вызывает KaznacheiBridge.fetchText(url) для чтения
+     * checksums.txt релиза, когда window.fetch блокируется CORS: github.com
+     * редиректит на release-assets.githubusercontent.com без
+     * Access-Control-Allow-Origin (origin WebView — appassets.androidplatform.net).
+     * Нативный HttpURLConnection не подчиняется CORS; домен ограничен тем же
+     * allowlist, что и installUpdate (T0.3.2). Вызов идёт из фонового потока
+     * JavaBridge — блокирующий HTTP допустим, таймауты ограничивают ожидание.
+     * Возвращает текст файла или null (не https / не allowlist / сеть / > 1 МБ).
+     */
+    @JavascriptInterface
+    public String fetchText(String url) {
+        if (url == null || !url.startsWith("https://") || !url.startsWith(ALLOWED_UPDATE_PREFIX)) {
+            return null;
+        }
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setInstanceFollowRedirects(true); // github.com → release-assets.githubusercontent.com
+            connection.setConnectTimeout(10_000);
+            connection.setReadTimeout(10_000);
+            connection.setRequestProperty("Accept", "text/plain, */*");
+            connection.setRequestProperty("User-Agent", "Kaznachei/" + BuildConfig.VERSION_NAME);
+            final int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            try (InputStream in = connection.getInputStream()) {
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                long total = 0;
+                int read;
+                while ((read = in.read(chunk)) != -1) {
+                    total += read;
+                    if (total > MAX_FETCH_BYTES) return null; // checksums.txt не бывает таким большим
+                    buffer.write(chunk, 0, read);
+                }
+                return buffer.toString("UTF-8");
+            }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
         }
     }
 
