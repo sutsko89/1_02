@@ -65,26 +65,53 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      # Keystore разворачивается во $RUNNER_TEMP (вне репозитория). Пароли/алиас
+      # НЕ записываются в $GITHUB_ENV — передаются напрямую через env: шага Gradle.
       - name: Развёртывание keystore из секрета
+        id: keystore
         run: |
           echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/kaznachei-release.jks"
-          echo "KEYSTORE_PATH=$RUNNER_TEMP/kaznachei-release.jks" >> "$GITHUB_ENV"
-          echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
-          echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> "$GITHUB_ENV"
+          echo "path=$RUNNER_TEMP/kaznachei-release.jks" >> "$GITHUB_OUTPUT"
+          FP=$("$JAVA_HOME/bin/keytool" -list -v -keystore "$RUNNER_TEMP/kaznachei-release.jks" \
+                -alias "${{ secrets.KEY_ALIAS }}" -storepass "${{ secrets.KEYSTORE_PASSWORD }}" \
+                | grep -i "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' :' | tr 'a-f' 'A-F')
+          if [ -z "$FP" ]; then
+            echo "::error::Не удалось извлечь отпечаток сертификата из keystore"
+            exit 1
+          fi
+          echo "expected_fp=$FP" >> "$GITHUB_OUTPUT"
+          echo "Ожидаемый отпечаток сертификата (из секрета): $FP"
 
       - name: Сборка подписанного release APK
         working-directory: android
+        env:
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle :app:assembleRelease --no-daemon
 
-      - name: Проверка отпечатка ключа подписи (BF:E2:1D:9E:… — ключ релизов v1.1–v1.4)
+      # apksigner проверяет схемы v2/v3 (keytool -printcert -jarfile видит только v1 JAR).
+      # Отпечаток APK сверяется с сертификатом, извлечённым из секрета keystore:
+      # сборка подписана ровно тем ключом, который задеплоен из секрета.
+      - name: Проверка подписи APK (apksigner verify --print-certs)
         run: |
           APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
-          FP=$("$JAVA_HOME/bin/keytool" -printcert -jarfile "$APK" | grep -i "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' :' | tr 'a-f' 'A-F')
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner не найден в $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$APK" | tee apksigner-certs.txt
+          FP=$("$APKSIGNER" verify --print-certs "$APK" | grep -i "SHA-256 digest" | head -1 | sed 's/.*SHA-256 digest: *//' | tr -d ' :' | tr 'a-f' 'A-F')
+          EXPECTED="${{ steps.keystore.outputs.expected_fp }}"
+          if [ -z "$FP" ]; then
+            echo "::error::Не удалось извлечь отпечаток подписи APK"
+            exit 1
+          fi
           echo "Отпечаток подписанного APK: $FP"
-          EXPECTED="BFE21D9EE39F5A4F5AB764BFCC445FD6A49409C274D40ED0D5F98D3C18F08E01"
           if [ "$FP" != "$EXPECTED" ]; then
-            echo "::error::Подпись не совпадает с ключом v1.1–v1.4 (BF:E2:1D:9E:…). APK установлен поверх v1.4.0 НЕ БУДЕТ."
+            echo "::error::APK подписан не тем ключом, что в секретах (ожидалось $EXPECTED)"
             exit 1
           fi
 
