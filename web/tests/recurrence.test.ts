@@ -1,6 +1,6 @@
 /** Тесты повторяющихся операций: расписание + идемпотентность (v1.4.0 семантика). */
 import { describe, expect, it } from "vitest";
-import { dueDates, nextOccurrence, isoWeekday } from "@/domain/recurrence";
+import { dueDates, nextOccurrence, isoWeekday, todayIso } from "@/domain/recurrence";
 import type { RecurringRule } from "@/db/schema";
 
 function rule(patch: Partial<RecurringRule>): RecurringRule {
@@ -30,6 +30,16 @@ function rule(patch: Partial<RecurringRule>): RecurringRule {
     ...patch,
   };
 }
+
+describe("todayIso (v1.5.1: локальная дата)", () => {
+  it("возвращает YYYY-MM-DD в формате календарного дня", () => {
+    expect(todayIso()).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    // Локальный день совпадает с календарным днём устройства (не UTC):
+    const d = new Date();
+    const local = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    expect(todayIso()).toBe(local);
+  });
+});
 
 describe("nextOccurrence", () => {
   it("daily: +1 день", () => {
@@ -119,5 +129,20 @@ describe("dueDates (обработка пропусков, семантика v1
   it("будущие даты не создаются", () => {
     const r = rule({ frequency: "monthly", dayOfMonth: 25, startDate: "2027-01-25" });
     expect(dueDates(r, "2026-12-21")).toEqual([]);
+  });
+
+  it("endDate останавливает генерацию после даты окончания (v1.5.1 P1)", () => {
+    const r = rule({ frequency: "daily", startDate: "2026-03-28", endDate: "2026-03-29" });
+    expect(dueDates(r, "2026-03-30")).toEqual(["2026-03-28", "2026-03-29"]);
+  });
+
+  it("endDate в прошлом: даты после окончания не создаются, до — создаются", () => {
+    const r = rule({ frequency: "monthly", dayOfMonth: 10, startDate: "2026-01-10", endDate: "2026-02-10" });
+    expect(dueDates(r, "2026-12-21")).toEqual(["2026-01-10", "2026-02-10"]);
+  });
+
+  it("endDate раньше startDate — дат нет", () => {
+    const r = rule({ frequency: "daily", startDate: "2026-03-10", endDate: "2026-03-01" });
+    expect(dueDates(r, "2026-03-30")).toEqual([]);
   });
 });
