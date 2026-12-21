@@ -5,10 +5,13 @@ plugins {
 // signingConfigs читаются ТОЛЬКО из переменных окружения (T0.2):
 // KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD.
 // В CI (release.yml) keystore разворачивается из секрета KEYSTORE_BASE64.
-def keystorePath = System.getenv("KEYSTORE_PATH")
-def keystorePassword = System.getenv("KEYSTORE_PASSWORD")
-def keyAlias = System.getenv("KEY_ALIAS")
-def keyPassword = System.getenv("KEY_PASSWORD")
+// Важно: имена локальных переменных НЕ должны совпадать с методами DSL
+// (keyAlias и т.п.): в Groovy локальная переменная затеняет метод delegate,
+// и `keyAlias keyAlias` превращается в "kaznachei".call("kaznachei").
+def envKeystorePath = System.getenv("KEYSTORE_PATH")
+def envKeystorePassword = System.getenv("KEYSTORE_PASSWORD")
+def envKeyAlias = System.getenv("KEY_ALIAS")
+def envKeyPassword = System.getenv("KEY_PASSWORD")
 
 android {
     namespace 'site.zai_ai.kaznachei_si8l.twa'
@@ -24,11 +27,11 @@ android {
 
     signingConfigs {
         release {
-            if (keystorePath != null) {
-                storeFile file(keystorePath)
-                storePassword keystorePassword
-                keyAlias keyAlias
-                keyPassword keyPassword
+            if (envKeystorePath != null) {
+                storeFile file(envKeystorePath)
+                storePassword envKeystorePassword
+                keyAlias envKeyAlias
+                keyPassword envKeyPassword
             }
         }
     }
@@ -37,7 +40,7 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            if (keystorePath != null) {
+            if (envKeystorePath != null) {
                 signingConfig signingConfigs.release
             }
         }
