@@ -1,7 +1,9 @@
 /** Этап 1 на уровне repo: валидации transfer (T1.1.5), теги (T1.2.4), архивация (T1.2.3), Undo/дублирование (T1.6), повторы (T1.4). */
 import { describe, expect, it, beforeEach } from "vitest";
 import "fake-indexeddb/auto";
-import { openDb, ensureMigrated, deleteDatabase } from "@/db/db";
+import { openDb, ensureMigrated, deleteDatabase, getAll, STORE } from "@/db/db";
+import { localTodayIso } from "@/domain/format";
+import type { Transaction } from "@/db/schema";
 import {
   saveTransaction,
   listTransactions,
@@ -21,6 +23,8 @@ import {
   listRecurringRules,
   collectDueRecurring,
   applyDueRecurring,
+  upsertBudget,
+  budgetsForMonth,
   setDb,
   setRepoContext,
 } from "@/db/repo";
@@ -115,12 +119,12 @@ describe("T1.6 — Undo и дублирование", () => {
     expect(list[0].deletedAt).toBeNull();
   });
 
-  it("дублирование создаёт копию на сегодня", async () => {
+  it("дублирование создаёт копию на сегодня (локальная дата, v1.5.1)", async () => {
     const { accountId, categoryId } = await setupAccountAndCategory();
     const tx = await saveTransaction({ type: "expense", amountMinor: 12500, currency: "RUB", accountId, categoryId, date: "2026-12-01", description: "Кофе" });
     const copy = await duplicateTransactionToday(tx.id);
     expect(copy.id).not.toBe(tx.id);
-    expect(copy.date).toBe(new Date().toISOString().slice(0, 10));
+    expect(copy.date).toBe(localTodayIso()); // не UTC: во Владивостоке до 10:00 UTC-день — «вчера»
     expect(copy.amountMinor).toBe(12500);
   });
 });
@@ -222,5 +226,86 @@ describe("T1.4 — пауза/пропуск/применить сейчас/д�
     await deleteTransaction(one.id);
     const due3 = await collectDueRecurring("2026-12-20");
     expect(due3).toHaveLength(0);
+    // v1.5.1: прямой вызов applyDueRecurring с tombstone-датой не обходит
+    // дедуп детерминированных ID (раньше создавалась запись с новым UUID).
+    await applyDueRecurring([{ rule, dates: ["2026-11-10"] }]);
+    const raw = await getAll<Transaction>(globalThis.__kaznacheiDb!, STORE.transactions);
+    const ruleTxs = raw.filter((t) => t.recurringRuleId === rule.id);
+    expect(ruleTxs).toHaveLength(2); // tombstone 11-10 + активная 12-10
+    expect(ruleTxs.every((t) => t.id.startsWith("rec:"))).toBe(true);
+    expect(ruleTxs.filter((t) => t.date === "2026-11-10" && t.deletedAt)).toHaveLength(1);
+  });
+});
+
+describe("v1.5.1 P0-3 — saveRecurringRule сохраняет поля при частичном обновлении", () => {
+  it("пауза/возобновление/пропуск не сбрасывают interval и endDate", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const rule = await saveRecurringRule({
+      type: "expense", amountMinor: 50000, currency: "RUB", accountId, categoryId,
+      description: "Кредит", frequency: "monthly", interval: 3, dayOfMonth: 10,
+      startDate: "2026-10-10", endDate: "2027-06-10", isPaused: false,
+    });
+    expect(rule.interval).toBe(3);
+    expect(rule.endDate).toBe("2027-06-10");
+
+    // Пауза — частичное обновление (раньше сбрасывала interval → 1, endDate → null).
+    await saveRecurringRule({ id: rule.id, isPaused: true });
+    let updated = (await listRecurringRules())[0];
+    expect(updated.isPaused).toBe(true);
+    expect(updated.interval).toBe(3);
+    expect(updated.endDate).toBe("2027-06-10");
+
+    // Возобновление.
+    await saveRecurringRule({ id: rule.id, isPaused: false });
+    updated = (await listRecurringRules())[0];
+    expect(updated.interval).toBe(3);
+    expect(updated.endDate).toBe("2027-06-10");
+
+    // Пропуск ближайшего платежа — тоже частичное обновление (skippedDates).
+    const skipped = await skipNextRecurring(rule.id, "2026-12-20");
+    expect(skipped).toBe("2027-01-10");
+    updated = (await listRecurringRules())[0];
+    expect(updated.interval).toBe(3);
+    expect(updated.endDate).toBe("2027-06-10");
+    expect(updated.skippedDates).toContain("2027-01-10");
+  });
+
+  it("явная передача endDate: null очищает дату, undefined сохраняет", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const rule = await saveRecurringRule({
+      type: "expense", amountMinor: 10000, currency: "RUB", accountId, categoryId,
+      description: "Аренда", frequency: "monthly", dayOfMonth: 1,
+      startDate: "2026-11-01", endDate: "2027-05-01", isPaused: false,
+    });
+    // Явный null — очистить дату окончания.
+    await saveRecurringRule({ id: rule.id, endDate: null });
+    let updated = (await listRecurringRules())[0];
+    expect(updated.endDate).toBeNull();
+    // Вернуть дату и убедиться, что undefined её сохраняет.
+    await saveRecurringRule({ id: rule.id, endDate: "2027-05-01" });
+    await saveRecurringRule({ id: rule.id, isPaused: true });
+    updated = (await listRecurringRules())[0];
+    expect(updated.isPaused).toBe(true);
+    expect(updated.endDate).toBe("2027-05-01");
+  });
+});
+
+describe("v1.5.1 — tombstones вместо жёсткого удаления (подготовка синка Этапа 2)", () => {
+  it("deleteCategory без операций — tombstone, из списков категория исчезает", async () => {
+    const { categoryId } = await setupAccountAndCategory();
+    await deleteCategory(categoryId);
+    expect((await listCategories({ activeOnly: false })).find((c) => c.id === categoryId)).toBeUndefined();
+    const raw = await getAll<{ id: string; deletedAt: string | null }>(globalThis.__kaznacheiDb!, STORE.categories);
+    expect(raw.find((c) => c.id === categoryId)?.deletedAt).not.toBeNull();
+  });
+
+  it("upsertBudget с пустым лимитом — tombstone вместо удаления записи", async () => {
+    const { categoryId } = await setupAccountAndCategory();
+    await upsertBudget(categoryId, "2026-12", 100000);
+    expect(await budgetsForMonth("2026-12")).toHaveLength(1);
+    await upsertBudget(categoryId, "2026-12", null);
+    expect(await budgetsForMonth("2026-12")).toHaveLength(0);
+    const raw = await getAll<{ categoryId: string; deletedAt: string | null }>(globalThis.__kaznacheiDb!, STORE.budgets);
+    expect(raw.find((b) => b.categoryId === categoryId)?.deletedAt).not.toBeNull();
   });
 });
