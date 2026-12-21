@@ -9,12 +9,12 @@
  */
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Select } from "./ui";
-import { toast } from "./feedback";
+import { confirmRequest, toast } from "./feedback";
 import { categoryIcon } from "@/domain/category-visuals";
 import { evaluateExpression } from "@/domain/calc";
 import { suggestCategory } from "@/domain/suggest";
 import { toMinor, fromMinor, formatMoney } from "@/domain/money";
-import { dayLabel, todayIso } from "@/domain/format";
+import { dayLabel, localIso, todayIso } from "@/domain/format";
 import { pickRate } from "@/domain/rates";
 import { Account, Category, Tag, Transaction } from "@/db/schema";
 import {
@@ -64,6 +64,7 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
   const [accountId, setAccountId] = useState("");
   const [accountToId, setAccountToId] = useState("");
   const [feeExpr, setFeeExpr] = useState("");
+  const [rates, setRates] = useState<Array<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>>([]);
   const [date, setDate] = useState(todayIso());
   const [description, setDescription] = useState("");
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
@@ -85,6 +86,19 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
     const r = evaluateExpression(feeExpr);
     return r.ok && r.value != null ? r.value : null;
   }, [type, feeExpr]);
+
+  /**
+   * v1.5.1: превью курса для кросс-валютного перевода. Раньше сумма
+   * зачисления считалась молча 1:1, если курса нет — теперь пользователь
+   * видит расчёт ещё до сохранения и подтверждает 1:1 явно.
+   */
+  const transferRate = useMemo(() => {
+    if (type !== "transfer") return null;
+    const from = accounts.find((a) => a.id === accountId);
+    const to = accounts.find((a) => a.id === accountToId);
+    if (!from || !to || from.currency === to.currency) return null;
+    return { from, to, rate: pickRate(rates, from.currency, to.currency) };
+  }, [type, accounts, accountId, accountToId, rates]);
 
   // Загрузка данных + автоподстановка счёта (T1.3.2).
   useEffect(() => {
@@ -114,10 +128,12 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
         setSelectedTagIds([]);
         const txs = await listTransactions();
         setRecentTxs(txs.slice(0, 500));
+        // Курсы для превью кросс-валютного перевода (v1.5.1).
+        setRates(await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates));
         // Сетка категорий по частоте за последние 30 дней (T1.3.1).
         const since = new Date();
         since.setDate(since.getDate() - 30);
-        const sinceIso = since.toISOString().slice(0, 10);
+        const sinceIso = localIso(since); // v1.5.1: локальный день, не UTC
         const freq = new Map<string, number>();
         for (const t of txs) {
           if (t.deletedAt || t.date < sinceIso || !t.categoryId) continue;
@@ -219,9 +235,18 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
     let toAmountMinor: number | null = null;
     let currency = fromAcc?.currency ?? "RUB";
     if (type === "transfer" && fromAcc && toAcc && fromAcc.currency !== toAcc.currency) {
-      const rates = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates);
-      const rate = pickRate(rates, fromAcc.currency, toAcc.currency) ?? 1;
-      toAmountMinor = Math.round(amountMinor * rate);
+      const ratesNow = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates);
+      const rate = pickRate(ratesNow, fromAcc.currency, toAcc.currency);
+      if (rate === null) {
+        // v1.5.1: явное согласие на 1:1 вместо молчаливой конвертации.
+        const ok = await confirmRequest({
+          title: "Курс не найден",
+          message: `Курса ${fromAcc.currency} → ${toAcc.currency} нет в сохранённых. Зачислить 1:1 (по сумме списания)?`,
+          confirmLabel: "Зачислить 1:1",
+        });
+        if (!ok) return;
+      }
+      toAmountMinor = Math.round(amountMinor * (rate ?? 1));
       currency = fromAcc.currency;
     }
     setSaving(true);
@@ -300,6 +325,14 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
           </p>
           {preview != null && /[\-+*/]/.test(expr) && (
             <p className="text-xs text-muted">= {formatMoney(Math.round(preview * 100), fromAcc?.currency ?? "RUB")}</p>
+          )}
+          {/* v1.5.1: превью зачисления / предупреждение 1:1 для кросс-валютного перевода */}
+          {transferRate && preview != null && (
+            <p className={`text-xs ${transferRate.rate ? "text-muted" : "font-medium text-amber-600 dark:text-amber-400"}`}>
+              {transferRate.rate
+                ? `Зачисление ≈ ${formatMoney(Math.round(preview * 100 * transferRate.rate), transferRate.to.currency)}`
+                : `Курса нет — зачисление 1:1 (${transferRate.to.currency})`}
+            </p>
           )}
         </div>
 

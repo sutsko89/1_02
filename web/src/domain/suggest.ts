@@ -19,6 +19,12 @@ export interface SuggestCategory {
 /**
  * Предлагает категорию: частота слов из описаний прошлых операций, попавших
  * в ту же категорию. Возвращает null, если совпадений нет.
+ *
+ * v1.5.1: контракт приведён к одному виду — recentTxs упорядочены ОТ НОВЫХ
+ * К СТАРЫМ (index 0 — самая свежая, как возвращает listTransactions());
+ * раньше комментарий обещал «новые в конце массива», формула давала больший
+ * вес именно последним элементам (самым старым), а при > 500 операциях
+ * в окно попадали СТАРЫЕ 500, свежие игнорировались.
  */
 export function suggestCategory(
   description: string,
@@ -30,14 +36,15 @@ export function suggestCategory(
   const known = new Map(categories.map((c) => [c.id, c]));
   const scores = new Map<string, number>();
   const limit = Math.min(recentTxs.length, 500);
-  for (let i = recentTxs.length - 1, seen = 0; i >= 0 && seen < limit; i--, seen++) {
+  for (let i = 0; i < limit; i++) {
     const t = recentTxs[i];
     if (t.deletedAt || !t.categoryId || !known.has(t.categoryId)) continue;
     const txWords = tokenizeDescription(t.description);
     const hit = words.some((w) => txWords.includes(w));
     if (!hit) continue;
-    // Чем свежее операция, тем выше вес (новые в конце массива).
-    scores.set(t.categoryId, (scores.get(t.categoryId) ?? 0) + 1 + seen / limit);
+    // Чем свежее операция, тем выше вес: свежайшая (i = 0) ≈ 2.0,
+    // граница окна 500 ≈ 1.0.
+    scores.set(t.categoryId, (scores.get(t.categoryId) ?? 0) + 1 + (limit - i) / limit);
   }
   let bestId: string | null = null;
   let bestScore = 0;

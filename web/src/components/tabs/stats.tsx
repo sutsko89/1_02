@@ -62,6 +62,14 @@ export function StatisticsTab(): ReactNode {
     load().catch(() => setLoading(false));
   }, [load]);
 
+  // v1.5.1: быстрый ввод «+» с любой вкладки — перечитываем данные по событию
+  // (раньше событие kaznachei-data-changed слушала только вкладка «Операции»).
+  useEffect(() => {
+    const onDataChanged = () => void load().catch(() => undefined);
+    window.addEventListener("kaznachei-data-changed", onDataChanged);
+    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
+  }, [load]);
+
   const totals = useMemo(() => {
     // T1.1.2: переводы исключены; их комиссии — отдельной строкой «Комиссии
     // переводов» в составе расходов периода (expenseWithFees).
