@@ -1,0 +1,240 @@
+"use client";
+
+/** Вкладка «Шаблоны»: повторяющиеся операции (RecurringRule v2) + быстрые шаблоны. */
+import { ReactNode, useCallback, useEffect, useState } from "react";
+import { RecurringDialog, TransactionDialog, applyTemplate } from "@/components/dialogs";
+import { confirmRequest, toast } from "@/components/feedback";
+import { Category, RecurringRule, TxInput } from "@/types-ui";
+import { FREQUENCY_LABELS } from "@/domain/format";
+import { formatMoney } from "@/domain/money";
+import {
+  deleteRecurringRule,
+  deleteTemplate,
+  listCategories,
+  listRecurringRules,
+  listTemplates,
+} from "@/db/repo";
+
+type TemplateRow = {
+  id: string;
+  categoryName: string;
+  description: string;
+  amountMinor: number;
+  currency: string;
+  accountId: string;
+  categoryId: string | null;
+  type: TxInput["type"];
+};
+
+export function TemplatesTab(): ReactNode {
+  const [templates, setTemplates] = useState<TemplateRow[]>([]);
+  const [rules, setRules] = useState<RecurringRule[]>([]);
+  const [categoryNames, setCategoryNames] = useState<Map<string, string>>(new Map());
+  const [txOpen, setTxOpen] = useState(false);
+  const [txEditing, setTxEditing] = useState<TxInput & { id?: string } | null>(null);
+  const [recurringOpen, setRecurringOpen] = useState(false);
+  const [recurringEditing, setRecurringEditing] = useState<RecurringRule | null>(null);
+
+  const load = useCallback(async () => {
+    const [tpl, rulesList, cats] = await Promise.all([
+      listTemplates(),
+      listRecurringRules(false),
+      listCategories({ activeOnly: false }),
+    ]);
+    setCategoryNames(new Map(cats.map((c) => [c.id, c.name])));
+    setRules(rulesList);
+    setTemplates(
+      tpl.map((t) => ({
+        id: t.id,
+        categoryName: t.categoryId ? cats.find((c) => c.id === t.categoryId)?.name ?? "" : "",
+        description: t.description,
+        amountMinor: t.amountMinor,
+        currency: t.currency,
+        accountId: t.accountId,
+        categoryId: t.categoryId,
+        type: t.type,
+      })),
+    );
+  }, []);
+
+  useEffect(() => {
+    load().catch(() => undefined);
+  }, [load]);
+
+  return (
+    <div className="mx-auto max-w-md px-4 py-4">
+      <section className="mb-6">
+        <div className="mb-1 flex items-center justify-between">
+          <h2 className="text-base font-semibold text-main">🔄 Повторяющиеся</h2>
+          <button
+            onClick={() => {
+              setRecurringEditing(null);
+              setRecurringOpen(true);
+            }}
+            className="rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white active:bg-emerald-700"
+          >
+            + Добавить
+          </button>
+        </div>
+        <p className="mb-3 text-sm text-muted">Создаются автоматически (зарплата, ЖКХ, подписки)</p>
+        <div className="space-y-2">
+          {rules.length === 0 && (
+            <p className="py-6 text-center text-sm text-faint">
+              Нет повторяющихся операций. Добавьте первую — приложение само создаст операции по графику.
+            </p>
+          )}
+          {rules.map((r) => (
+            <div key={r.id} className="flex items-center gap-3 rounded-xl bg-surface p-3 shadow-sm">
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                  r.type === "income"
+                    ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                    : "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                }`}
+              >
+                {r.type === "income" ? "+" : "−"}
+              </div>
+              <div
+                className="min-w-0 flex-1 cursor-pointer"
+                onClick={() => {
+                  setRecurringEditing(r);
+                  setRecurringOpen(true);
+                }}
+              >
+                <p className="truncate text-sm font-medium text-main">
+                  {r.description || (r.categoryId ? categoryNames.get(r.categoryId) ?? "—" : "—")}
+                </p>
+                <p className="truncate text-xs text-muted">
+                  {FREQUENCY_LABELS[r.frequency] ?? r.frequency} · след.: {r.startDate}
+                  {r.isPaused ? " · пауза" : ""}
+                </p>
+              </div>
+              <div className="text-right">
+                <p className={`text-sm font-semibold ${r.type === "income" ? "text-emerald-600" : "text-red-500"}`}>
+                  {formatMoney(r.amountMinor, r.currency)}
+                </p>
+              </div>
+              <button
+                onClick={() =>
+                  void (async () => {
+                    if (
+                      await confirmRequest({
+                        title: `Удалить повтор «${r.description || "без описания"}»?`,
+                        message: "Новые операции по этому графику создаваться не будут.",
+                        danger: true,
+                      })
+                    ) {
+                      await deleteRecurringRule(r.id);
+                      await load();
+                      toast("Повтор удалён", "success");
+                    }
+                  })()
+                }
+                className="ml-1 p-1 text-faint active:text-red-500"
+              >
+                🗑
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section>
+        <div className="mb-1 flex items-center justify-between">
+          <h2 className="text-base font-semibold text-main">📋 Шаблоны</h2>
+          <button
+            onClick={() => {
+              setTxEditing(null);
+              setTxOpen(true);
+            }}
+            className="rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white active:bg-emerald-700"
+          >
+            + Добавить
+          </button>
+        </div>
+        <p className="mb-3 text-sm text-muted">Быстрое создание операции в один тап («Кофе 250»)</p>
+        <div className="space-y-2">
+          {templates.length === 0 && (
+            <p className="py-6 text-center text-sm text-faint">
+              Нет шаблонов. Создайте первый, чтобы быстро повторять типовые операции.
+            </p>
+          )}
+          {templates.map((t) => (
+            <div key={t.id} className="flex items-center gap-3 rounded-xl bg-surface p-3 shadow-sm">
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                  t.type === "income"
+                    ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                    : "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                }`}
+              >
+                {t.type === "income" ? "+" : "−"}
+              </div>
+              <div
+                className="min-w-0 flex-1 cursor-pointer"
+                onClick={() => {
+                  setTxEditing({
+                    id: t.id,
+                    type: t.type,
+                    amountMinor: t.amountMinor,
+                    currency: t.currency,
+                    accountId: t.accountId,
+                    toAccountId: null,
+                    categoryId: t.categoryId,
+                    date: "",
+                    description: t.description,
+                  });
+                  setTxOpen(true);
+                }}
+              >
+                <p className="truncate text-sm font-medium text-main">{t.categoryName || "—"}</p>
+                <p className="truncate text-xs text-muted">{t.description || "без описания"}</p>
+              </div>
+              <div className="text-right">
+                <p className={`text-sm font-semibold ${t.type === "income" ? "text-emerald-600" : "text-red-500"}`}>
+                  {formatMoney(t.amountMinor, t.currency)}
+                </p>
+              </div>
+              <button
+                onClick={() =>
+                  void (async () => {
+                    const tpl = templates.find((x) => x.id === t.id);
+                    if (
+                      await confirmRequest({
+                        title: `Удалить шаблон «${tpl?.description || tpl?.categoryName || "без описания"}»?`,
+                        danger: true,
+                      })
+                    ) {
+                      await deleteTemplate(t.id);
+                      await load();
+                      toast("Шаблон удалён", "success");
+                    }
+                  })()
+                }
+                className="ml-1 p-1 text-faint active:text-red-500"
+              >
+                🗑
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <TransactionDialog
+        open={txOpen}
+        onClose={() => setTxOpen(false)}
+        transaction={txEditing}
+        isTemplateMode
+        onSaved={load}
+      />
+      <RecurringDialog
+        open={recurringOpen}
+        onClose={() => setRecurringOpen(false)}
+        recurring={recurringEditing}
+        onSaved={load}
+      />
+    </div>
+  );
+}
+
+export { applyTemplate, listCategories as _listCategories };

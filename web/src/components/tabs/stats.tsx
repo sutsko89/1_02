@@ -1,0 +1,321 @@
+"use client";
+
+/** Вкладка «Статистика» (реплика v1.4.0, деньги в amountMinor). */
+import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { EnrichedTx } from "@/types-ui";
+import { CHART_COLORS, monthLabel, todayIso } from "@/domain/format";
+import { formatMoney } from "@/domain/money";
+import { listTransactions } from "@/db/repo";
+import { loadFamilySettings } from "@/db/db";
+
+type StatsPeriod = "month" | "quarter" | "half" | "year" | "all";
+
+const PERIOD_LABELS: Record<StatsPeriod, string> = {
+  month: "Месяц",
+  quarter: "Квартал",
+  half: "Полгода",
+  year: "Год",
+  all: "Всё время",
+};
+
+function statsRange(period: StatsPeriod): { from: string; to: string } {
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const now = new Date();
+  const from = new Date(now.getFullYear(), now.getMonth(), 1);
+  if (period === "month") return { from: iso(from), to: iso(now) };
+  if (period === "quarter") {
+    from.setMonth(from.getMonth() - 2);
+    return { from: iso(from), to: iso(now) };
+  }
+  if (period === "half") {
+    from.setMonth(from.getMonth() - 5);
+    return { from: iso(from), to: iso(now) };
+  }
+  if (period === "year") {
+    from.setMonth(from.getMonth() - 11);
+    return { from: iso(from), to: iso(now) };
+  }
+  return { from: "", to: "" };
+}
+
+export function StatisticsTab(): ReactNode {
+  const [period, setPeriod] = useState<StatsPeriod>("month");
+  const [txs, setTxs] = useState<EnrichedTx[]>([]);
+  const [baseCurrency, setBaseCurrency] = useState("RUB");
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const range = statsRange(period);
+    const items = await listTransactions({
+      dateFrom: range.from || undefined,
+      dateTo: range.to || undefined,
+    });
+    const fs = await loadFamilySettings(loadDb());
+    setTxs(items);
+    setBaseCurrency(fs.baseCurrency || "RUB");
+    setLoading(false);
+  }, [period]);
+
+  useEffect(() => {
+    load().catch(() => setLoading(false));
+  }, [load]);
+
+  const totals = useMemo(() => {
+    let income = 0;
+    let expense = 0;
+    for (const t of txs) {
+      if (t.type === "income") income += t.amountMinor;
+      else if (t.type === "expense") expense += t.amountMinor;
+    }
+    return { income, expense, net: income - expense };
+  }, [txs]);
+
+  const expenseByCategory = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of txs) {
+      if (t.type !== "expense") continue;
+      const name = t.categoryName || "Без категории";
+      map.set(name, (map.get(name) ?? 0) + t.amountMinor);
+    }
+    const entries = Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+    const total = entries.reduce((acc, [, v]) => acc + v, 0);
+    return { entries, total };
+  }, [txs]);
+
+  const incomeByCategory = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of txs) {
+      if (t.type !== "income") continue;
+      const name = t.categoryName || "Без категории";
+      map.set(name, (map.get(name) ?? 0) + t.amountMinor);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+  }, [txs]);
+
+  const monthlyBars = useMemo(() => {
+    const now = new Date();
+    const buckets: Array<{ key: string; label: string; income: number; expense: number }> = [];
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+      buckets.push({ key, label: monthLabel(key), income: 0, expense: 0 });
+    }
+    const index = new Map(buckets.map((b) => [b.key, b]));
+    for (const t of txs) {
+      const b = index.get(t.date.slice(0, 7));
+      if (!b) continue;
+      if (t.type === "income") b.income += t.amountMinor;
+      else if (t.type === "expense") b.expense += t.amountMinor;
+    }
+    return buckets;
+  }, [txs]);
+
+  const avgPerDay = useMemo(() => {
+    const range = statsRange(period);
+    const from = range.from;
+    if (!from) {
+      const days = Math.max(1, new Set(txs.map((t) => t.date)).size);
+      return Math.round(totals.expense / days);
+    }
+    const today = todayIso();
+    const days = Math.max(
+      1,
+      Math.round((new Date(`${today}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000) + 1,
+    );
+    return Math.round(totals.expense / days);
+  }, [totals.expense, period, txs]);
+
+  const top5 = expenseByCategory.entries.slice(0, 5);
+  const restSum = expenseByCategory.entries.slice(5).reduce((acc, [, v]) => acc + v, 0);
+  const segments: Array<{ name: string; value: number; color: string }> = top5.map(([name, value], i) => ({
+    name,
+    value,
+    color: CHART_COLORS[i % CHART_COLORS.length],
+  }));
+  if (restSum > 0) segments.push({ name: "Остальные", value: restSum, color: "#B0BEC5" });
+  const circumference = 2 * Math.PI * 52;
+  let acc = 0;
+  const arcs = segments.map((s) => {
+    const len = (expenseByCategory.total > 0 ? s.value / expenseByCategory.total : 0) * circumference;
+    const arc = { ...s, len, offset: acc };
+    acc += len;
+    return arc;
+  });
+  const maxBar = Math.max(1, ...monthlyBars.map((b) => Math.max(b.income, b.expense)));
+
+  const chipBase = "shrink-0 rounded-full px-3 py-1.5 text-xs font-medium whitespace-nowrap transition";
+  const chipOff = `${chipBase} bg-surface-2 text-muted active:bg-surface-3`;
+  const chipOn = `${chipBase} bg-emerald-600 text-white`;
+
+  return (
+    <div className="mx-auto max-w-md px-4 py-4">
+      <div className="no-scrollbar mb-4 flex gap-2 overflow-x-auto pb-1">
+        {(["month", "quarter", "half", "year", "all"] as StatsPeriod[]).map((p) => (
+          <button key={p} onClick={() => setPeriod(p)} className={period === p ? chipOn : chipOff}>
+            {PERIOD_LABELS[p]}
+          </button>
+        ))}
+      </div>
+      {loading ? (
+        <p className="py-8 text-center text-sm text-faint">Загрузка…</p>
+      ) : (
+        <>
+          <div className="mb-4 rounded-xl bg-surface p-4 shadow-sm">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <p className="text-xs text-muted">Доходы</p>
+                <p className="text-base font-semibold text-emerald-600">{formatMoney(totals.income, baseCurrency)}</p>
+              </div>
+              <div>
+                <p className="text-xs text-muted">Расходы</p>
+                <p className="text-base font-semibold text-red-500">{formatMoney(totals.expense, baseCurrency)}</p>
+              </div>
+              <div>
+                <p className="text-xs text-muted">Сальдо</p>
+                <p className={`text-base font-semibold ${totals.net >= 0 ? "text-main" : "text-red-600"}`}>
+                  {formatMoney(totals.net, baseCurrency)}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-muted">Средний расход в день</p>
+                <p className="text-base font-semibold text-main">{formatMoney(avgPerDay, baseCurrency)}</p>
+              </div>
+            </div>
+          </div>
+
+          <div className="mb-4 rounded-xl bg-surface p-4 shadow-sm">
+            <h3 className="mb-3 text-sm font-semibold text-main">Расходы по категориям</h3>
+            {expenseByCategory.total === 0 ? (
+              <p className="py-6 text-center text-sm text-faint">Нет расходов за период</p>
+            ) : (
+              <div className="flex items-center gap-4">
+                <svg width="130" height="130" viewBox="0 0 130 130" className="shrink-0">
+                  <g transform="rotate(-90 65 65)">
+                    <circle cx="65" cy="65" r="52" fill="none" stroke="var(--surface-2)" strokeWidth="16" />
+                    {arcs.map((a, i) => (
+                      <circle
+                        key={i}
+                        cx="65"
+                        cy="65"
+                        r="52"
+                        fill="none"
+                        stroke={a.color}
+                        strokeWidth="16"
+                        strokeDasharray={`${a.len} ${circumference - a.len}`}
+                        strokeDashoffset={-a.offset}
+                      />
+                    ))}
+                  </g>
+                  <text x="65" y="60" textAnchor="middle" className="fill-muted" fontSize="9">
+                    Всего
+                  </text>
+                  <text x="65" y="75" textAnchor="middle" className="fill-current text-main" fontSize="12" fontWeight="700">
+                    {formatMoney(expenseByCategory.total, baseCurrency)}
+                  </text>
+                </svg>
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  {arcs.map((a, i) => (
+                    <div key={i} className="flex items-center gap-2 text-xs">
+                      <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: a.color }} />
+                      <span className="min-w-0 flex-1 truncate text-main">{a.name}</span>
+                      <span className="shrink-0 text-muted">
+                        {expenseByCategory.total > 0 ? `${Math.round((a.value / expenseByCategory.total) * 100)}%` : "0%"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="mb-4 rounded-xl bg-surface p-4 shadow-sm">
+            <h3 className="mb-3 text-sm font-semibold text-main">Динамика по месяцам</h3>
+            <div className="flex h-36 items-end justify-between gap-2">
+              {monthlyBars.map((b) => (
+                <div key={b.key} className="flex min-w-0 flex-1 flex-col items-center gap-1">
+                  <div className="flex h-28 w-full items-end justify-center gap-0.5">
+                    <div
+                      className="w-2.5 rounded-t bg-emerald-500"
+                      style={{ height: `${Math.max(2, (b.income / maxBar) * 100)}%` }}
+                      title={`Доход: ${formatMoney(b.income, baseCurrency)}`}
+                    />
+                    <div
+                      className="w-2.5 rounded-t bg-red-400"
+                      style={{ height: `${Math.max(2, (b.expense / maxBar) * 100)}%` }}
+                      title={`Расход: ${formatMoney(b.expense, baseCurrency)}`}
+                    />
+                  </div>
+                  <span className="text-[10px] text-muted">{b.label}</span>
+                </div>
+              ))}
+            </div>
+            <div className="mt-2 flex items-center justify-center gap-4 text-[11px] text-muted">
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-emerald-500" /> Доходы
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-red-400" /> Расходы
+              </span>
+            </div>
+          </div>
+
+          <div className="mb-4 rounded-xl bg-surface p-4 shadow-sm">
+            <h3 className="mb-3 text-sm font-semibold text-main">Топ-5 категорий расходов</h3>
+            {top5.length === 0 ? (
+              <p className="py-4 text-center text-sm text-faint">Нет данных</p>
+            ) : (
+              <div className="space-y-2.5">
+                {top5.map(([name, value], i) => {
+                  const percent = expenseByCategory.total > 0 ? (value / expenseByCategory.total) * 100 : 0;
+                  return (
+                    <div key={name}>
+                      <div className="mb-1 flex items-center justify-between text-xs">
+                        <span className="text-main">
+                          {i + 1}. {name}
+                        </span>
+                        <span className="font-semibold text-main">
+                          {formatMoney(value, baseCurrency)}{" "}
+                          <span className="text-muted">({percent.toFixed(0)}%)</span>
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                        <div
+                          className="h-full rounded-full"
+                          style={{ width: `${Math.max(3, percent)}%`, background: CHART_COLORS[i % CHART_COLORS.length] }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {incomeByCategory.length > 0 && (
+            <div className="mb-4 rounded-xl bg-surface p-4 shadow-sm">
+              <h3 className="mb-3 text-sm font-semibold text-main">Источники дохода</h3>
+              <div className="space-y-1.5">
+                {incomeByCategory.slice(0, 5).map(([name, value]) => (
+                  <div key={name} className="flex items-center justify-between text-sm">
+                    <span className="text-main">{name}</span>
+                    <span className="font-semibold text-emerald-600">{formatMoney(value, baseCurrency)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <p className="pb-2 text-center text-xs text-faint">
+            Все суммы в валюте {baseCurrency}. Переводы не учитываются в доходах и расходах.
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+function loadDb(): IDBDatabase {
+  if (!globalThis.__kaznacheiDb) throw new Error("БД не открыта");
+  return globalThis.__kaznacheiDb;
+}

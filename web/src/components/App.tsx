@@ -1,0 +1,211 @@
+"use client";
+
+/**
+ * Корневой компонент приложения (реплика v1.4.0): инициализация БД и
+ * миграции v1→v2, тема, вкладки, проверка обновлений.
+ */
+import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { ConfirmHost, ToastHost, toast } from "./feedback";
+import { OperationsTab } from "./tabs/operations";
+import { StatisticsTab } from "./tabs/stats";
+import { BudgetsTab } from "./tabs/budgets";
+import { TemplatesTab } from "./tabs/templates";
+import { SettingsTab } from "./tabs/settings";
+import {
+  ensureMigrated,
+  loadFamilySettings,
+  loadLocalSettings,
+  loadMember,
+  openDb,
+} from "@/db/db";
+import { processDueRecurring, setDb, setRepoContext } from "@/db/repo";
+import { APP_VERSION } from "@/domain/updates";
+import { applyTheme, themeFromStorage, type Theme } from "@/domain/theme";
+
+const TABS = [
+  { key: "operations", label: "Операции", icon: "💰" },
+  { key: "stats", label: "Статистика", icon: "📈" },
+  { key: "budgets", label: "Бюджеты", icon: "📊" },
+  { key: "templates", label: "Шаблоны", icon: "🔄" },
+  { key: "settings", label: "Настройки", icon: "⚙️" },
+] as const;
+
+type TabKey = (typeof TABS)[number]["key"];
+
+export function App(): ReactNode {
+  const [ready, setReady] = useState(false);
+  const [recurringCreated, setRecurringCreated] = useState(0);
+  const [bannerVisible, setBannerVisible] = useState(false);
+  const [snapshotAvailable, setSnapshotAvailable] = useState(false);
+  const [tab, setTab] = useState<TabKey>("operations");
+  const themeRef = useRef<Theme>("system");
+  const [migrationBanner, setMigrationBanner] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const db = await openDb();
+        setDb(db);
+        const migration = await ensureMigrated(db, {
+          platform: /Android/i.test(navigator.userAgent) ? "android" : "web",
+        });
+        const [member, local, family] = await Promise.all([
+          loadMember(db),
+          loadLocalSettings(db),
+          loadFamilySettings(db),
+        ]);
+        setRepoContext({ deviceId: local.deviceId, authorId: member.id, baseCurrency: family.baseCurrency });
+        themeRef.current = local.theme;
+        applyTheme(local.theme);
+        const media = window.matchMedia("(prefers-color-scheme: dark)");
+        const onMedia = () => {
+          if (themeRef.current === "system") applyTheme("system");
+        };
+        media.addEventListener("change", onMedia);
+        window.addEventListener("kaznachei-theme-changed", (() => {
+          themeRef.current = themeFromStorage();
+        }) as EventListener);
+        let created = 0;
+        try {
+          created = await processDueRecurring();
+        } catch (e) {
+          console.warn("processDueRecurring failed:", e);
+        }
+        if (cancelled) return;
+        setRecurringCreated(created);
+        setSnapshotAvailable(migration.snapshotAvailable);
+        setMigrationBanner(migration.migrated);
+        setBannerVisible(migration.migrated);
+        setReady(true);
+      } catch (e) {
+        console.error("App init error:", e);
+        if (!cancelled) setReady(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if ("serviceWorker" in navigator && window.location.protocol.startsWith("http")) {
+      navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("SW registration failed:", e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const { checkForUpdates, startUpdate } = await import("@/domain/updates");
+          const info = await checkForUpdates();
+          if (info.status !== "update-available" || !info.latest) return;
+          toast(`Доступна новая версия v${info.latest} — нажмите, чтобы обновить`, "info", 10000, () => {
+            void (async () => {
+              const error = await startUpdate(info);
+              if (error === null) return;
+              if (error === "ok") toast("Скачивание началось. Установщик откроется автоматически", "success", 4500);
+              else toast(error || "Не удалось начать скачивание", "error", 4000);
+            })();
+          });
+        } catch {
+          // тихо: проверка обновлений не критична
+        }
+      })();
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [ready]);
+
+  if (!ready) {
+    return (
+      <div className="flex h-dvh items-center justify-center bg-bg">
+        <div className="text-center">
+          <div className="mx-auto mb-3 h-10 w-10 animate-spin rounded-full border-4 border-surface-2 border-t-emerald-600" />
+          <p className="text-sm text-muted">Казначей загружается…</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div className="flex h-dvh flex-col bg-bg">
+        <header className="safe-top flex items-center justify-between border-b border-line bg-surface px-4 py-3">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 text-sm font-bold text-white">
+              К
+            </div>
+            <h1 className="text-lg font-semibold text-main">Казначей</h1>
+          </div>
+        </header>
+
+        {migrationBanner && bannerVisible && snapshotAvailable && (
+          <div className="mx-4 mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-950/40">
+            <p className="text-xs text-emerald-800 dark:text-emerald-300">
+              🔄 Схема данных обновлена до v2. Скачайте снимок старых данных (v1) на всякий случай.
+            </p>
+            <div className="mt-2 flex items-center gap-2">
+              <button
+                onClick={() =>
+                  void (async () => {
+                    const { buildSnapshotJson } = await import("@/db/db");
+                    const { saveOrDownload } = await import("@/domain/bridge");
+                    const json = await buildSnapshotJson(globalThis.__kaznacheiDb!);
+                    const date = new Date().toISOString().slice(0, 10);
+                    const mode = saveOrDownload(`kaznachei_v1_snapshot_${date}.json`, json, "application/json");
+                    if (mode === "bridge") toast("Снимок v1 сохранён в Downloads", "success");
+                  })()
+                }
+                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white active:bg-emerald-700"
+              >
+                Скачать снимок v1 (JSON)
+              </button>
+              <button onClick={() => setBannerVisible(false)} className="ml-2 text-emerald-600 dark:text-emerald-400">
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
+        {bannerVisible && recurringCreated > 0 && !migrationBanner && (
+          <div className="mx-4 mt-3 flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-950/40">
+            <p className="text-xs text-emerald-800 dark:text-emerald-300">
+              🔄 По повторяющимся операциям создано записей: {recurringCreated}
+            </p>
+            <button onClick={() => setBannerVisible(false)} className="ml-2 text-emerald-600 dark:text-emerald-400">
+              ✕
+            </button>
+          </div>
+        )}
+
+        <main className="no-scrollbar flex-1 overflow-y-auto pb-20">
+          {tab === "operations" && <OperationsTab />}
+          {tab === "stats" && <StatisticsTab />}
+          {tab === "budgets" && <BudgetsTab />}
+          {tab === "templates" && <TemplatesTab />}
+          {tab === "settings" && <SettingsTab />}
+        </main>
+
+        <nav className="safe-bottom fixed inset-x-0 bottom-0 z-10 flex border-t border-line bg-surface">
+          {TABS.map((t) => (
+            <button
+              key={t.key}
+              onClick={() => setTab(t.key)}
+              className={`flex flex-1 flex-col items-center gap-1 py-2.5 text-[11px] font-medium transition ${
+                tab === t.key ? "text-emerald-600" : "text-muted"
+              }`}
+            >
+              <span className="text-xl leading-none">{t.icon}</span>
+              <span>{t.label}</span>
+            </button>
+          ))}
+        </nav>
+      </div>
+      <ConfirmHost />
+      <ToastHost />
+      <span className="hidden">{APP_VERSION}</span>
+    </>
+  );
+}

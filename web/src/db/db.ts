@@ -1,0 +1,416 @@
+/**
+ * Слой IndexedDB v2 (T0.5). DB "kaznachei", version 3.
+ *
+ * Открытие:
+ *  1. onupgradeneeded (v1/v2 → 3): снимок legacy-store в `_migration_backup_v1`,
+ *     пересоздание `accounts/categories/transactions` под строковый keyPath "id",
+ *     удаление legacy `recurring` и `settings`.
+ *  2. После открытия — `ensureMigrated()`: идемпотентная трансформация снимка
+ *     в v2-записи (повторный запуск безопасен: v2-store очищаются перед записью).
+ */
+import {
+  Account,
+  Budget,
+  Category,
+  FamilySettings,
+  LocalDeviceSettings,
+  Member,
+  MigrationBackupEntry,
+  RecurringRule,
+  Template,
+  Transaction,
+} from "./schema";
+import type { V1Dump } from "./v1";
+import { V1_STORES } from "./v1";
+import {
+  MigrationContext,
+  MigrationOutput,
+  freshSeed,
+  migrateV1Dump,
+} from "./migrate";
+import { uuid } from "./ids";
+
+export const DB_NAME = "kaznachei";
+export const DB_VERSION = 3;
+
+export const STORE = {
+  members: "members",
+  devices: "devices",
+  familySettings: "family_settings",
+  localSettings: "local_device_settings",
+  accounts: "accounts",
+  categories: "categories",
+  tags: "tags",
+  transactions: "transactions",
+  recurringRules: "recurring_rules",
+  budgets: "budgets",
+  goals: "goals",
+  debts: "debts",
+  debtPayments: "debt_payments",
+  exchangeRates: "exchange_rates",
+  importBatches: "import_batches",
+  syncOutbox: "sync_outbox",
+  templates: "templates",
+  migrationBackup: "_migration_backup_v1",
+} as const;
+
+export type StoreName = (typeof STORE)[keyof typeof STORE];
+
+export const ALL_STORES: readonly StoreName[] = Object.values(STORE);
+
+function req<T>(r: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+export function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+export async function getAll<T = unknown>(db: IDBDatabase, store: StoreName): Promise<T[]> {
+  return req(db.transaction(store, "readonly").objectStore(store).getAll()) as Promise<T[]>;
+}
+
+export async function getOne<T = unknown>(
+  db: IDBDatabase,
+  store: StoreName,
+  key: IDBValidKey,
+): Promise<T | undefined> {
+  return req(db.transaction(store, "readonly").objectStore(store).get(key)) as Promise<T | undefined>;
+}
+
+export async function putMany(db: IDBDatabase, store: StoreName, items: unknown[]): Promise<void> {
+  if (items.length === 0) return;
+  const tx = db.transaction(store, "readwrite");
+  const os = tx.objectStore(store);
+  for (const item of items) os.put(item);
+  await txDone(tx);
+}
+
+export async function putOne(db: IDBDatabase, store: StoreName, item: unknown): Promise<void> {
+  const tx = db.transaction(store, "readwrite");
+  tx.objectStore(store).put(item);
+  await txDone(tx);
+}
+
+export async function clearStore(db: IDBDatabase, store: StoreName): Promise<void> {
+  const tx = db.transaction(store, "readwrite");
+  tx.objectStore(store).clear();
+  await txDone(tx);
+}
+
+export async function deleteKey(db: IDBDatabase, store: StoreName, key: IDBValidKey): Promise<void> {
+  const tx = db.transaction(store, "readwrite");
+  tx.objectStore(store).delete(key);
+  await txDone(tx);
+}
+
+// ---------------------------------------------------------------------------
+// Открытие БД и onupgradeneeded
+// ---------------------------------------------------------------------------
+
+/** onupgradeneeded: создание/реконструкция store. Снимок legacy — внутри транзакции. */
+function upgrade(db: IDBDatabase, tx: IDBTransaction, oldVersion: number): void {
+  const existing = () => Array.from(db.objectStoreNames);
+
+  const ensure = (name: string, opts?: IDBObjectStoreParameters, indexes?: [string, string][]) => {
+    if (!existing().includes(name)) {
+      const s = db.createObjectStore(name, opts);
+      for (const [idx, path] of indexes ?? []) s.createIndex(idx, path);
+      return s;
+    }
+    return tx.objectStore(name);
+  };
+
+  const backupOpts = { keyPath: "key" };
+
+  // Новые v2-store (не пересекающиеся с legacy).
+  ensure(STORE.members, { keyPath: "id" });
+  ensure(STORE.devices, { keyPath: "id" });
+  ensure(STORE.familySettings, { keyPath: "id" });
+  ensure(STORE.localSettings, { keyPath: "deviceId" });
+  ensure(STORE.tags, { keyPath: "id" });
+  ensure(STORE.recurringRules, { keyPath: "id" }, [["by-next", "startDate"]]);
+  ensure(STORE.budgets, { keyPath: "id" }, [["by-month", "monthKey"]]);
+  ensure(STORE.goals, { keyPath: "id" });
+  ensure(STORE.debts, { keyPath: "id" });
+  ensure(STORE.debtPayments, { keyPath: "id" }, [["by-debt", "debtId"]]);
+  ensure(STORE.exchangeRates, { keyPath: "id" });
+  ensure(STORE.importBatches, { keyPath: "id" });
+  ensure(STORE.syncOutbox, { keyPath: "seq", autoIncrement: true });
+  ensure(STORE.templates, { keyPath: "id" });
+  ensure(STORE.migrationBackup, backupOpts);
+
+  const legacy = V1_STORES.filter((n) => existing().includes(n));
+  if (legacy.length === 0) {
+    // Чистая установка: создаём v2-store напрямую.
+    createEntityStores(db);
+    return;
+  }
+
+  if (oldVersion < 3) {
+    // Снимок legacy в `_migration_backup_v1`, затем пересоздание.
+    const backup = tx.objectStore(STORE.migrationBackup);
+    let pending = legacy.length;
+    const restructure = () => {
+      for (const name of ["accounts", "categories", "transactions"] as const) {
+        if (existing().includes(name)) db.deleteObjectStore(name);
+        const s = db.createObjectStore(name, { keyPath: "id" });
+        if (name === "transactions") {
+          s.createIndex("by-date", "date");
+          s.createIndex("by-account", "accountId");
+          s.createIndex("by-category", "categoryId");
+          s.createIndex("by-import", "importBatchId");
+        }
+        if (name === "accounts") s.createIndex("by-name", "name");
+        if (name === "categories") s.createIndex("by-type", "type");
+      }
+      if (existing().includes("recurring")) db.deleteObjectStore("recurring");
+      if (existing().includes("settings")) db.deleteObjectStore("settings");
+    };
+    for (const name of legacy) {
+      const getAllReq = tx.objectStore(name).getAll();
+      getAllReq.onsuccess = () => {
+        backup.put({ key: name, items: getAllReq.result ?? [] });
+        pending -= 1;
+        if (pending === 0) restructure();
+      };
+      getAllReq.onerror = () => {
+        pending -= 1;
+        if (pending === 0) restructure();
+      };
+    }
+  }
+}
+
+function createEntityStores(db: IDBDatabase): void {
+  const mk = (name: string, indexes?: [string, string][]) => {
+    if (db.objectStoreNames.contains(name)) return;
+    const s = db.createObjectStore(name, { keyPath: "id" });
+    for (const [idx, path] of indexes ?? []) s.createIndex(idx, path);
+  };
+  mk(STORE.accounts, [["by-name", "name"]]);
+  mk(STORE.categories, [["by-type", "type"]]);
+  mk(STORE.transactions, [
+    ["by-date", "date"],
+    ["by-account", "accountId"],
+    ["by-category", "categoryId"],
+    ["by-import", "importBatchId"],
+  ]);
+}
+
+export function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const openReq = indexedDB.open(DB_NAME, DB_VERSION);
+    openReq.onupgradeneeded = (event) => {
+      const db = openReq.result;
+      const tx = openReq.transaction;
+      if (!tx) return;
+      upgrade(db, tx, event.oldVersion);
+    };
+    openReq.onsuccess = () => resolve(openReq.result);
+    openReq.onerror = () => reject(openReq.error ?? new Error("IndexedDB open failed"));
+    openReq.onblocked = () => reject(new Error("IndexedDB open blocked: закройте другие вкладки"));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ensureMigrated: идемпотентная миграция v1 → v2 после открытия
+// ---------------------------------------------------------------------------
+
+export interface MigrationResult {
+  migrated: boolean; // была ли выполнена трансформация v1-данных
+  snapshotAvailable: boolean; // доступен ли снимок для скачивания
+  counts?: { accounts: number; categories: number; transactions: number; templates: number; recurring: number; budgets: number };
+}
+
+function makeContext(deviceId: string, platform: "android" | "web"): MigrationContext {
+  return {
+    deviceId,
+    platform,
+    nowUtc: new Date().toISOString(),
+    today: new Date().toISOString().slice(0, 10),
+    uuid,
+  };
+}
+
+function backupToDump(entries: MigrationBackupEntry[]): V1Dump {
+  const dump: V1Dump = { accounts: [], categories: [], transactions: [], settings: [], recurring: [] };
+  for (const e of entries) {
+    switch (e.key) {
+      case "accounts":
+        dump.accounts = e.items as V1Dump["accounts"];
+        break;
+      case "categories":
+        dump.categories = e.items as V1Dump["categories"];
+        break;
+      case "transactions":
+        dump.transactions = e.items as V1Dump["transactions"];
+        break;
+      case "recurring":
+        dump.recurring = e.items as V1Dump["recurring"];
+        break;
+      case "settings":
+        dump.settings = e.items as V1Dump["settings"];
+        break;
+    }
+  }
+  return dump;
+}
+
+async function readLocalSettings(db: IDBDatabase): Promise<LocalDeviceSettings | undefined> {
+  const all = await getAll<LocalDeviceSettings>(db, STORE.localSettings);
+  return all[0];
+}
+
+async function writeMigrationOutput(db: IDBDatabase, out: MigrationOutput): Promise<void> {
+  const entityStores: StoreName[] = [
+    STORE.accounts,
+    STORE.categories,
+    STORE.transactions,
+    STORE.recurringRules,
+    STORE.budgets,
+    STORE.templates,
+    STORE.members,
+    STORE.devices,
+    STORE.familySettings,
+    STORE.localSettings,
+  ];
+  for (const s of entityStores) await clearStore(db, s); // идемпотентность повторного запуска
+  await putMany(db, STORE.members, [out.member]);
+  await putMany(db, STORE.devices, [out.device]);
+  await putMany(db, STORE.familySettings, [out.familySettings]);
+  await putMany(db, STORE.localSettings, [out.localSettings]);
+  await putMany(db, STORE.accounts, out.accounts);
+  await putMany(db, STORE.categories, out.categories);
+  await putMany(db, STORE.transactions, out.transactions);
+  await putMany(db, STORE.templates, out.templates);
+  await putMany(db, STORE.recurringRules, out.recurringRules);
+  await putMany(db, STORE.budgets, out.budgets);
+}
+
+/**
+ * Гарантирует наличие v2-данных. Вызывается один раз при старте приложения.
+ * - v1-снимок найден → трансформация в v2 (migrated: true);
+ * - чистая установка → дефолтные member/device/family_settings/категории/счёт.
+ */
+export async function ensureMigrated(
+  db: IDBDatabase,
+  opts: { platform?: "android" | "web" } = {},
+): Promise<MigrationResult> {
+  const existingLocal = await readLocalSettings(db);
+  if (existingLocal?.migratedV1) return { migrated: false, snapshotAvailable: true };
+
+  const platform: "android" | "web" =
+    opts.platform ?? (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent) ? "android" : "web");
+  const deviceId = existingLocal?.deviceId ?? uuid();
+  const ctx = makeContext(deviceId, platform);
+
+  const backupEntries = await getAll<MigrationBackupEntry>(db, STORE.migrationBackup);
+  const hasBackup = backupEntries.some((e) => Array.isArray(e.items) && e.items.length > 0);
+
+  if (hasBackup) {
+    const dump = backupToDump(backupEntries);
+    const out = migrateV1Dump(dump, ctx);
+    await writeMigrationOutput(db, out);
+    return {
+      migrated: true,
+      snapshotAvailable: true,
+      counts: {
+        accounts: out.accounts.length,
+        categories: out.categories.length,
+        transactions: out.transactions.length,
+        templates: out.templates.length,
+        recurring: out.recurringRules.length,
+        budgets: out.budgets.length,
+      },
+    };
+  }
+
+  // Чистая установка.
+  const out = freshSeed(ctx);
+  await writeMigrationOutput(db, out);
+  const local: LocalDeviceSettings = { ...out.localSettings, migrationSnapshotAt: null };
+  await putOne(db, STORE.localSettings, local);
+  return { migrated: false, snapshotAvailable: false };
+}
+
+/** Загружает локальные настройки устройства (после ensureMigrated). */
+export async function loadLocalSettings(db: IDBDatabase): Promise<LocalDeviceSettings> {
+  const local = await readLocalSettings(db);
+  if (local) return local;
+  throw new Error("LocalDeviceSettings не инициализированы (ensureMigrated не выполнен?)");
+}
+
+/** Загружает FamilySettings (singleton id="family_settings"). */
+export async function loadFamilySettings(db: IDBDatabase): Promise<FamilySettings> {
+  const fs = await getOne<FamilySettings>(db, STORE.familySettings, "family_settings");
+  if (!fs) throw new Error("FamilySettings отсутствуют (ensureMigrated не выполнен?)");
+  return fs;
+}
+
+export async function loadMember(db: IDBDatabase): Promise<Member> {
+  const all = await getAll<Member>(db, STORE.members);
+  if (all.length === 0) throw new Error("Member отсутствует (ensureMigrated не выполнен?)");
+  return all[0];
+}
+
+/** Снимок v1 в виде JSON-строки (для скачивания пользователем). */
+export async function buildSnapshotJson(db: IDBDatabase): Promise<string> {
+  const entries = await getAll<MigrationBackupEntry>(db, STORE.migrationBackup);
+  const dump: Record<string, unknown[]> = {};
+  for (const e of entries) dump[e.key] = e.items;
+  return JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), stores: dump }, null, 2);
+}
+
+/** Импорт v1-бэкапа (JSON из «Экспорт бэкапа» v1.4.0) через ту же миграцию T0.5. */
+export async function importV1DumpIntoDb(db: IDBDatabase, dump: V1Dump): Promise<MigrationResult> {
+  const local = await readLocalSettings(db);
+  const platform: "android" | "web" =
+    typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent) ? "android" : "web";
+  const ctx = makeContext(local?.deviceId ?? uuid(), platform);
+  const out = migrateV1Dump(dump, ctx);
+  // Снимок импортируемых v1-данных сохраняем как backup (T0.5.3).
+  await putMany(db, STORE.migrationBackup, [
+    { key: "accounts", items: dump.accounts ?? [] },
+    { key: "categories", items: dump.categories ?? [] },
+    { key: "transactions", items: dump.transactions ?? [] },
+    { key: "recurring", items: dump.recurring ?? [] },
+    { key: "settings", items: dump.settings ?? [] },
+  ]);
+  await writeMigrationOutput(db, out);
+  return {
+    migrated: true,
+    snapshotAvailable: true,
+    counts: {
+      accounts: out.accounts.length,
+      categories: out.categories.length,
+      transactions: out.transactions.length,
+      templates: out.templates.length,
+      recurring: out.recurringRules.length,
+      budgets: out.budgets.length,
+    },
+  };
+}
+
+/** Закрытие и удаление БД (Опасная зона). */
+export async function deleteDatabase(): Promise<void> {
+  const db = globalThis.__kaznacheiDb;
+  if (db) db.close();
+  globalThis.__kaznacheiDb = undefined;
+  if (typeof indexedDB === "undefined") return;
+  await new Promise<void>((resolve) => {
+    const req = indexedDB.deleteDatabase(DB_NAME);
+    req.onsuccess = () => resolve();
+    req.onerror = () => resolve();
+    req.onblocked = () => resolve();
+  });
+}
+
+export type { Account, Budget, Category, FamilySettings, LocalDeviceSettings, Member, RecurringRule, Template, Transaction };
