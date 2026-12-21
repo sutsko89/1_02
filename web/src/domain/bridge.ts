@@ -10,6 +10,8 @@ export interface KaznacheiBridge {
   saveFile(filename: string, contentBase64: string, mimeType: string): void;
   /** Текущая версия нативной обёртки (versionName). */
   getAppVersion?(): string;
+  /** Синхронизация фона root-контейнера с web-темой (v1.5.0, фикс insets). */
+  setContainerBackground?(color: string): void;
 }
 
 declare global {

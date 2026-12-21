@@ -3,6 +3,7 @@ package site.zai_ai.kaznachei_si8l.twa;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -53,6 +54,11 @@ public class MainActivity extends Activity {
     private WebView webView;
     private KaznacheiBridge bridge;
     private android.webkit.ValueCallback<Uri[]> pendingFileChooser;
+    private FrameLayout rootContainer;
+
+    /** Фон контейнера, совпадающий с фоном web-темы (--bg в globals.css). */
+    private static final int BG_LIGHT = 0xFFF8FAFC;
+    private static final int BG_DARK = 0xFF0B1220;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -62,21 +68,29 @@ public class MainActivity extends Activity {
         bridge = new KaznacheiBridge(this);
 
         webView = new WebView(this);
-        ViewGroup root = new FrameLayout(this);
-        root.addView(webView, new ViewGroup.LayoutParams(
+        rootContainer = new FrameLayout(this);
+        rootContainer.addView(webView, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        setContentView(root);
+        setContentView(rootContainer);
+        applyThemeBackground(isNightMode());
 
         // Android 15 edge-to-edge (targetSdk 35): система принудительно рисует окно
-        // под статус-баром и жестовой полосой. env(safe-area-inset-*) в WebView
-        // поддерживается не на всех версиях, поэтому insets применяются нативно
-        // как padding WebView — контент не заезжает под системные панели.
-        ViewCompat.setOnApplyWindowInsetsListener(root, (v, windowInsets) -> {
+        // под статус-баром и жестовой полосой.
+        // ФИКС (ревизия v1.5.0): padding применяется к КОНТЕЙНЕРУ (FrameLayout), а не
+        // к WebView. Chromium рисует свою поверхность на всю площадь WebView и
+        // игнорирует собственный setPadding, поэтому прошлый вариант
+        // (webView.setPadding(...)) не сдвигал контент, а WindowInsetsCompat.CONSUMED
+        // обнулял CSS env(safe-area-inset-*) — на Android 15+ статус-бар, вырез
+        // камеры и клавиатура перекрывали интерфейс. Padding контейнера физически
+        // сдвигает/сжимает WebView внутри FrameLayout. CONSUMED сохраняем намеренно:
+        // env(safe-area-inset-*) не должен добавлять ВТОРОЙ отступ поверх нативного
+        // (классы .safe-top/.safe-bottom в web/ становятся no-op — иначе двойной отступ).
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer, (v, windowInsets) -> {
             Insets bars = windowInsets.getInsets(
                     WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
             Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
             int bottom = Math.max(bars.bottom, ime.bottom);
-            webView.setPadding(bars.left, bars.top, bars.right, bottom);
+            v.setPadding(bars.left, bars.top, bars.right, bottom);
             return WindowInsetsCompat.CONSUMED;
         });
 
@@ -105,6 +119,23 @@ public class MainActivity extends Activity {
         KaznacheiBridge.ensureNotificationChannel(this);
 
         webView.loadUrl(START_URL);
+    }
+
+    private boolean isNightMode() {
+        int mask = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return mask == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    /** Фон root-контейнера и WebView: без белых полос на вырезах/панелях до загрузки web-темы. */
+    void applyThemeBackground(boolean dark) {
+        int color = dark ? BG_DARK : BG_LIGHT;
+        if (rootContainer != null) rootContainer.setBackgroundColor(color);
+        if (webView != null) webView.setBackgroundColor(color);
+    }
+
+    /** Вызов из KaznacheiBridge.setContainerBackground: фон контейнера синхронизируется с web-темой. */
+    void setContainerBackgroundColor(int color) {
+        if (rootContainer != null) rootContainer.setBackgroundColor(color);
     }
 
     @Override

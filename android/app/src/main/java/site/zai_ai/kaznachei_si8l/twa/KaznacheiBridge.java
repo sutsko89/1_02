@@ -133,6 +133,24 @@ public class KaznacheiBridge {
     // ------------------------------------------------------------------
 
     /**
+     * JS вызывает: KaznacheiBridge.setContainerBackground("#RRGGBB").
+     * Синхронизирует фон root-контейнера с текущей web-темой (светлая/тёмная),
+     * чтобы на вырезах/системных панелях не было полос чужого цвета
+     * (например, тёмная тема приложения при светлой системной).
+     */
+    @JavascriptInterface
+    public void setContainerBackground(final String colorHex) {
+        if (colorHex == null || colorHex.isEmpty()) return;
+        activity.runOnUiThread(() -> {
+            try {
+                activity.setContainerBackgroundColor(android.graphics.Color.parseColor(colorHex.trim()));
+            } catch (IllegalArgumentException ignored) {
+                // некорректный цвет — игнорируем
+            }
+        });
+    }
+
+    /**
      * JS вызывает: KaznacheiBridge.saveFile(filename, contentBase64, mimeType).
      * Результат тостом из нативного кода (как в v1.4.0).
      */
