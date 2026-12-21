@@ -45,11 +45,15 @@ function currencyOptions(current: string) {
   ];
 }
 
-/** Курс из сохранённых ExchangeRate (manual > auto, прямая/обратная пара). */
-async function lookupRate(from: string, to: string): Promise<number> {
+/**
+ * Курс из сохранённых ExchangeRate (manual > auto, прямая/обратная пара).
+ * Возвращает null, если курса нет — вызывающий код предупреждает об 1:1,
+ * вместо молчаливой конвертации (v1.5.1).
+ */
+async function lookupRate(from: string, to: string): Promise<number | null> {
   if (from === to) return 1;
   const rates = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getStoreDb(), STORE.exchangeRates);
-  return pickRate(rates, from, to) ?? 1;
+  return pickRate(rates, from, to);
 }
 
 function getStoreDb(): IDBDatabase {
@@ -86,6 +90,7 @@ export function TransactionDialog({
   const [accountToId, setAccountToId] = useState<string>("");
   const [amount, setAmount] = useState("");
   const [toAmount, setToAmount] = useState("");
+  const [rateMissing, setRateMissing] = useState(false);
   const [fee, setFee] = useState("");
   const [currency, setCurrency] = useState("RUB");
   const [date, setDate] = useState(todayIso());
@@ -104,6 +109,7 @@ export function TransactionDialog({
   useEffect(() => {
     if (!open) return;
     setError("");
+    setRateMissing(false);
     listAccounts()
       .then((items) => {
         setAccounts(items);
@@ -155,8 +161,10 @@ export function TransactionDialog({
     if (!open || type !== "transfer" || !crossCurrency || !fromAcc || !toAcc) return;
     let cancelled = false;
     void (async () => {
-      const rate = await lookupRate(fromAcc.currency, toAcc.currency);
+      const rateOrNull = await lookupRate(fromAcc.currency, toAcc.currency);
       if (cancelled) return;
+      setRateMissing(rateOrNull === null); // v1.5.1: явное предупреждение вместо молчаливого 1:1
+      const rate = rateOrNull ?? 1;
       let amountMinor = 0;
       try {
         amountMinor = toMinor(amount);
@@ -416,6 +424,11 @@ export function TransactionDialog({
                   placeholder="авто по курсу"
                   className={INPUT_CLS}
                 />
+                {rateMissing && (
+                  <p className="mt-1 text-xs font-medium text-amber-600 dark:text-amber-400">
+                    Курса нет — авторасчёт 1:1. Задайте курс в разделе «Валюты» (T3.6)
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -1014,6 +1027,7 @@ export function RecurringDialog({
   const [interval, setIntervalValue] = useState("1");
   const [daysOfWeek, setDaysOfWeek] = useState<number[]>([]);
   const [dayOfMonth, setDayOfMonth] = useState("1");
+  const [endDate, setEndDate] = useState("");
   const [nextDate, setNextDate] = useState(todayIso());
   const [description, setDescription] = useState("");
   const [isActive, setIsActive] = useState(true);
@@ -1039,6 +1053,7 @@ export function RecurringDialog({
       setIntervalValue(String(recurring.interval || 1));
       setDaysOfWeek(recurring.daysOfWeek ?? []);
       setDayOfMonth(recurring.dayOfMonth != null ? String(recurring.dayOfMonth) : "1");
+      setEndDate(recurring.endDate ?? "");
       setNextDate(recurring.startDate);
       setDescription(recurring.description);
       setIsActive(!recurring.isPaused);
@@ -1052,6 +1067,7 @@ export function RecurringDialog({
       setIntervalValue("1");
       setDaysOfWeek([]);
       setDayOfMonth("1");
+      setEndDate("");
       setNextDate(todayIso());
       setDescription("");
       setIsActive(true);
@@ -1107,7 +1123,20 @@ export function RecurringDialog({
       days = daysOfWeek.length > 0 ? [...daysOfWeek].sort((a, b) => a - b) : [isoWeekday(nextDate)];
     } else if (frequency === "monthly") {
       const parsed = Number(dayOfMonth);
-      dom = parsed === -1 ? -1 : Math.min(Math.max(parsed, 1), 28);
+      // v1.5.1: схема v2 допускает 1..31 (раньше диалог клампил к 28);
+      // клампинг к длине месяца делает nextOccurrence (31 → 28/29/30).
+      dom = parsed === -1 ? -1 : Math.min(Math.max(parsed, 1), 31);
+    }
+    if (endDate) {
+      const endDateError = validateDate(endDate);
+      if (endDateError) {
+        setError(endDateError);
+        return;
+      }
+      if (endDate < nextDate) {
+        setError("Дата окончания раньше следующего платежа");
+        return;
+      }
     }
     setSaving(true);
     try {
@@ -1125,6 +1154,7 @@ export function RecurringDialog({
         daysOfWeek: days,
         dayOfMonth: dom,
         startDate: nextDate,
+        endDate: endDate || null,
         isPaused: !isActive,
         // повторное сохранение не сбрасывает историю применения
         lastAppliedDate: recurring?.lastAppliedDate ?? null,
@@ -1270,7 +1300,7 @@ export function RecurringDialog({
                 onChange={(v) => setDayOfMonth(v)}
                 options={[
                   { value: "-1", label: "Последний день месяца" },
-                  ...Array.from({ length: 28 }, (_, i) => ({ value: String(i + 1), label: `${i + 1}-е число` })),
+                  ...Array.from({ length: 31 }, (_, i) => ({ value: String(i + 1), label: `${i + 1}-е число` })),
                 ]}
               />
               <p className="mt-1 text-xs text-faint">31-е число клампится к длине месяца (28/29/30)</p>
@@ -1284,6 +1314,11 @@ export function RecurringDialog({
           <div>
             <label className={LABEL_CLS}>Следующая дата</label>
             <input type="date" value={nextDate} onChange={(e) => setNextDate(e.target.value)} className={INPUT_CLS} />
+          </div>
+          <div>
+            <label className={LABEL_CLS}>Дата окончания (необязательно)</label>
+            <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className={INPUT_CLS} />
+            <p className="mt-1 text-xs text-faint">После этой даты операции создаваться не будут</p>
           </div>
           <div>
             <label className={LABEL_CLS}>Комментарий</label>
