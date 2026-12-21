@@ -52,14 +52,19 @@ export function nextOccurrence(rule: Pick<RecurringRule, "frequency" | "interval
     case "daily":
       return addDays(from, Math.max(1, rule.interval));
     case "weekly": {
+      // weekly + daysOfWeek: шаг interval — это НЕДЕЛИ, а не дни. `from` — прошлый
+      // повтор (его неделя активна). Сначала — поздний выбранный день той же
+      // активной недели; если таких нет — первая выбранная дата через interval
+      // недель. (Раньше цикл i = 1..7*interval возвращал ближайший выбранный
+      // день, игнорируя шаг: «раз в 2 недели» превращалось в «каждую неделю».)
       const days = rule.daysOfWeek && rule.daysOfWeek.length ? [...rule.daysOfWeek].sort((a, b) => a - b) : null;
       if (!days) return addDays(from, 7 * Math.max(1, rule.interval));
-      for (let i = 1; i <= 7 * Math.max(1, rule.interval); i++) {
-        const cand = addDays(from, i);
-        const wd = isoWeekday(cand);
-        if (days.includes(wd)) return cand;
+      const wdFrom = isoWeekday(from);
+      for (const d of days) {
+        if (d > wdFrom) return addDays(from, d - wdFrom);
       }
-      return addDays(from, 7);
+      const nextActiveMonday = addDays(from, 1 - wdFrom + 7 * Math.max(1, rule.interval));
+      return addDays(nextActiveMonday, days[0] - 1);
     }
     case "monthly":
       return nextMonthly(from, rule.dayOfMonth ?? Number(from.slice(8, 10)), Math.max(1, rule.interval));

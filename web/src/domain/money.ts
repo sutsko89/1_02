@@ -31,7 +31,11 @@ function pow10(decimals: number): number {
   return p;
 }
 
-/** toMinor(inputStr, decimals = 2): "150,50" → 15050; "-12.5" → -1250. */
+/**
+ * toMinor(inputStr, decimals = 2): "150,50" → 15050; "-12.5" → -1250.
+ * Лишние знаки дробной части не обрезаются, а округляются (round half up):
+ * "100.999" → 10100, "0.005" → 1 (при decimals=2).
+ */
 export function toMinor(inputStr: string, decimals: number = DEFAULT_DECIMALS): number {
   const raw = (inputStr ?? "").replace(/\u00a0/g, "").replace(/\s/g, "").replace(",", ".");
   if (raw === "" || raw === "-" || raw === "." || raw === "-.") return 0;
@@ -40,8 +44,13 @@ export function toMinor(inputStr: string, decimals: number = DEFAULT_DECIMALS): 
   const sign = m[1] ? -1 : 1;
   const intPart = m[2] ?? "0";
   const fracRaw = m[3] ?? "";
-  const fracPart = fracRaw.slice(0, decimals).padEnd(decimals, "0");
-  const minor = Number(intPart) * pow10(decimals) + (fracPart === "" ? 0 : Number(fracPart));
+  let minor = Number(intPart) * pow10(decimals);
+  if (fracRaw.length <= decimals) {
+    minor += Number(fracRaw.padEnd(decimals, "0"));
+  } else {
+    // Округление round half up: первая отбрасываемая цифра ≥ 5 → +1 минорная единица.
+    minor += Number(fracRaw.slice(0, decimals)) + (Number(fracRaw[decimals]) >= 5 ? 1 : 0);
+  }
   return sign * minor;
 }
 

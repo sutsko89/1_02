@@ -45,6 +45,16 @@ describe("nextOccurrence", () => {
     expect(nextOccurrence(r, "2026-03-04")).toBe("2026-03-09"); // Пн
   });
 
+  it("weekly interval=2 + daysOfWeek: шаг НЕДЕЛИ, а не ближайший выбранный день", () => {
+    const r = rule({ frequency: "weekly", interval: 2, daysOfWeek: [1, 3] }); // Пн, Ср раз в 2 недели
+    // Активная неделя: Пн 02.03 → Ср 04.03 (та же неделя)
+    expect(nextOccurrence(r, "2026-03-02")).toBe("2026-03-04");
+    // После Ср 04.03 — активная неделя через 2 недели: Пн 16.03 (раньше было 09.03 — баг)
+    expect(nextOccurrence(r, "2026-03-04")).toBe("2026-03-16");
+    expect(nextOccurrence(r, "2026-03-16")).toBe("2026-03-18");
+    expect(nextOccurrence(r, "2026-03-18")).toBe("2026-03-30");
+  });
+
   it("monthly: клампинг к длине месяца (31 → 28 в феврале)", () => {
     const r = rule({ frequency: "monthly", dayOfMonth: 31 });
     expect(nextOccurrence(r, "2026-01-31")).toBe("2026-02-28");

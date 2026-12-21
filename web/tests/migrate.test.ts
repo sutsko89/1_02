@@ -41,6 +41,32 @@ describe("money: toMinor (без parseFloat)", () => {
     expect(formatMoney(500, "USD")).toBe("5 $");
     expect(formatMoney(300, "XXX")).toBe("3 XXX");
   });
+
+  it("лишние знаки дробной части округляются, а не обрезаются (round half up)", async () => {
+    const { toMinor } = await import("@/domain/money");
+    expect(toMinor("100.999")).toBe(10100); // раньше 10099 (обрезка)
+    expect(toMinor("0.005")).toBe(1);
+    expect(toMinor("1.995")).toBe(200);
+    expect(toMinor("-100.999")).toBe(-10100);
+    expect(toMinor("2.34")).toBe(234);
+  });
+});
+
+describe("updates: compareVersions (semver, пререлизы)", () => {
+  it("1.10.0 > 1.9.0; v-префикс и равенство", async () => {
+    const { compareVersions } = await import("@/domain/updates");
+    expect(compareVersions("1.10.0", "1.9.0")).toBeGreaterThan(0);
+    expect(compareVersions("v1.6.0", "1.5.0")).toBeGreaterThan(0);
+    expect(compareVersions("1.5.0", "1.5.0")).toBe(0);
+  });
+
+  it("пререлиз младше релиза той же версии: 1.5.0-beta.1 < 1.5.0", async () => {
+    const { compareVersions } = await import("@/domain/updates");
+    expect(compareVersions("1.5.0-beta.1", "1.5.0")).toBeLessThan(0); // раньше считался «новее»
+    expect(compareVersions("1.5.0-beta.1", "1.5.0-beta.2")).toBeLessThan(0);
+    expect(compareVersions("1.5.1", "1.5.0-beta.2")).toBeGreaterThan(0);
+    expect(compareVersions("2.0.0-rc.1", "1.9.9")).toBeGreaterThan(0);
+  });
 });
 
 describe("migrateV1Dump (T0.5.3)", () => {
@@ -113,6 +139,22 @@ describe("migrateV1Dump (T0.5.3)", () => {
   it("операция без счёта получает fallback-счёт (v2: accountId обязателен)", () => {
     const orphan = out.transactions.find((t) => t.description?.includes("неактивной категории"))!;
     expect(orphan.accountId).toBe(out.accounts[0].id);
+  });
+
+  it("операции есть, счетов нет → восстановительный счёт (fallback ≠ пустая строка)", () => {
+    const noAcc: V1Dump = { ...fixture, accounts: [], categories: [], recurring: [] };
+    const out2 = migrateV1Dump(noAcc, ctx);
+    expect(out2.accounts).toHaveLength(1);
+    expect(out2.accounts[0].name).toBe("Восстановленный счёт");
+    expect(out2.accounts[0].includeInTotal).toBe(true);
+    expect(out2.transactions.length).toBeGreaterThan(0);
+    for (const t of out2.transactions) {
+      expect(t.accountId).toBe(out2.accounts[0].id);
+      expect(t.accountId.length).toBeGreaterThan(0);
+    }
+    for (const r of out2.recurringRules) {
+      expect(r.accountId).toBe(out2.accounts[0].id);
+    }
   });
 
   it("перевод: toAccountId проставлен, categoryId = null", () => {

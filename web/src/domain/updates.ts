@@ -11,15 +11,47 @@ const REPO = "1_02";
 export const RELEASES_URL = `https://github.com/${OWNER}/${REPO}/releases`;
 const LATEST_API = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
 
-/** semver-сравнение: 1.10.0 > 1.9.0 (T0.3.4). */
+/**
+ * semver-сравнение: 1.10.0 > 1.9.0 (T0.3.4). Пререлизы следуют semver:
+ * 1.5.0-beta.1 < 1.5.0 (раньше пререлиз считался «новее» релиза).
+ */
 export function compareVersions(a: string, b: string): number {
-  const pa = a.replace(/^v/i, "").split(/[.-]/).map((x) => parseInt(x, 10) || 0);
-  const pb = b.replace(/^v/i, "").split(/[.-]/).map((x) => parseInt(x, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
+  const parse = (v: string): { core: number[]; pre: Array<string | number> | null } => {
+    const s = v.replace(/^v/i, "");
+    const m = /^(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z.-]+))?$/.exec(s);
+    const core = (m ? m[1] : s).split(".").map((x) => parseInt(x, 10) || 0);
+    const pre =
+      m && m[2] ? m[2].split(".").map((p) => (/^\d+$/.test(p) ? parseInt(p, 10) : p)) : null;
+    return { core, pre };
+  };
+  const A = parse(a);
+  const B = parse(b);
+  const len = Math.max(A.core.length, B.core.length);
   for (let i = 0; i < len; i++) {
-    const va = pa[i] ?? 0;
-    const vb = pb[i] ?? 0;
+    const va = A.core[i] ?? 0;
+    const vb = B.core[i] ?? 0;
     if (va !== vb) return va - vb;
+  }
+  // Одинаковые ядра: релиз (без пререлиза) старше любого своего пререлиза.
+  if (A.pre === null && B.pre === null) return 0;
+  if (A.pre === null) return 1;
+  if (B.pre === null) return -1;
+  const plen = Math.max(A.pre.length, B.pre.length);
+  for (let i = 0; i < plen; i++) {
+    const xa = A.pre[i];
+    const xb = B.pre[i];
+    if (xa === undefined && xb === undefined) return 0;
+    if (xa === undefined) return -1; // меньше идентификаторов — младше
+    if (xb === undefined) return 1;
+    if (typeof xa === "number" && typeof xb === "number") {
+      if (xa !== xb) return xa - xb;
+    } else if (typeof xa === "number") {
+      return -1; // числовой идентификатор младше текстового
+    } else if (typeof xb === "number") {
+      return 1;
+    } else if (xa !== xb) {
+      return xa < xb ? -1 : 1;
+    }
   }
   return 0;
 }

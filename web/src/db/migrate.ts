@@ -244,7 +244,32 @@ export function migrateV1Dump(dump: V1Dump, ctx: MigrationContext): MigrationOut
   }
   void budgetIdx;
 
-  const fallbackAccountId = accounts[0]?.id ?? "";
+  // T0.5: если операции/правила есть, а счетов в старой БД не оказалось —
+  // создаём восстановительный счёт: пустая строка в accountId недопустима
+  // (инвариант v2: Transaction.accountId — обязательная непустая ссылка).
+  let fallbackAccountId = accounts[0]?.id ?? "";
+  if (!fallbackAccountId && (transactionsIn.length > 0 || recurringIn.length > 0)) {
+    const recovered: Account = {
+      id: ctx.uuid(),
+      name: "Восстановленный счёт",
+      type: "debit",
+      currency: baseCurrency,
+      initialBalanceMinor: 0,
+      ownerMemberId: member.id,
+      visibility: "shared",
+      icon: "💳",
+      color: PALETTE[accounts.length % PALETTE.length],
+      sortOrder: accounts.length,
+      isArchived: false,
+      includeInTotal: true,
+      updatedAt: ctx.nowUtc,
+      deletedAt: null,
+      deviceId: ctx.deviceId,
+      authorId: member.id,
+    };
+    accounts.push(recovered);
+    fallbackAccountId = recovered.id;
+  }
   const txMap = new Map<number, string>();
   const transactions: Transaction[] = [];
   const templates: Template[] = [];

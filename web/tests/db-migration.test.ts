@@ -114,14 +114,41 @@ describe("миграция IndexedDB v1.4.0 → v3 (интеграция, fake-i
     const fs = await getOne(db, STORE.familySettings, "family_settings");
     expect(fs).toBeDefined();
 
-    // Повторный ensureMigrated — идемпотентен
+    // Повторный ensureMigrated — идемпотентен, снимок доступен
     const again = await ensureMigrated(db, { platform: "web" });
     expect(again.migrated).toBe(false);
+    expect(again.snapshotAvailable).toBe(true);
     const txsAfter = await getAll(db, STORE.transactions);
     expect(txsAfter).toHaveLength(7);
 
     // repo-контекст и balance-расчёт
     setRepoContext({ deviceId: "dev", authorId: "member", baseCurrency: "RUB" });
+    db.close();
+  });
+
+  it("чистая установка: snapshotAvailable = false в том числе на втором запуске", async () => {
+    // Удаляем БД первого теста и открываем как чистую установку.
+    await new Promise<void>((resolve) => {
+      const req = indexedDB.deleteDatabase("kaznachei");
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    });
+
+    const db = await openDb();
+    const first = await ensureMigrated(db, { platform: "web" });
+    expect(first.migrated).toBe(false);
+    expect(first.snapshotAvailable).toBe(false);
+
+    const second = await ensureMigrated(db, { platform: "web" });
+    expect(second.migrated).toBe(false);
+    expect(second.snapshotAvailable).toBe(false); // раньше ошибочно возвращалось true
+
+    // freshSeed применён, повторный запуск данные не дублирует
+    const accs = await getAll(db, STORE.accounts);
+    expect(accs).toHaveLength(1);
+    const txs = await getAll(db, STORE.transactions);
+    expect(txs).toHaveLength(0);
     db.close();
   });
 });

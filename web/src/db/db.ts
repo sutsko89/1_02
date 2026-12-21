@@ -182,8 +182,14 @@ function upgrade(db: IDBDatabase, tx: IDBTransaction, oldVersion: number): void 
         if (pending === 0) restructure();
       };
       getAllReq.onerror = () => {
-        pending -= 1;
-        if (pending === 0) restructure();
+        // T0.5: ошибка чтения снимка должна прервать транзакцию обновления, а не
+        // идти дальше: abort откатывает onupgradeneeded целиком, openDb отклоняется,
+        // legacy-данные остаются нетронутыми (раньше restructure() удалял store).
+        try {
+          tx.abort();
+        } catch {
+          // транзакция уже прервана
+        }
       };
     }
   }
@@ -282,17 +288,26 @@ async function writeMigrationOutput(db: IDBDatabase, out: MigrationOutput): Prom
     STORE.familySettings,
     STORE.localSettings,
   ];
-  for (const s of entityStores) await clearStore(db, s); // идемпотентность повторного запуска
-  await putMany(db, STORE.members, [out.member]);
-  await putMany(db, STORE.devices, [out.device]);
-  await putMany(db, STORE.familySettings, [out.familySettings]);
-  await putMany(db, STORE.localSettings, [out.localSettings]);
-  await putMany(db, STORE.accounts, out.accounts);
-  await putMany(db, STORE.categories, out.categories);
-  await putMany(db, STORE.transactions, out.transactions);
-  await putMany(db, STORE.templates, out.templates);
-  await putMany(db, STORE.recurringRules, out.recurringRules);
-  await putMany(db, STORE.budgets, out.budgets);
+  // Единая транзакция на очистку + запись: сбой не оставляет БД наполовину
+  // очищенной (раньше каждый store чистился отдельной транзакцией).
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(entityStores, "readwrite");
+    const os = (s: StoreName) => tx.objectStore(s);
+    for (const s of entityStores) os(s).clear(); // идемпотентность повторного запуска
+    os(STORE.members).put(out.member);
+    os(STORE.devices).put(out.device);
+    os(STORE.familySettings).put(out.familySettings);
+    os(STORE.localSettings).put(out.localSettings);
+    for (const a of out.accounts) os(STORE.accounts).put(a);
+    for (const c of out.categories) os(STORE.categories).put(c);
+    for (const t of out.transactions) os(STORE.transactions).put(t);
+    for (const t of out.templates) os(STORE.templates).put(t);
+    for (const r of out.recurringRules) os(STORE.recurringRules).put(r);
+    for (const b of out.budgets) os(STORE.budgets).put(b);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
 }
 
 /**
@@ -305,14 +320,20 @@ export async function ensureMigrated(
   opts: { platform?: "android" | "web" } = {},
 ): Promise<MigrationResult> {
   const existingLocal = await readLocalSettings(db);
-  if (existingLocal?.migratedV1) return { migrated: false, snapshotAvailable: true };
+  const backupEntries = await getAll<MigrationBackupEntry>(db, STORE.migrationBackup);
+  if (existingLocal?.migratedV1) {
+    // Миграция уже выполнена. Наличие снимка определяется фактом: в
+    // `_migration_backup_v1` есть записи (на чистой установке их нет —
+    // раньше здесь ошибочно возвращалось snapshotAvailable: true).
+    const snapshotAvailable = backupEntries.some((e) => Array.isArray(e.items) && e.items.length > 0);
+    return { migrated: false, snapshotAvailable };
+  }
 
   const platform: "android" | "web" =
     opts.platform ?? (typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent) ? "android" : "web");
   const deviceId = existingLocal?.deviceId ?? uuid();
   const ctx = makeContext(deviceId, platform);
 
-  const backupEntries = await getAll<MigrationBackupEntry>(db, STORE.migrationBackup);
   const hasBackup = backupEntries.some((e) => Array.isArray(e.items) && e.items.length > 0);
 
   if (hasBackup) {
