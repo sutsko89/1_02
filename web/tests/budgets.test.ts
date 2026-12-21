@@ -19,6 +19,7 @@ const tx = (p: {
   exchangeRateToBase?: number;
   feeMinor?: number;
   deletedAt?: string | null;
+  categoryId?: string | null;
 }) => ({
   id: p.id ?? "tx",
   type: p.type ?? "expense",
@@ -28,6 +29,7 @@ const tx = (p: {
   exchangeRateToBase: p.exchangeRateToBase ?? 1,
   feeMinor: p.feeMinor ?? 0,
   deletedAt: p.deletedAt ?? null,
+  categoryId: p.categoryId === undefined ? "cat-1" : p.categoryId,
 });
 
 describe("getBudgetPeriod (T1.5.1)", () => {
@@ -107,6 +109,38 @@ describe("spentForBudget (T1.5.3)", () => {
   it("нет курса — операция пропускается (skipped), без смешения валют", () => {
     const txs = [tx({ id: "a", amountMinor: 90000, baseCurrencyCode: "KZT" })];
     const res = spentForBudget(txs, { categoryId: "cat-1", currency: "RUB" }, []);
+    expect(res.spent).toBe(0);
+    expect(res.skipped).toBe(1);
+  });
+});
+
+describe("spentForBudget: фильтр по категории (v1.5.1 P0)", () => {
+  it("категориальный бюджет считает только СВОИ операции (смешанный набор)", () => {
+    const txs = [
+      tx({ id: "a", amountMinor: 50000 }), // cat-1
+      tx({ id: "b", amountMinor: 70000, categoryId: "cat-2" }), // другая категория
+      tx({ id: "c", amountMinor: 30000, categoryId: null }), // без категории
+      tx({ id: "d", amountMinor: 90000, categoryId: "cat-2", deletedAt: "2026-12-01T00:00:00.000Z" }),
+    ];
+    expect(spentForBudget(txs, { categoryId: "cat-1", currency: "RUB" }).spent).toBe(50000);
+    expect(spentForBudget(txs, { categoryId: "cat-2", currency: "RUB" }).spent).toBe(70000);
+    // Общий бюджет __total__ — все расходы периода (tombstone исключён).
+    expect(spentForBudget(txs, { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: "RUB" }).spent).toBe(150000);
+  });
+
+  it("manual курс приоритетнее auto (rateFor, v1.5.1)", () => {
+    const rates = [
+      { fromCurrency: "RUB", toCurrency: "USD", rate: 1 / 90, source: "auto" as const },
+      { fromCurrency: "RUB", toCurrency: "USD", rate: 1 / 100, source: "manual" as const },
+    ];
+    const txs = [tx({ id: "a", amountMinor: 100000 })]; // 1000 ₽ base RUB
+    const res = spentForBudget(txs, { categoryId: "cat-1", currency: "USD" }, rates);
+    expect(res.spent).toBe(1000); // 1000 ₽ / 100 (manual), а не /90
+  });
+
+  it("__total__: комиссия перевода без курса учитывается в skipped (v1.5.1)", () => {
+    const txs = [tx({ id: "a", type: "transfer", amountMinor: 100000, feeMinor: 500, baseCurrencyCode: "KZT" })];
+    const res = spentForBudget(txs, { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: "RUB" }, []);
     expect(res.spent).toBe(0);
     expect(res.skipped).toBe(1);
   });

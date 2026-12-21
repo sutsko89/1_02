@@ -10,6 +10,9 @@
  *  - расход в валюте бюджета: Math.round(amountMinor * exchangeRateToBase)
  *    для операций с tx.baseCurrencyCode === budget.currency (+ feeMinor для
  *    __total__), БЕЗ transfer и tombstones;
+ *  - v1.5.1 (P0): категориальный бюджет считает ТОЛЬКО операции СВОЕЙ
+ *    категории (SpendTx.categoryId + фильтр в spentForBudget); __total__ —
+ *    все расходы периода;
  *  - индикация: < 80% зелёный; 80–99% янтарный; >= 100% красный + перерасход.
  */
 import { Budget, Transaction } from "@/db/schema";
@@ -92,7 +95,18 @@ export interface SpendResult {
 }
 
 export interface SpendTx
-  extends Pick<Transaction, "type" | "amountMinor" | "feeMinor" | "currency" | "baseCurrencyCode" | "exchangeRateToBase" | "deletedAt"> {
+  extends Pick<Transaction,
+    | "type"
+    | "amountMinor"
+    | "feeMinor"
+    | "currency"
+    | "baseCurrencyCode"
+    | "exchangeRateToBase"
+    | "deletedAt"
+    // v1.5.1 (P0): categoryId обязателен в контракте SpendTx — без него
+    // категориальный бюджет невозможно отделить от общего бюджета.
+    | "categoryId"
+  > {
   id: string;
 }
 
@@ -102,6 +116,12 @@ export interface SpendTx
  *  - совпадает → Math.round(amountMinor * exchangeRateToBase);
  *  - не совпадает → конвертация по сохранённому курсу (manual > auto) base→budget;
  *    курса нет → операция пропускается (skipped++), чтобы не смешивать валюты.
+ *
+ * v1.5.1 (P0): категориальный бюджет учитывает ТОЛЬКО операции с
+ * t.categoryId === budget.categoryId; общий бюджет __total__ — все расходы
+ * периода (+ комиссии переводов). Раньше фильтра не было — budgets.tsx
+ * передавал весь массив txs/prevTxs, и ВСЕ категории показывали одну и ту
+ * же общую сумму периода.
  */
 export function spentForBudget(
   txs: readonly SpendTx[],
@@ -110,8 +130,10 @@ export function spentForBudget(
 ): SpendResult {
   let spent = 0;
   let skipped = 0;
+  const isTotal = budget.categoryId === TOTAL_BUDGET_CATEGORY_ID;
   for (const t of txs) {
     if (t.deletedAt || t.type !== "expense") continue;
+    if (!isTotal && t.categoryId !== budget.categoryId) continue;
     const converted = toBudgetCurrency(t, budget.currency, rates);
     if (converted === null) {
       skipped++;
@@ -119,7 +141,7 @@ export function spentForBudget(
     }
     spent += converted;
   }
-  if (budget.categoryId === TOTAL_BUDGET_CATEGORY_ID) {
+  if (isTotal) {
     for (const t of txs) {
       if (t.deletedAt || t.type !== "transfer") continue;
       if (t.baseCurrencyCode === budget.currency) {
@@ -127,21 +149,41 @@ export function spentForBudget(
       } else {
         // Комиссия уже в baseCurrencyCode; конвертация base→budget.
         const feeBase = Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1));
-        const converted = convertMinor(feeBase, rateFor(t.baseCurrencyCode, budget.currency, rates));
-        if (converted > 0) spent += converted;
+        const rate = rateFor(t.baseCurrencyCode, budget.currency, rates);
+        if (rate <= 0) {
+          skipped++; // курса нет — комиссия не смешивается с валютой бюджета
+          continue;
+        }
+        spent += convertMinor(feeBase, rate);
       }
     }
   }
   return { spent, skipped };
 }
 
+/**
+ * Курс 1 from = ? to (v1.5.1): семантика идентична pickRate в rates.ts —
+ * manual приоритетнее auto, прямая пара приоритетнее обратной. Возвращает 0,
+ * если курса нет нигде (операция/комиссия уходит в skipped, а не
+ * конвертируется молча по 1:1).
+ */
 function rateFor(from: string, to: string, rates: readonly RateLike[]): number {
   if (from === to) return 1;
+  let autoDirect: number | null = null;
+  let autoInverse: number | null = null;
   for (const r of rates) {
-    if (r.fromCurrency === from && r.toCurrency === to && Number.isFinite(r.rate) && r.rate > 0) return r.rate;
-    if (r.fromCurrency === to && r.toCurrency === from && Number.isFinite(r.rate) && r.rate > 0) return 1 / r.rate;
+    if (!Number.isFinite(r.rate) || r.rate <= 0) continue;
+    if (r.fromCurrency === from && r.toCurrency === to) {
+      if (r.source === "manual") return r.rate;
+      autoDirect ??= r.rate;
+    } else if (r.fromCurrency === to && r.toCurrency === from) {
+      if (r.source === "manual") return 1 / r.rate;
+      autoInverse ??= r.rate;
+    }
   }
-  return 0; // курса нет → сумма 0 (учтена в skipped только для расходов)
+  if (autoDirect !== null) return autoDirect;
+  if (autoInverse !== null) return 1 / autoInverse;
+  return 0; // курса нет → сумма 0 (учтена в skipped)
 }
 
 function toBudgetCurrency(
