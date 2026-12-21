@@ -25,6 +25,7 @@ import { V1_STORES } from "./v1";
 import {
   MigrationContext,
   MigrationOutput,
+  backfillCategoryVisuals,
   freshSeed,
   migrateV1Dump,
 } from "./migrate";
@@ -321,6 +322,17 @@ export async function ensureMigrated(
 ): Promise<MigrationResult> {
   const existingLocal = await readLocalSettings(db);
   const backupEntries = await getAll<MigrationBackupEntry>(db, STORE.migrationBackup);
+
+  // T1.2.2: бэкфилл иконок/цветов категорий — идемпотентно при каждом старте
+  // (категории без визуала: мигрированные из v1.4.1 или созданные ранее).
+  try {
+    const cats = await getAll<Category>(db, STORE.categories);
+    const changed = backfillCategoryVisuals(cats);
+    if (changed.length > 0) await putMany(db, STORE.categories, changed);
+  } catch {
+    // не критично для работы приложения
+  }
+
   if (existingLocal?.migratedV1) {
     // Миграция уже выполнена. Наличие снимка определяется фактом: в
     // `_migration_backup_v1` есть записи (на чистой установке их нет —

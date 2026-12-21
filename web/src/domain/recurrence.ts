@@ -47,7 +47,10 @@ function nextMonthly(from: string, dayOfMonth: number, interval: number): string
 }
 
 /** Следующая дата повтора строго после `from` (реплика логики v1.4.0 + v2-поля). */
-export function nextOccurrence(rule: Pick<RecurringRule, "frequency" | "interval" | "daysOfWeek" | "dayOfMonth">, from: string): string {
+export function nextOccurrence(
+  rule: Pick<RecurringRule, "frequency" | "interval" | "daysOfWeek" | "dayOfMonth" | "startDate">,
+  from: string,
+): string {
   switch (rule.frequency) {
     case "daily":
       return addDays(from, Math.max(1, rule.interval));
@@ -69,11 +72,13 @@ export function nextOccurrence(rule: Pick<RecurringRule, "frequency" | "interval
     case "monthly":
       return nextMonthly(from, rule.dayOfMonth ?? Number(from.slice(8, 10)), Math.max(1, rule.interval));
     case "yearly": {
-      const d = isoToDate(from);
-      const y = d.getUTCFullYear() + Math.max(1, rule.interval);
-      const lastDay = daysInMonth(y, d.getUTCMonth());
-      const day = Math.min(d.getUTCDate(), lastDay);
-      return dateToIso(new Date(Date.UTC(y, d.getUTCMonth(), day)));
+      // T1.4.1: юбилей — MM-DD из startDate (не от последней даты):
+      // 29 февраля → 28 февраля в невисокосный год.
+      const start = isoToDate(rule.startDate);
+      const y = isoToDate(from).getUTCFullYear() + Math.max(1, rule.interval);
+      const lastDay = daysInMonth(y, start.getUTCMonth());
+      const day = Math.min(start.getUTCDate(), lastDay);
+      return dateToIso(new Date(Date.UTC(y, start.getUTCMonth(), day)));
     }
   }
 }

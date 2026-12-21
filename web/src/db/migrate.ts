@@ -19,6 +19,7 @@ import {
 import type { V1Dump, V1Setting, V1Transaction } from "./v1";
 import { FAMILY_SETTINGS_ID } from "./ids";
 import { CURRENCIES } from "@/domain/money";
+import { DEFAULT_CATEGORY_VISUALS, defaultVisualFor } from "@/domain/category-visuals";
 
 /** Палитра v1.4.0 (для цветов новых записей). */
 export const PALETTE = [
@@ -34,23 +35,23 @@ export const PALETTE = [
   "#546E7A",
 ] as const;
 
-/** Дефолтные категории v1.4.0 (ensureDefaultData). */
-export const DEFAULT_CATEGORIES: ReadonlyArray<{ name: string; type: "income" | "expense" }> = [
-  { name: "Зарплата", type: "income" },
-  { name: "Премия", type: "income" },
-  { name: "Подработка", type: "income" },
-  { name: "Инвестиции", type: "income" },
-  { name: "Прочие доходы", type: "income" },
-  { name: "Продукты", type: "expense" },
-  { name: "Транспорт", type: "expense" },
-  { name: "Жильё", type: "expense" },
-  { name: "Коммунальные услуги", type: "expense" },
-  { name: "Связь", type: "expense" },
-  { name: "Развлечения", type: "expense" },
-  { name: "Одежда", type: "expense" },
-  { name: "Здоровье", type: "expense" },
-  { name: "Образование", type: "expense" },
-  { name: "Прочие расходы", type: "expense" },
+/** Дефолтные категории v1.4.0 (ensureDefaultData) + визуалы T1.2.2. */
+export const DEFAULT_CATEGORIES: ReadonlyArray<{ name: string; type: "income" | "expense"; icon: string; color: string }> = [
+  { name: "Зарплата", type: "income", ...DEFAULT_CATEGORY_VISUALS["Зарплата"] },
+  { name: "Премия", type: "income", ...DEFAULT_CATEGORY_VISUALS["Премия"] },
+  { name: "Подработка", type: "income", ...DEFAULT_CATEGORY_VISUALS["Подработка"] },
+  { name: "Инвестиции", type: "income", ...DEFAULT_CATEGORY_VISUALS["Инвестиции"] },
+  { name: "Прочие доходы", type: "income", ...DEFAULT_CATEGORY_VISUALS["Прочие доходы"] },
+  { name: "Продукты", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Продукты"] },
+  { name: "Транспорт", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Транспорт"] },
+  { name: "Жильё", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Жильё"] },
+  { name: "Коммунальные услуги", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Коммунальные услуги"] },
+  { name: "Связь", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Связь"] },
+  { name: "Развлечения", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Развлечения"] },
+  { name: "Одежда", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Одежда"] },
+  { name: "Здоровье", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Здоровье"] },
+  { name: "Образование", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Образование"] },
+  { name: "Прочие расходы", type: "expense", ...DEFAULT_CATEGORY_VISUALS["Прочие расходы"] },
 ];
 
 export interface MigrationContext {
@@ -203,12 +204,13 @@ export function migrateV1Dump(dump: V1Dump, ctx: MigrationContext): MigrationOut
   const categories: Category[] = categoriesIn.map((c, i) => {
     const id = ctx.uuid();
     catMap.set(c.id, id);
+    const visual = defaultVisualFor(c.name, i);
     return {
       id,
       name: c.name,
       type: c.type,
-      icon: "",
-      color: PALETTE[i % PALETTE.length],
+      icon: visual.icon,
+      color: visual.color,
       sortOrder: i,
       isArchived: !c.is_active,
       updatedAt: ctx.nowUtc,
@@ -389,8 +391,8 @@ export function freshSeed(ctx: MigrationContext): MigrationOutput {
     id: ctx.uuid(),
     name: c.name,
     type: c.type,
-    icon: "",
-    color: PALETTE[i % PALETTE.length],
+    icon: c.icon,
+    color: c.color,
     sortOrder: i,
     isArchived: false,
     updatedAt: now,
@@ -427,4 +429,19 @@ export function freshSeed(ctx: MigrationContext): MigrationOutput {
 
 export function isKnownCurrency(code: string): boolean {
   return CURRENCIES.some((c) => c.code === code);
+}
+
+/**
+ * Бэкфилл иконок/цветов категорий (T1.2.2) — идемпотентно, вызывается при
+ * каждом старте: категории без визуала (например, созданные в v1.4.1)
+ * получают дефолт по имени или по индексу. Возвращает только изменённые записи.
+ */
+export function backfillCategoryVisuals(categories: Category[]): Category[] {
+  const changed: Category[] = [];
+  categories.forEach((c, i) => {
+    if (c.icon && c.color) return;
+    const visual = defaultVisualFor(c.name, i);
+    changed.push({ ...c, icon: c.icon || visual.icon, color: c.color || visual.color });
+  });
+  return changed;
 }

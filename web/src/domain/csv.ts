@@ -1,16 +1,34 @@
 /**
- * CSV v1.4.0: "Дата;Тип;Категория;Сумма;Валюта;Счёт;Комментарий".
- * BOM + CRLF, экранирование кавычек/разделителей. Импорт: автоопределение
- * разделителя, создание отсутствующих категорий, переводы — только через
- * JSON-бэкап (как в v1.4.0).
+ * CSV (T1.7). Экспорт v1.5: UTF-8 BOM, разделитель «;», RFC 4180 и защита от
+ * formula injection (ведущие `=`, `+`, `-`, `@`, `\t`, `\r` в ТЕКСТОВЫХ полях
+ * предваряются `'`). Числовые поля (Сумма/Комиссия/Курс) и даты экранирования
+ * не требуют — Excel/Numbers/Google Sheets трактуют их как числа/даты, а не
+ * формулы (отрицательная сумма «-50.00» — легитимное число).
+ *
+ * Колонки (T1.7.1):
+ *   Дата;Тип;Счёт;Счёт зачисления;Категория;Теги;Сумма;Комиссия;Валюта;
+ *   Базовая валюта;Курс;Автор;Комментарий
+ *
+ * Импорт: автоопределение разделителя, создание отсутствующих категорий,
+ * переводы — только через JSON-бэкап (как в v1.4.0).
  */
 import { EnrichedTx, TxInput, listCategories, listAccounts, saveManyTransactions, saveCategory, addImportBatch } from "@/db/repo";
 import { toMinor } from "./money";
 
-const CSV_HEADER = "Дата;Тип;Категория;Сумма;Валюта;Счёт;Комментарий";
+const CSV_HEADER =
+  "Дата;Тип;Счёт;Счёт зачисления;Категория;Теги;Сумма;Комиссия;Валюта;Базовая валюта;Курс;Автор;Комментарий";
 
+/** RFC 4180: кавычки/разделители/переносы — в кавычках с удвоением. */
 function csvField(value: string): string {
-  return /[;"\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+  return /[;"\n\r]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+/**
+ * Защита от CSV-инъекции (T1.7.1, DoD: `=cmd|' /C calc'!A0` выгружается как
+ * `'=cmd|' /C calc'!A0`). Применяется ТОЛЬКО к текстовым полям.
+ */
+export function csvGuardText(value: string): string {
+  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
 }
 
 function parseCsvLine(line: string, sep: string): string[] {
@@ -36,17 +54,42 @@ function parseCsvLine(line: string, sep: string): string[] {
   return out;
 }
 
+function stripLabel(label: string): string {
+  // «💳 Тинькофф» → «Тинькофф» (иконка эмодзи в начале).
+  return label.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+}
+
 export function buildCsv(rows: EnrichedTx[]): string {
   const lines = [CSV_HEADER];
   for (const t of rows) {
     const type = t.type === "income" ? "Доход" : t.type === "expense" ? "Расход" : "Перевод";
-    const category = t.type === "transfer" ? "" : t.categoryName || "";
-    const account = t.accountName.replace(/^[^ ]+ /, "");
+    const category = t.type === "transfer" ? "" : csvGuardText(t.categoryName || "");
+    const tags = csvGuardText(t.tagNames.map((n) => `#${n}`).join(" "));
+    const account = csvGuardText(stripLabel(t.accountName));
+    const accountTo = t.type === "transfer" ? csvGuardText(stripLabel(t.accountToName)) : "";
     const amount = (t.amountMinor / 100).toFixed(2);
+    const fee = ((t.feeMinor || 0) / 100).toFixed(2);
     const currency = t.currency || "RUB";
-    const description = t.description.replace(/"/g, '""');
+    const baseCurrency = t.baseCurrencyCode || currency;
+    const rate = String(t.exchangeRateToBase ?? 1);
+    const author = csvGuardText(t.authorName || t.authorId);
+    const description = csvGuardText(t.description);
     lines.push(
-      [t.date, type, category, amount, currency, account, description].map(csvField).join(";"),
+      [
+        t.date,
+        csvField(type),
+        csvField(account),
+        csvField(accountTo),
+        csvField(category),
+        csvField(tags),
+        amount,
+        fee,
+        currency,
+        baseCurrency,
+        rate,
+        csvField(author),
+        csvField(description),
+      ].join(";"),
     );
   }
   return "\uFEFF" + lines.join("\r\n");
@@ -75,7 +118,7 @@ export async function importCsv(text: string, defaultAccountId: string): Promise
     date: headers.findIndex((h) => h.includes("дата")),
     type: headers.findIndex((h) => h.includes("тип")),
     category: headers.findIndex((h) => h.includes("категор")),
-    amount: headers.findIndex((h) => h.includes("сумма")),
+    amount: headers.findIndex((h) => h === "сумма" || h.includes("сумма")),
     currency: headers.findIndex((h) => h.includes("валют")),
     account: headers.findIndex((h) => h.includes("счёт") || h.includes("счет")),
     desc: headers.findIndex((h) => h.includes("комментар")),

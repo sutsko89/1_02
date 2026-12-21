@@ -67,9 +67,27 @@ describe("nextOccurrence", () => {
     expect(nextOccurrence(r, "2026-02-28")).toBe("2026-03-31");
   });
 
-  it("yearly: та же MM-DD через год", () => {
-    const r = rule({ frequency: "yearly" });
-    expect(nextOccurrence(r, "2026-05-10")).toBe("2027-05-10");
+  it("yearly: юбилей по MM-DD из startDate (T1.4.1: MM-DD из startDate)", () => {
+    const r = rule({ frequency: "yearly", startDate: "2026-01-31" });
+    // Юбилей определяется startDate, не датой последнего повтора.
+    expect(nextOccurrence(r, "2026-05-10")).toBe("2027-01-31");
+    expect(nextOccurrence(r, "2026-03-01")).toBe("2027-01-31");
+  });
+
+  it("yearly: 29 февраля → 28 февраля в невисокосный год (T1.4.1)", () => {
+    const r = rule({ frequency: "yearly", startDate: "2028-02-29" });
+    expect(nextOccurrence(r, "2028-02-29")).toBe("2029-02-28");
+    // Високосный год вернёт 29-е.
+    expect(nextOccurrence(r, "2029-02-28")).toBe("2030-02-28");
+    expect(nextOccurrence(r, "2031-02-28")).toBe("2032-02-29");
+  });
+
+  it("weekly daysOfWeek [1,3,5] interval=2: шаг в неделях (T1.4 DoD)", () => {
+    const r = rule({ frequency: "weekly", interval: 2, daysOfWeek: [1, 3, 5] }); // Пн, Ср, Пт раз в 2 недели
+    expect(nextOccurrence(r, "2026-03-02")).toBe("2026-03-04"); // Пн → Ср той же недели
+    expect(nextOccurrence(r, "2026-03-04")).toBe("2026-03-06"); // Ср → Пт
+    expect(nextOccurrence(r, "2026-03-06")).toBe("2026-03-16"); // Пн через 2 недели
+    expect(nextOccurrence(r, "2026-03-16")).toBe("2026-03-18");
   });
 });
 

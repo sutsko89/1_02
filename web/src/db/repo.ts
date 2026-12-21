@@ -2,6 +2,11 @@
  * Репозиторий v2: типизированный CRUD над IndexedDB для UI.
  * Все мутации синхронизируемых сущностей проставляют SyncableEntity-метаданные
  * (deviceId/authorId/updatedAt; deletedAt для мягкого удаления).
+ *
+ * Этап 1 (v1.5): переводы с комиссией (T1.1), теги (T1.2), архивация категорий
+ * вместо удаления (T1.2.3), Undo/дублирование ленты (T1.6), бюджеты от дня
+ * зарплаты с блокировкой прошлых периодов (T1.5), повторы: пауза/пропуск/
+ * применить сейчас (T1.4).
  */
 import {
   Account,
@@ -9,9 +14,12 @@ import {
   Category,
   FamilySettings,
   LocalDeviceSettings,
+  Member,
   RecurringRule,
+  Tag,
   Template,
   Transaction,
+  ExchangeRate,
 } from "./schema";
 import {
   STORE,
@@ -23,7 +31,10 @@ import {
   putMany,
   putOne,
 } from "./db";
-import { uuid } from "./ids";
+import { uuid, recurringTxId } from "./ids";
+import { accountBalance as domainAccountBalance } from "@/domain/balance";
+import { pickRate, toRateLike } from "@/domain/rates";
+import { matchesSearch } from "@/domain/search";
 
 export interface RepoContext {
   deviceId: string;
@@ -102,7 +113,7 @@ export async function deleteAccount(id: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Categories
+// Categories (архивация вместо удаления — T1.2.3)
 // ---------------------------------------------------------------------------
 
 export async function listCategories(opts: { activeOnly?: boolean; type?: "income" | "expense" } = {}): Promise<Category[]> {
@@ -124,7 +135,7 @@ export async function saveCategory(input: Partial<Category> & { id?: string }): 
     name: input.name ?? existing?.name ?? "",
     type: input.type ?? existing?.type ?? "expense",
     icon: input.icon ?? existing?.icon ?? "",
-    color: input.color ?? existing?.color ?? "#2E7D32",
+    color: input.color ?? existing?.color ?? "",
     sortOrder: input.sortOrder ?? existing?.sortOrder ?? 0,
     isArchived: input.isArchived ?? existing?.isArchived ?? false,
   } as Category) as Category;
@@ -132,14 +143,66 @@ export async function saveCategory(input: Partial<Category> & { id?: string }): 
   return category;
 }
 
-/** Удаление категории: категория удаляется, её операции — мягко помечаются удалёнными. */
+/**
+ * Архивация категории (T1.2.3): скрыта из формы нового ввода, но видна в
+ * истории и отчётах; старые операции НЕ перепривязываются и НЕ удаляются.
+ */
+export async function archiveCategory(id: string, archived = true): Promise<void> {
+  const existing = await getOne<Category>(getDb(), STORE.categories, id);
+  if (!existing) return;
+  await putOne(getDb(), STORE.categories, stamp({ ...existing, isArchived: archived }));
+}
+
+/**
+ * Жёсткое удаление — ТОЛЬКО для категорий без операций (T1.2.3: удаление
+ * категории с операциями заменено архивацией). Иначе бросает ошибку.
+ */
 export async function deleteCategory(id: string): Promise<void> {
   const existing = await getOne<Category>(getDb(), STORE.categories, id);
   if (!existing) return;
   const txs = await getAll<Transaction>(getDb(), STORE.transactions);
-  const affected = txs.filter((t) => t.categoryId === id && !t.deletedAt);
-  for (const t of affected) await putOne(getDb(), STORE.transactions, stamp(t, true));
+  if (txs.some((t) => t.categoryId === id && !t.deletedAt)) {
+    throw new Error("Категория с операциями не удаляется — используйте архивацию");
+  }
   await deleteKey(getDb(), STORE.categories, id);
+}
+
+// ---------------------------------------------------------------------------
+// Tags (T1.2.4)
+// ---------------------------------------------------------------------------
+
+export async function listTags(): Promise<Tag[]> {
+  const items = await getAll<Tag>(getDb(), STORE.tags);
+  return items.filter((t) => !t.deletedAt).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Нормализация имени тега: без "#", trim, без дублей (lowercase-сравнение). */
+export async function saveTag(input: Partial<Tag> & { id?: string; name: string }): Promise<Tag> {
+  const name = (input.name ?? "").replace(/^#+/, "").trim();
+  if (!name) throw new Error("Имя тега не может быть пустым");
+  if (name.length > 32) throw new Error("Имя тега не должно превышать 32 символа");
+  const existing = input.id ? await getOne<Tag>(getDb(), STORE.tags, input.id) : undefined;
+  const all = await getAll<Tag>(getDb(), STORE.tags);
+  const duplicate = all.find(
+    (t) => !t.deletedAt && t.id !== input.id && t.name.toLowerCase() === name.toLowerCase(),
+  );
+  if (duplicate) throw new Error(`Тег «#${name}» уже существует`);
+  const tag: Tag = stamp({
+    ...(existing ?? {}),
+    ...input,
+    id: input.id ?? uuid(),
+    name,
+    color: input.color ?? existing?.color ?? "#2E7D32",
+  } as Tag) as Tag;
+  await putOne(getDb(), STORE.tags, stamp(tag) as unknown as Tag);
+  return tag;
+}
+
+/** Мягкое удаление тега (tombstone); ссылки в операциях остаются (фильтр пуст). */
+export async function deleteTag(id: string): Promise<void> {
+  const existing = await getOne<Tag>(getDb(), STORE.tags, id);
+  if (!existing) return;
+  await putOne(getDb(), STORE.tags, stamp(existing, true));
 }
 
 // ---------------------------------------------------------------------------
@@ -150,6 +213,7 @@ export interface TxFilter {
   type?: "income" | "expense" | "transfer";
   categoryId?: string | null;
   accountId?: string | null;
+  tagId?: string | null;
   dateFrom?: string;
   dateTo?: string;
   search?: string;
@@ -159,22 +223,29 @@ export interface EnrichedTx extends Transaction {
   categoryName: string;
   accountName: string;
   accountToName: string;
+  tagNames: string[];
+  authorName: string;
 }
 
 export async function listTransactions(filter: TxFilter = {}): Promise<EnrichedTx[]> {
   const db = getDb();
-  const [txs, cats, accs] = await Promise.all([
+  const [txs, cats, accs, tags, members] = await Promise.all([
     getAll<Transaction>(db, STORE.transactions),
     getAll<Category>(db, STORE.categories),
     getAll<Account>(db, STORE.accounts),
+    getAll<Tag>(db, STORE.tags),
+    getAll<Member>(db, STORE.members),
   ]);
   const catName = new Map(cats.map((c) => [c.id, c.name]));
   const accLabel = new Map(accs.map((a) => [a.id, `${a.icon} ${a.name}`.trim()]));
+  const tagName = new Map(tags.map((t) => [t.id, t.name]));
+  const memberName = new Map(members.map((m) => [m.id, m.name]));
   let items = txs.filter((t) => !t.deletedAt);
   if (filter.type) items = items.filter((t) => t.type === filter.type);
   if (filter.categoryId != null) items = items.filter((t) => t.categoryId === filter.categoryId);
   if (filter.accountId != null)
     items = items.filter((t) => t.accountId === filter.accountId || t.toAccountId === filter.accountId);
+  if (filter.tagId != null) items = items.filter((t) => t.tagIds.includes(filter.tagId!));
   if (filter.dateFrom) items = items.filter((t) => t.date >= filter.dateFrom!);
   if (filter.dateTo) items = items.filter((t) => t.date <= filter.dateTo!);
   const enriched: EnrichedTx[] = items.map((t) => ({
@@ -182,21 +253,31 @@ export async function listTransactions(filter: TxFilter = {}): Promise<EnrichedT
     categoryName: t.categoryId ? catName.get(t.categoryId) ?? "" : "",
     accountName: accLabel.get(t.accountId) ?? "",
     accountToName: t.toAccountId ? accLabel.get(t.toAccountId) ?? "" : "",
+    tagNames: t.tagIds.map((id) => tagName.get(id) ?? "").filter(Boolean),
+    authorName: memberName.get(t.authorId) ?? "",
   }));
-  if (filter.search) {
-    const q = filter.search.toLowerCase();
-    return enriched
-      .filter(
-        (t) =>
-          t.description.toLowerCase().includes(q) ||
-          t.categoryName.toLowerCase().includes(q) ||
-          t.accountName.toLowerCase().includes(q),
-      )
-      .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt.localeCompare(a.createdAt)));
-  }
-  return enriched.sort(
+  const sorted = enriched.sort(
     (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.createdAt.localeCompare(a.createdAt)),
   );
+  if (filter.search) {
+    // Кириллический поиск (T1.6.4): нормализация ru-RU + ё→е, "%" и "_" —
+    // буквально; поиск по описанию, категории, тегам, счетам, дате и сумме.
+    return sorted.filter((t) =>
+      matchesSearch(
+        {
+          description: t.description,
+          categoryName: t.categoryName,
+          accountName: t.accountName,
+          accountToName: t.accountToName,
+          tagNames: t.tagNames,
+          date: t.date,
+          amountMajor: t.amountMinor / 100,
+        },
+        filter.search ?? "",
+      ),
+    );
+  }
+  return sorted;
 }
 
 export interface TxInput {
@@ -205,9 +286,38 @@ export interface TxInput {
   currency: string;
   accountId: string;
   toAccountId?: string | null;
+  /** Сумма зачисления (кросс-валютный transfer), в валюте счёта зачисления. */
+  toAmountMinor?: number | null;
+  /** Комиссия перевода в валюте счёта-источника (>= 0, T1.1). */
+  feeMinor?: number;
   categoryId?: string | null;
   date: string;
   description: string;
+  tagIds?: string[];
+  /** Курс 1 currency = rate baseCurrencyCode; по умолчанию — из ExchangeRate или 1. */
+  exchangeRateToBase?: number;
+  /** Для автоплатежей (T1.4): ссылка на правило повтора. */
+  recurringRuleId?: string | null;
+}
+
+/** Валидация перевода (T1.1.5): разные счета, суммы > 0, комиссия >= 0. */
+export function validateTransferFields(input: TxInput): string | null {
+  if (!input.accountId) return "Выберите счёт списания";
+  if (!input.toAccountId) return "Выберите счёт зачисления";
+  if (input.accountId === input.toAccountId) return "Счета списания и зачисления должны быть разными";
+  if (!Number.isInteger(input.amountMinor) || input.amountMinor <= 0) return "Сумма списания должна быть положительным числом";
+  const fee = input.feeMinor ?? 0;
+  if (!Number.isInteger(fee) || fee < 0) return "Комиссия не может быть отрицательной";
+  const toAmount = input.toAmountMinor ?? null;
+  if (toAmount !== null && (!Number.isInteger(toAmount) || toAmount <= 0)) return "Сумма зачисления должна быть положительным числом";
+  return null;
+}
+
+async function resolveExchangeRate(currency: string, baseCurrencyCode: string, explicit?: number): Promise<number> {
+  if (currency === baseCurrencyCode) return 1.0;
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return explicit;
+  const rates = await getAll<ExchangeRate>(getDb(), STORE.exchangeRates);
+  return pickRate(rates.map(toRateLike), currency, baseCurrencyCode) ?? 1.0;
 }
 
 export async function saveTransaction(input: TxInput, existingId?: string): Promise<Transaction> {
@@ -215,27 +325,39 @@ export async function saveTransaction(input: TxInput, existingId?: string): Prom
   const existing = existingId
     ? await getOne<Transaction>(getDb(), STORE.transactions, existingId)
     : undefined;
+  if (!Number.isInteger(input.amountMinor) || input.amountMinor <= 0) {
+    throw new Error("Сумма операции должна быть положительным числом");
+  }
+  if (input.type === "transfer") {
+    const error = validateTransferFields(input);
+    if (error) throw new Error(error);
+  } else if (input.accountId === input.toAccountId && input.toAccountId) {
+    throw new Error("Счета списания и зачисления должны быть разными");
+  }
+  const feeMinor = input.type === "transfer" ? Math.max(0, Math.round(input.feeMinor ?? 0)) : 0;
+  const baseCurrencyCode = c.baseCurrency;
+  const exchangeRateToBase = await resolveExchangeRate(input.currency, baseCurrencyCode, input.exchangeRateToBase);
   const tx: Transaction = stamp({
     ...(existing ?? {}),
     type: input.type,
     amountMinor: input.amountMinor,
     currency: input.currency,
-    baseCurrencyCode: c.baseCurrency,
-    exchangeRateToBase: input.currency === c.baseCurrency ? 1.0 : 1.0,
+    baseCurrencyCode,
+    exchangeRateToBase,
     accountId: input.accountId,
     toAccountId: input.type === "transfer" ? input.toAccountId ?? null : null,
-    toAmountMinor: null,
-    feeMinor: 0,
-    categoryId: input.type === "transfer" ? null : input.categoryId ?? null,
+    toAmountMinor: input.type === "transfer" ? input.toAmountMinor ?? null : null,
+    feeMinor,
+    categoryId: input.type === "transfer" ? null : input.categoryId ?? existing?.categoryId ?? null,
     date: input.date,
     description: input.description,
-    tagIds: [],
-    recurringRuleId: existing?.recurringRuleId ?? null,
-    debtId: null,
-    debtAction: null,
+    tagIds: input.tagIds ?? existing?.tagIds ?? [],
+    recurringRuleId: input.recurringRuleId ?? existing?.recurringRuleId ?? null,
+    debtId: existing?.debtId ?? null,
+    debtAction: existing?.debtAction ?? null,
     importBatchId: existing?.importBatchId ?? null,
     createdAt: existing?.createdAt ?? nowUtc(),
-    receiptId: null,
+    receiptId: existing?.receiptId ?? null,
     id: existingId ?? uuid(),
   } as Transaction) as Transaction;
   await putOne(getDb(), STORE.transactions, stamp(tx) as unknown as Transaction);
@@ -245,30 +367,35 @@ export async function saveTransaction(input: TxInput, existingId?: string): Prom
 export async function saveManyTransactions(items: TxInput[]): Promise<Transaction[]> {
   const c = requireCtx();
   const now = nowUtc();
-  const txs: Transaction[] = items.map((input) =>
-    stamp({
-      type: input.type,
-      amountMinor: input.amountMinor,
-      currency: input.currency,
-      baseCurrencyCode: c.baseCurrency,
-      exchangeRateToBase: input.currency === c.baseCurrency ? 1.0 : 1.0,
-      accountId: input.accountId,
-      toAccountId: input.type === "transfer" ? input.toAccountId ?? null : null,
-      toAmountMinor: null,
-      feeMinor: 0,
-      categoryId: input.type === "transfer" ? null : input.categoryId ?? null,
-      date: input.date,
-      description: input.description,
-      tagIds: [],
-      recurringRuleId: null,
-      debtId: null,
-      debtAction: null,
-      importBatchId: null,
-      createdAt: now,
-      receiptId: null,
-      id: uuid(),
-    } as unknown as Transaction),
-  );
+  const txs: Transaction[] = [];
+  for (const input of items) {
+    const baseCurrencyCode = c.baseCurrency;
+    const exchangeRateToBase = await resolveExchangeRate(input.currency, baseCurrencyCode, input.exchangeRateToBase);
+    txs.push(
+      stamp({
+        type: input.type,
+        amountMinor: input.amountMinor,
+        currency: input.currency,
+        baseCurrencyCode,
+        exchangeRateToBase,
+        accountId: input.accountId,
+        toAccountId: input.type === "transfer" ? input.toAccountId ?? null : null,
+        toAmountMinor: input.type === "transfer" ? input.toAmountMinor ?? null : null,
+        feeMinor: input.type === "transfer" ? Math.max(0, Math.round(input.feeMinor ?? 0)) : 0,
+        categoryId: input.type === "transfer" ? null : input.categoryId ?? null,
+        date: input.date,
+        description: input.description,
+        tagIds: input.tagIds ?? [],
+        recurringRuleId: input.recurringRuleId ?? null,
+        debtId: null,
+        debtAction: null,
+        importBatchId: null,
+        createdAt: now,
+        receiptId: null,
+        id: uuid(),
+      } as unknown as Transaction),
+    );
+  }
   await putMany(getDb(), STORE.transactions, txs.map((t) => stamp(t) as unknown as Transaction));
   return txs;
 }
@@ -280,25 +407,44 @@ export async function deleteTransaction(id: string): Promise<void> {
   await putOne(getDb(), STORE.transactions, stamp(existing, true));
 }
 
+/** Отмена мягкого удаления (Undo свайпа, T1.6.3). */
+export async function restoreTransaction(id: string): Promise<void> {
+  const existing = await getOne<Transaction>(getDb(), STORE.transactions, id);
+  if (!existing) return;
+  await putOne(getDb(), STORE.transactions, stamp({ ...existing }, false));
+}
+
+/** Дублирование операции на сегодня (свайп вправо, T1.6.3). */
+export async function duplicateTransactionToday(id: string): Promise<Transaction> {
+  const existing = await getOne<Transaction>(getDb(), STORE.transactions, id);
+  if (!existing) throw new Error("Операция не найдена");
+  return saveTransaction(
+    {
+      type: existing.type,
+      amountMinor: existing.amountMinor,
+      currency: existing.currency,
+      accountId: existing.accountId,
+      toAccountId: existing.toAccountId,
+      toAmountMinor: existing.toAmountMinor,
+      feeMinor: existing.feeMinor,
+      categoryId: existing.categoryId,
+      date: nowUtc().slice(0, 10),
+      description: existing.description,
+      tagIds: existing.tagIds,
+      exchangeRateToBase: existing.exchangeRateToBase,
+    },
+  );
+}
+
 // ---------------------------------------------------------------------------
-// Балансы (целые минорные единицы)
+// Балансы (целые минорные единицы; формула T1.1.3 — domain/balance.ts)
 // ---------------------------------------------------------------------------
 
 export function accountBalance(
   account: Pick<Account, "id" | "initialBalanceMinor">,
-  txs: Pick<Transaction, "accountId" | "toAccountId" | "type" | "amountMinor" | "deletedAt">[],
+  txs: Transaction[],
 ): number {
-  let balance = account.initialBalanceMinor;
-  for (const t of txs) {
-    if (t.deletedAt) continue;
-    if (t.type === "income" && t.accountId === account.id) balance += t.amountMinor;
-    else if (t.type === "expense" && t.accountId === account.id) balance -= t.amountMinor;
-    else if (t.type === "transfer") {
-      if (t.accountId === account.id) balance -= t.amountMinor;
-      if (t.toAccountId === account.id) balance += t.amountMinor;
-    }
-  }
-  return balance;
+  return domainAccountBalance(account, txs);
 }
 
 export async function balancesForAccounts(accounts: Account[]): Promise<Map<string, number>> {
@@ -366,7 +512,7 @@ export async function saveRecurringRule(input: Partial<RecurringRule> & { id?: s
     dayOfMonth: input.dayOfMonth ?? existing?.dayOfMonth ?? null,
     endDate: input.endDate ?? null,
     lastAppliedDate: input.lastAppliedDate ?? existing?.lastAppliedDate ?? null,
-    skippedDates: input.skippedDates ?? [],
+    skippedDates: input.skippedDates ?? existing?.skippedDates ?? [],
     isPaused: input.isPaused ?? existing?.isPaused ?? false,
   } as RecurringRule) as RecurringRule;
   await putOne(getDb(), STORE.recurringRules, stamp(rule) as unknown as RecurringRule);
@@ -379,68 +525,108 @@ export async function deleteRecurringRule(id: string): Promise<void> {
   await putOne(getDb(), STORE.recurringRules, stamp(existing, true));
 }
 
-// ---------------------------------------------------------------------------
-// Budgets (месячные лимиты категорий; v1: category.monthly_limit)
-// ---------------------------------------------------------------------------
-
-export async function budgetsForMonth(monthKey: string): Promise<Budget[]> {
-  const db = getDb();
-  const tx = db.transaction(STORE.budgets, "readonly");
-  const idx = tx.objectStore(STORE.budgets).index("by-month");
-  const items = await new Promise<Budget[]>((resolve, reject) => {
-    const r = idx.getAll(IDBKeyRange.only(monthKey));
-    r.onsuccess = () => resolve(r.result as Budget[]);
-    r.onerror = () => reject(r.error);
-  });
-  return items.filter((b) => !b.deletedAt);
+/** Ближайшая будущая дата платежа правила (после today, с учётом skippedDates). */
+export async function nextRecurringDate(rule: RecurringRule, today: string): Promise<string | null> {
+  const { nextOccurrence } = await import("@/domain/recurrence");
+  let cursor = rule.lastAppliedDate
+    ? nextOccurrence(rule, rule.lastAppliedDate)
+    : rule.startDate;
+  let guard = 0;
+  while (cursor <= today && guard < 2000) {
+    cursor = nextOccurrence(rule, cursor);
+    guard++;
+  }
+  if (rule.endDate && cursor > rule.endDate) return null;
+  // Пропущенные вручную даты не считаются «ближайшим платежом».
+  while (rule.skippedDates.includes(cursor) && guard < 2000) {
+    cursor = nextOccurrence(rule, cursor);
+    guard++;
+    if (rule.endDate && cursor > rule.endDate) return null;
+  }
+  return cursor;
 }
 
-export async function upsertBudget(categoryId: string, monthKey: string, amountMinor: number | null): Promise<void> {
-  const db = getDb();
-  const all = await getAll<Budget>(db, STORE.budgets);
-  const c = requireCtx();
-  const existing = all.find(
-    (b) => b.categoryId === categoryId && b.monthKey === monthKey && !b.deletedAt,
+/** «Пропустить ближайший платёж» (T1.4.3): добавляет дату в skippedDates. */
+export async function skipNextRecurring(ruleId: string, today: string): Promise<string | null> {
+  const rule = (await getOne<RecurringRule>(getDb(), STORE.recurringRules, ruleId)) ?? null;
+  if (!rule) return null;
+  const date = await nextRecurringDate(rule, today);
+  if (!date) return null;
+  await saveRecurringRule({ id: rule.id, skippedDates: [...new Set([...rule.skippedDates, date])] });
+  return date;
+}
+
+/** «Применить сейчас» (T1.4.3): создаёт операцию ближайшего платежа. */
+export async function applyRecurringNow(ruleId: string, today: string): Promise<Transaction | null> {
+  const rule = (await getOne<RecurringRule>(getDb(), STORE.recurringRules, ruleId)) ?? null;
+  if (!rule) return null;
+  const date = await nextRecurringDate(rule, today);
+  if (!date) return null;
+  const id = recurringTxId(rule.id, date);
+  const existing = await getOne<Transaction>(getDb(), STORE.transactions, id);
+  if (existing && !existing.deletedAt) return existing;
+  const tx = await saveTransaction(
+    {
+      type: rule.type,
+      amountMinor: rule.amountMinor,
+      currency: rule.currency,
+      accountId: rule.accountId,
+      toAccountId: rule.type === "transfer" ? rule.toAccountId : null,
+      categoryId: rule.categoryId,
+      date,
+      description: rule.description,
+      tagIds: rule.tagIds,
+      recurringRuleId: rule.id,
+    },
+    existing && existing.deletedAt ? undefined : id,
   );
-  if (amountMinor == null || amountMinor <= 0) {
-    if (existing) await deleteKey(db, STORE.budgets, existing.id);
-    return;
+  if (!existing || existing.deletedAt) {
+    await saveRecurringRule({ id: rule.id, lastAppliedDate: date });
   }
-  const budget: Budget = stamp({
-    ...(existing ?? {}),
-    id: existing?.id ?? uuid(),
-    categoryId,
-    amountMinor,
-    currency: c.baseCurrency,
-    periodStartDay: 1,
-    monthKey,
-    rolloverEnabled: false,
-    isLocked: false,
-  } as Budget) as Budget;
-  await putOne(db, STORE.budgets, stamp(budget) as unknown as Budget);
+  return tx;
 }
 
 // ---------------------------------------------------------------------------
 // Повторяющиеся: обработка наступивших дат (идемпотентно, детерминированные ID)
 // ---------------------------------------------------------------------------
 
+export interface DueRecurring {
+  rule: RecurringRule;
+  dates: string[];
+}
+
 /**
- * Создаёт операции по активным правилам за все пропущенные даты до сегодня
- * (семантика v1.4.0). ID: `rec:<ruleId>:<date>` — повторный запуск не создаёт
- * дубликатов. Возвращает количество созданных записей (кап 200, как в v1).
+ * Сбор пропущенных дат по активным правилам до today (без создания).
+ * Используется для подтверждения > 100 срабатываний (T1.4.4).
  */
-export async function processDueRecurring(): Promise<number> {
-  const { dueDates, todayIso } = await import("@/domain/recurrence");
-  const { recurringTxId } = await import("./ids");
+export async function collectDueRecurring(today: string, capPerRule = 200): Promise<DueRecurring[]> {
+  const { dueDates } = await import("@/domain/recurrence");
   const { getOne } = await import("./db");
-  const today = todayIso();
   const rules = await listRecurringRules(true);
-  let created = 0;
+  const out: DueRecurring[] = [];
   for (const rule of rules) {
-    const dates = dueDates(rule, today);
-    if (dates.length === 0) continue;
+    const dates = dueDates(rule, today, capPerRule);
+    // Отфильтровываем уже созданные (включая удалённые tombstones).
+    const pending: string[] = [];
+    for (const date of dates) {
+      const existing = await getOne<Transaction>(getDb(), STORE.transactions, recurringTxId(rule.id, date));
+      if (!existing || !existing.deletedAt) pending.push(date);
+    }
+    if (pending.length > 0) out.push({ rule, dates: pending });
+  }
+  return out;
+}
+
+/**
+ * Создание операций по собранным датам. ID: `rec:<ruleId>:<date>` —
+ * повторный запуск/параллельные устройства не создают дубликаты.
+ */
+export async function applyDueRecurring(due: DueRecurring[], cap = 200): Promise<number> {
+  let created = 0;
+  for (const { rule, dates } of due) {
     let lastApplied: string | null = rule.lastAppliedDate;
     for (const date of dates) {
+      if (created >= cap) return created;
       const id = recurringTxId(rule.id, date);
       const existing = await getOne<Transaction>(getDb(), STORE.transactions, id);
       if (existing && !existing.deletedAt) {
@@ -454,21 +640,105 @@ export async function processDueRecurring(): Promise<number> {
           currency: rule.currency,
           accountId: rule.accountId,
           toAccountId: rule.type === "transfer" ? rule.toAccountId : null,
+          toAmountMinor: rule.type === "transfer" ? null : null,
           categoryId: rule.categoryId,
           date,
           description: rule.description,
+          tagIds: rule.tagIds,
+          recurringRuleId: rule.id,
         },
         existing && existing.deletedAt ? undefined : id,
       );
       lastApplied = date;
       created++;
-      if (created >= 200) return created;
     }
     if (lastApplied && lastApplied !== rule.lastAppliedDate) {
       await saveRecurringRule({ id: rule.id, lastAppliedDate: lastApplied });
     }
   }
   return created;
+}
+
+/** Обёртка совместимости (v1.4.0-семантика): собрать и применить молча, кап 200. */
+export async function processDueRecurring(todayOverride?: string): Promise<number> {
+  const { todayIso } = await import("@/domain/recurrence");
+  const today = todayOverride ?? todayIso();
+  const due = await collectDueRecurring(today);
+  if (due.length === 0) return 0;
+  return applyDueRecurring(due);
+}
+
+// ---------------------------------------------------------------------------
+// Budgets (T1.5: расчётный период от зарплаты, blockировок прошлых периодов)
+// ---------------------------------------------------------------------------
+
+/** Текущий monthKey расчётного периода (по FamilySettings.budgetPeriodStartDay). */
+export async function currentBudgetMonthKey(): Promise<string> {
+  const { getBudgetPeriod } = await import("@/domain/budgets");
+  const { todayIso } = await import("@/domain/format");
+  const fs = await loadFamilySettingsRaw();
+  return getBudgetPeriod(todayIso(), fs.budgetPeriodStartDay).monthKey;
+}
+
+async function loadFamilySettingsRaw(): Promise<FamilySettings> {
+  const { loadFamilySettings } = await import("./db");
+  return loadFamilySettings(getDb());
+}
+
+export async function budgetsForMonth(monthKey: string): Promise<Budget[]> {
+  const db = getDb();
+  const tx = db.transaction(STORE.budgets, "readonly");
+  const idx = tx.objectStore(STORE.budgets).index("by-month");
+  const items = await new Promise<Budget[]>((resolve, reject) => {
+    const r = idx.getAll(IDBKeyRange.only(monthKey));
+    r.onsuccess = () => resolve(r.result as Budget[]);
+    r.onerror = () => reject(r.error);
+  });
+  return items.filter((b) => !b.deletedAt);
+}
+
+export interface UpsertBudgetOpts {
+  currency?: string;
+  rolloverEnabled?: boolean;
+  periodStartDay?: number;
+}
+
+/** Лимит бюджета за период; amountMinor null/<=0 — удаление бюджета. */
+export async function upsertBudget(
+  categoryId: string,
+  monthKey: string,
+  amountMinor: number | null,
+  opts: UpsertBudgetOpts = {},
+): Promise<void> {
+  const db = getDb();
+  const all = await getAll<Budget>(db, STORE.budgets);
+  const c = requireCtx();
+  const existing = all.find(
+    (b) => b.categoryId === categoryId && b.monthKey === monthKey && !b.deletedAt,
+  );
+  // T1.5.2: прошлые закрытые периоды не редактируются.
+  const currentMonthKey = await currentBudgetMonthKey();
+  const { isPeriodLocked } = await import("@/domain/budgets");
+  if (existing?.isLocked || isPeriodLocked(monthKey, currentMonthKey)) {
+    throw new Error("Период закрыт — прошлые бюджеты не редактируются");
+  }
+  const fs = await loadFamilySettingsRaw();
+  if (amountMinor == null || amountMinor <= 0) {
+    if (existing) await deleteKey(db, STORE.budgets, existing.id);
+    return;
+  }
+  const budget: Budget = stamp({
+    ...(existing ?? {}),
+    id: existing?.id ?? uuid(),
+    categoryId,
+    amountMinor,
+    currency: opts.currency ?? existing?.currency ?? c.baseCurrency,
+    periodStartDay: opts.periodStartDay ?? existing?.periodStartDay ?? fs.budgetPeriodStartDay,
+    monthKey,
+    rolloverEnabled: opts.rolloverEnabled ?? existing?.rolloverEnabled ?? false,
+    isLocked: false,
+  } as Budget) as Budget;
+  await putOne(db, STORE.budgets, stamp(budget) as unknown as Budget);
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +762,19 @@ export async function saveLocalSettings(patch: Partial<LocalDeviceSettings>): Pr
   const updated = { ...local, ...patch };
   await putOne(getDb(), STORE.localSettings, updated);
   return updated;
+}
+
+/** Автоподстановка счёта по типу операции (T1.3.2). */
+export async function saveLastUsedAccount(
+  type: "income" | "expense" | "transfer",
+  accountId: string,
+): Promise<void> {
+  const { loadLocalSettings } = await import("./db");
+  const local = await loadLocalSettings(getDb());
+  await putOne(getDb(), STORE.localSettings, {
+    ...local,
+    lastUsedAccountByType: { ...local.lastUsedAccountByType, [type]: accountId },
+  });
 }
 
 // ---------------------------------------------------------------------------

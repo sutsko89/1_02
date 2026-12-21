@@ -1,0 +1,226 @@
+/** Этап 1 на уровне repo: валидации transfer (T1.1.5), теги (T1.2.4), архивация (T1.2.3), Undo/дублирование (T1.6), повторы (T1.4). */
+import { describe, expect, it, beforeEach } from "vitest";
+import "fake-indexeddb/auto";
+import { openDb, ensureMigrated, deleteDatabase } from "@/db/db";
+import {
+  saveTransaction,
+  listTransactions,
+  deleteTransaction,
+  restoreTransaction,
+  duplicateTransactionToday,
+  saveTag,
+  listTags,
+  deleteTag,
+  saveCategory,
+  listCategories,
+  archiveCategory,
+  deleteCategory,
+  skipNextRecurring,
+  applyRecurringNow,
+  saveRecurringRule,
+  listRecurringRules,
+  collectDueRecurring,
+  applyDueRecurring,
+  setDb,
+  setRepoContext,
+} from "@/db/repo";
+
+beforeEach(async () => {
+  // Полная изоляция тестов: чистая БД на каждый тест.
+  await deleteDatabase();
+  const db = await openDb();
+  setDb(db);
+  await ensureMigrated(db, { platform: "web" });
+  setRepoContext({ deviceId: "dev-1", authorId: "member-1", baseCurrency: "RUB" });
+});
+
+async function setupAccountAndCategory(): Promise<{ accountId: string; secondAccountId: string; categoryId: string }> {
+  const { saveAccount } = await import("@/db/repo");
+  const account = await saveAccount({ name: "Карта", type: "debit", currency: "RUB" });
+  const account2 = await saveAccount({ name: "Наличные", type: "cash", currency: "RUB" });
+  const category = await saveCategory({ name: "Продукты", type: "expense", icon: "Groceries", color: "#F9A825" });
+  return { accountId: account.id, secondAccountId: account2.id, categoryId: category.id };
+}
+
+describe("T1.1.5 — валидации перевода", () => {
+  it("перевод сохраняется с комиссией и суммой зачисления", async () => {
+    const { accountId, secondAccountId } = await setupAccountAndCategory();
+    const tx = await saveTransaction({
+      type: "transfer",
+      amountMinor: 1000000,
+      currency: "RUB",
+      accountId,
+      toAccountId: secondAccountId,
+      feeMinor: 5000,
+      toAmountMinor: 1000000,
+      categoryId: null,
+      date: "2026-12-20",
+      description: "Снятие наличных",
+      exchangeRateToBase: 1,
+    });
+    expect(tx.feeMinor).toBe(5000);
+    expect(tx.toAmountMinor).toBe(1000000);
+    expect(tx.categoryId).toBeNull();
+  });
+
+  it("accountId === toAccountId запрещён", async () => {
+    const { accountId } = await setupAccountAndCategory();
+    await expect(
+      saveTransaction({ type: "transfer", amountMinor: 100, currency: "RUB", accountId, toAccountId: accountId, date: "2026-12-20", description: "" }),
+    ).rejects.toThrow(/разными/);
+  });
+
+  it("сумма <= 0 запрещена", async () => {
+    const { accountId, secondAccountId } = await setupAccountAndCategory();
+    await expect(
+      saveTransaction({ type: "transfer", amountMinor: 0, currency: "RUB", accountId, toAccountId: secondAccountId, date: "2026-12-20", description: "" }),
+    ).rejects.toThrow(/положительным/);
+    await expect(
+      saveTransaction({ type: "expense", amountMinor: -5, currency: "RUB", accountId, categoryId: "x", date: "2026-12-20", description: "" }),
+    ).rejects.toThrow(/положительным/);
+  });
+
+  it("отрицательная комиссия запрещена", async () => {
+    const { accountId, secondAccountId } = await setupAccountAndCategory();
+    await expect(
+      saveTransaction({
+        type: "transfer", amountMinor: 100, currency: "RUB",
+        accountId, toAccountId: secondAccountId, feeMinor: -1, date: "2026-12-20", description: "",
+      }),
+    ).rejects.toThrow(/Комиссия/);
+  });
+
+  it("перевод исключён из доходов/расходов ленты (тип фильтруется)", async () => {
+    const { accountId, secondAccountId, categoryId } = await setupAccountAndCategory();
+    await saveTransaction({ type: "expense", amountMinor: 5000, currency: "RUB", accountId, categoryId, date: "2026-12-20", description: "Еда" });
+    await saveTransaction({ type: "transfer", amountMinor: 900000, currency: "RUB", accountId, toAccountId: secondAccountId, date: "2026-12-20", description: "" });
+    const expenses = await listTransactions({ type: "expense" });
+    expect(expenses).toHaveLength(1);
+    const transfers = await listTransactions({ type: "transfer" });
+    expect(transfers).toHaveLength(1);
+    expect(transfers[0].feeMinor).toBe(0);
+  });
+});
+
+describe("T1.6 — Undo и дублирование", () => {
+  it("удаление → восстановление (Undo) возвращает запись", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const tx = await saveTransaction({ type: "expense", amountMinor: 75000, currency: "RUB", accountId, categoryId, date: "2026-12-20", description: "Стипуха" });
+    await deleteTransaction(tx.id);
+    expect(await listTransactions()).toHaveLength(0);
+    await restoreTransaction(tx.id);
+    const list = await listTransactions();
+    expect(list).toHaveLength(1);
+    expect(list[0].amountMinor).toBe(75000);
+    expect(list[0].deletedAt).toBeNull();
+  });
+
+  it("дублирование создаёт копию на сегодня", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const tx = await saveTransaction({ type: "expense", amountMinor: 12500, currency: "RUB", accountId, categoryId, date: "2026-12-01", description: "Кофе" });
+    const copy = await duplicateTransactionToday(tx.id);
+    expect(copy.id).not.toBe(tx.id);
+    expect(copy.date).toBe(new Date().toISOString().slice(0, 10));
+    expect(copy.amountMinor).toBe(12500);
+  });
+});
+
+describe("T1.2.4 — теги", () => {
+  it("создание, дубликат запрещён, '#' срезается, удаление — tombstone", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const tag = await saveTag({ name: "#Отпуск", color: "#1976D2" });
+    expect(tag.name).toBe("Отпуск");
+    await expect(saveTag({ name: "отпуск" })).rejects.toThrow(/уже существует/);
+    expect(await listTags()).toHaveLength(1);
+    await saveTransaction({
+      type: "expense", amountMinor: 1000, currency: "RUB",
+      accountId, categoryId,
+      date: "2026-12-20", description: "С тегом", tagIds: [tag.id],
+    });
+    // Фильтр ленты по тегу.
+    const byTag = await listTransactions({ tagId: tag.id });
+    expect(byTag).toHaveLength(1);
+    expect(byTag[0].tagNames).toEqual(["Отпуск"]);
+    await deleteTag(tag.id);
+    expect(await listTags()).toHaveLength(0);
+  });
+});
+
+describe("T1.2.3 — архивация вместо удаления", () => {
+  it("deleteCategory с операциями бросает; архивация сохраняет историю", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    await saveTransaction({ type: "expense", amountMinor: 1000, currency: "RUB", accountId, categoryId, date: "2026-12-20", description: "" });
+    await expect(deleteCategory(categoryId)).rejects.toThrow(/архиваци/);
+    await archiveCategory(categoryId);
+    const all = await listTransactions();
+    expect(all).toHaveLength(1); // операции не перепривязаны и не удалены
+    const cats = await listCategories({ activeOnly: false });
+    expect(cats.find((c) => c.id === categoryId)?.isArchived).toBe(true);
+    // Разархивация.
+    await archiveCategory(categoryId, false);
+    const catsAfter = await listCategories({ activeOnly: true });
+    expect(catsAfter.some((c) => c.id === categoryId)).toBe(true);
+  });
+});
+
+describe("T1.4 — пауза/пропуск/применить сейчас/дедуп", () => {
+  it("skipNextRecurring добавляет дату в skippedDates и не создаёт операцию", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const rule = await saveRecurringRule({
+      type: "expense", amountMinor: 200000, currency: "RUB", accountId, categoryId,
+      description: "Аренда", frequency: "monthly", dayOfMonth: 1,
+      startDate: "2027-01-01", isPaused: false,
+    });
+    const skipped = await skipNextRecurring(rule.id, "2026-12-20");
+    expect(skipped).toBe("2027-01-01");
+    const updated = (await listRecurringRules())[0];
+    expect(updated.skippedDates).toContain("2027-01-01");
+    // После пропуска ближайшая — февраль.
+    const next = await skipNextRecurring(rule.id, "2026-12-20");
+    expect(next).toBe("2027-02-01");
+  });
+
+  it("applyRecurringNow создаёт операцию ближайшего платежа (детерминированный id)", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const rule = await saveRecurringRule({
+      type: "expense", amountMinor: 150000, currency: "RUB", accountId, categoryId,
+      description: "Подписка", frequency: "monthly", dayOfMonth: 5,
+      startDate: "2027-01-05", isPaused: false,
+    });
+    const tx = await applyRecurringNow(rule.id, "2026-12-20");
+    expect(tx?.date).toBe("2027-01-05");
+    expect(tx?.id).toBe(`rec:${rule.id}:2027-01-05`);
+    // Повторный вызов применяет СЛЕДУЮЩий платёж (новая дата, не дубликат);
+    // тот же платёж повторно не создаётся (детерминированный id).
+    const again = await applyRecurringNow(rule.id, "2026-12-20");
+    expect(again?.date).toBe("2027-02-05");
+    expect(again?.id).not.toBe(tx?.id);
+    expect(await listTransactions()).toHaveLength(2);
+  });
+
+  it("параллельная генерация схлопывается: collectDue → apply ×2 даёт 1 запись", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const rule = await saveRecurringRule({
+      type: "expense", amountMinor: 90000, currency: "RUB", accountId, categoryId,
+      description: "Связь", frequency: "monthly", dayOfMonth: 10,
+      startDate: "2026-11-10", isPaused: false,
+    });
+    const due = await collectDueRecurring("2026-12-20");
+    expect(due).toHaveLength(1);
+    expect(due[0].dates).toEqual(["2026-11-10", "2026-12-10"]);
+    const first = await applyDueRecurring(due);
+    expect(first).toBe(2);
+    // Второе устройство: те же даты → 0 новых.
+    const due2 = await collectDueRecurring("2026-12-20");
+    expect(due2).toHaveLength(0);
+    const second = await applyDueRecurring(due2);
+    expect(second).toBe(0);
+    const txs = await listTransactions();
+    expect(txs.filter((t) => t.recurringRuleId === rule.id)).toHaveLength(2);
+    // tombstone не воскрешает: удалим одну и снова прогоним — запись не пересоздастся содержимо (id существует).
+    const one = txs.find((t) => t.date === "2026-11-10")!;
+    await deleteTransaction(one.id);
+    const due3 = await collectDueRecurring("2026-12-20");
+    expect(due3).toHaveLength(0);
+  });
+});
