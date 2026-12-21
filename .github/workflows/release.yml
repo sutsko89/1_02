@@ -29,7 +29,6 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Проверка наличия секретов подписи
-        id: secrets
         run: |
           if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ] || [ -z "${{ secrets.KEYSTORE_PASSWORD }}" ] || [ -z "${{ secrets.KEY_ALIAS }}" ] || [ -z "${{ secrets.KEY_PASSWORD }}" ]; then
             echo "::error::Не заданы секреты подписи: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD (Settings → Secrets → Actions)"
@@ -46,13 +45,16 @@ jobs:
         working-directory: web
         run: |
           npm ci
+          npm run lint
+          npm run typecheck
           npm test
           npm run build
 
       - name: Копирование экспорта в android assets
         run: |
-          rm -rf android/app/src/main/assets/*
-          cp -r web/out/* android/app/src/main/assets/
+          rm -rf android/app/src/main/assets
+          mkdir -p android/app/src/main/assets
+          cp -a web/out/. android/app/src/main/assets/
 
       - uses: actions/setup-java@v4
         with:
@@ -75,10 +77,16 @@ jobs:
         working-directory: android
         run: gradle :app:assembleRelease --no-daemon
 
-      - name: Проверка подписи APK (отпечаток ключа релиза)
+      - name: Проверка отпечатка ключа подписи (BF:E2:1D:9E:… — ключ релизов v1.1–v1.4)
         run: |
           APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
-          "$JAVA_HOME/bin/keytool" -printcert -jarfile "$APK" | grep -i "SHA256:" || true
+          FP=$("$JAVA_HOME/bin/keytool" -printcert -jarfile "$APK" | grep -i "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' :' | tr 'a-f' 'A-F')
+          echo "Отпечаток подписанного APK: $FP"
+          EXPECTED="BFE21D9EE39F5A4F5AB764BFCC445FD6A49409C274D40ED0D5F98D3C18F08E01"
+          if [ "$FP" != "$EXPECTED" ]; then
+            echo "::error::Подпись не совпадает с ключом v1.1–v1.4 (BF:E2:1D:9E:…). APK установлен поверх v1.4.0 НЕ БУДЕТ."
+            exit 1
+          fi
 
       - name: checksums.txt
         run: |
@@ -95,5 +103,5 @@ jobs:
         run: |
           gh release create "v${TAG}" \
             --title "Казначей v${TAG}" \
-            --notes-file <(sed -n "/## v${TAG}/,/## v/p" RELEASE_NOTES.md | sed '$d' | sed '1d') \
+            --notes-file <(awk "/^## v${TAG}/,0" RELEASE_NOTES.md) \
             "kaznachei-v${TAG}.apk" checksums.txt

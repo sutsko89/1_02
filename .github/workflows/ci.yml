@@ -44,6 +44,11 @@ jobs:
     needs: web
     steps:
       - uses: actions/checkout@v4
+      - name: Скачивание артефакта web-out
+        uses: actions/download-artifact@v4
+        with:
+          name: web-out
+          path: web/out
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -53,8 +58,14 @@ jobs:
           gradle-version: "8.9"
       - name: Копирование web-экспорта в assets
         run: |
-          rm -rf android/app/src/main/assets/*
-          cp -r web/out/* android/app/src/main/assets/
+          rm -rf android/app/src/main/assets
+          mkdir -p android/app/src/main/assets
+          cp -a web/out/. android/app/src/main/assets/
+      - name: Проверка наличия ключевых файлов экспорта
+        run: |
+          test -f android/app/src/main/assets/index.html
+          test -d android/app/src/main/assets/_next
+          test -f android/app/src/main/assets/.well-known/assetlinks.json
       - name: gradle assembleDebug
         working-directory: android
         run: gradle :app:assembleDebug --no-daemon
