@@ -116,10 +116,14 @@ export function SettingsTab(): ReactNode {
         return;
       }
       const db = getDb();
-      // T1.7.3: обязательный автобэкап текущего состояния ДО изменений.
-      const result = await restoreBackup(db, parsed.payload, mode);
+      // T1.7.3 / v1.5.1: автобэкап собирается и СОХРАНЯЕТСЯ в Downloads ДО
+      // начала восстановления — сбой посреди restore больше не оставит
+      // пользователя без копии (раньше файл писался ПОСЛЕ restoreBackup,
+      // и прерванное восстановление теряло и старые данные, и копию).
       const autoDate = new Date().toISOString().slice(0, 10);
-      saveOrDownload(`kaznachei_autobackup_${autoDate}.json`, result.autoBackupJson, "application/json");
+      const autoBackupJson = await buildBackupJson(db, APP_VERSION);
+      saveOrDownload(`kaznachei_autobackup_${autoDate}.json`, autoBackupJson, "application/json");
+      const result = await restoreBackup(db, parsed.payload, mode, autoBackupJson);
       toast(
         mode === "replace"
           ? `Заменено записей: ${result.written}. Автобэкап сохранён в Downloads`

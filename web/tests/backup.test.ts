@@ -103,6 +103,52 @@ describe("buildBackupJson / parseBackup", () => {
   });
 });
 
+describe("v1.5.1 — строгие схемы таблиц вместо z.unknown()", () => {
+  const base = { schemaVersion: 2, exportedAt: "x", appVersion: "x", sha256: "a".repeat(64) };
+
+  const tx = (amountMinor: number) => ({
+    id: "t1", updatedAt: "x", type: "expense", amountMinor,
+    currency: "RUB", baseCurrencyCode: "RUB", accountId: "a1", date: "2026-12-20",
+  });
+
+  it("tx с amountMinor 0 / отрицательным отклоняется", async () => {
+    await expect(parseBackup(JSON.stringify({ ...base, data: { transactions: [tx(0)] } }))).rejects.toThrow(/валидацию/);
+    await expect(parseBackup(JSON.stringify({ ...base, data: { transactions: [tx(-500)] } }))).rejects.toThrow(/валидацию/);
+    // Валидная сумма — проходит.
+    const ok = await parseBackup(JSON.stringify({ ...base, data: { transactions: [tx(12500)] } }));
+    expect(ok.payload.data.transactions).toHaveLength(1);
+  });
+
+  it("битые записи таблиц отклоняются (accounts/recurring_rules/debts)", async () => {
+    await expect(
+      parseBackup(JSON.stringify({
+        ...base,
+        data: { accounts: [{ id: "a1", updatedAt: "x", name: "Карта", type: "кирпич", currency: "RUB", initialBalanceMinor: 0 }] },
+      })),
+    ).rejects.toThrow(/валидацию/);
+    await expect(
+      parseBackup(JSON.stringify({
+        ...base,
+        data: { recurring_rules: [{ id: "r1", updatedAt: "x", type: "expense", amountMinor: 100, currency: "RUB", accountId: "a1", frequency: "ежедневно", interval: 1, startDate: "2026-01-01" }] },
+      })),
+    ).rejects.toThrow(/валидацию/);
+    await expect(
+      parseBackup(JSON.stringify({
+        ...base,
+        data: { debts: [{ id: "d1", updatedAt: "x", direction: "налево", counterparty: "Иван", principalMinor: 100, currency: "RUB" }] },
+      })),
+    ).rejects.toThrow(/валидацию/);
+  });
+
+  it("поля будущих версий (passthrough) не ломают валидацию", async () => {
+    const parsed = await parseBackup(JSON.stringify({
+      ...base,
+      data: { tags: [{ id: "g1", updatedAt: "x", name: "отпуск", color: "#2E7D32", futureField: 1 }] },
+    }));
+    expect(parsed.payload.data.tags).toHaveLength(1); // валидация прошла (sha256 фиктивный)
+  });
+});
+
 describe("restoreBackup", () => {
   it("replace: удалённые операции возвращаются; local_device_settings не тронут", async () => {
     const db = await freshDb();
@@ -180,5 +226,48 @@ describe("restoreBackup", () => {
     await restoreBackup(db, payload, "merge");
     const tx2 = await getOne(db, STORE.transactions, "tx-2");
     expect(tx2).toBeDefined();
+  });
+});
+
+describe("v1.5.1 — атомарный replace и prebuilt автобэкап", () => {
+  async function sha256HexTest(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  it("replace одной транзакцией: старое очищено, family_settings восстановлен дефолтом", async () => {
+    const db = await freshDb();
+    await seed(db);
+    // Бэкап БЕЗ family_settings и только с одним новым счётом.
+    const data = {
+      accounts: [{
+        id: "acc-b", updatedAt: "2026-12-01T00:00:00.000Z", name: "Новая карта",
+        type: "debit", currency: "RUB", initialBalanceMinor: 0, deletedAt: null,
+        deviceId: "dev-1", authorId: "member-1", ownerMemberId: "member-1",
+        visibility: "shared", icon: "💳", color: "#2E7D32", sortOrder: 0,
+        isArchived: false, includeInTotal: true,
+      }],
+    };
+    const parsed = await parseBackup(JSON.stringify({
+      schemaVersion: 2,
+      exportedAt: "2026-12-21T00:00:00.000Z",
+      appVersion: "1.5.1-test",
+      sha256: await sha256HexTest(canonicalJson(data)),
+      data,
+    }));
+    expect(parsed.integrityOk).toBe(true);
+    // prebuilt автобэкап: restoreBackup не пересобирает его сам.
+    const prebuilt = await buildBackupJson(db, "1.5.1-test");
+    const result = await restoreBackup(db, parsed.payload, "replace", prebuilt);
+    expect(result.autoBackupJson).toBe(prebuilt);
+    expect(result.written).toBe(2); // 1 счёт + 1 fallback family_settings
+    // Старые данные (2 операции seed) заменены, новый счёт на месте.
+    const accs = await getAll(db, STORE.accounts);
+    expect(accs).toHaveLength(1);
+    expect((accs[0] as { id: string }).id).toBe("acc-b");
+    const txs = await getAll(db, STORE.transactions);
+    expect(txs).toHaveLength(0);
+    const fs = await getOne(db, STORE.familySettings, "family_settings");
+    expect(fs).toBeDefined();
   });
 });

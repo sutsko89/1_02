@@ -7,10 +7,19 @@
  *    DebtPayment, ручные ExchangeRate) + локальные templates/import_batches;
  *  - sha256 = SHA-256 канонического JSON блока data (стабильный порядок ключей);
  *  - восстановление: валидация zod, проверка sha256, ОБЯЗАТЕЛЬНЫЙ автобэкап
- *    текущего состояния, режимы «Заменить всё» и «Объединить (LWW merge)».
+ *    текущего состояния (сохраняется в Downloads ДО начала записи), режимы
+ *    «Заменить всё» и «Объединить (LWW merge)».
+ *
+ * v1.5.1 (ревизия):
+ *  - строгие zod-схемы для КАЖДОЙ таблицы вместо z.array(z.unknown()) — битые
+ *    записи с валидным sha256 больше не проходят восстановление;
+ *  - Transaction.amountMinor строго > 0 (схема v2: суммы положительные);
+ *  - режим replace выполняется ОДНОЙ readwrite-транзакцией (очистка + запись):
+ *    сбой посреди восстановления не оставляет БД наполовину очищенной;
+ *  - автобэкап можно передать уже собранным (UI сохраняет файл до записи).
  */
 import { z } from "zod";
-import { STORE, StoreName, clearStore, getAll, putMany } from "@/db/db";
+import { STORE, StoreName, getAll, putMany } from "@/db/db";
 import { FamilySettings } from "@/db/schema";
 import { APP_VERSION } from "./updates";
 
@@ -94,33 +103,121 @@ export async function buildBackupJson(db: IDBDatabase, appVersion = APP_VERSION)
 }
 
 // ----------------------------- Валидация (zod) -----------------------------
+// v1.5.1: у каждой таблицы — своя схема по обязательным полям схемы v2.
+// Прочие поля — passthrough: бэкапы будущих версий не отклоняются.
 
 const hex64 = /^[0-9a-fA-F]{64}$/;
+const dateIso = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const currency = z.string().min(3);
+const intAmount = z.number().int();
 
 const entitySchema = z.object({
   id: z.string().min(1),
   updatedAt: z.string().min(1),
 }).passthrough();
 
+const memberEntitySchema = entitySchema.extend({
+  name: z.string().min(1),
+  color: z.string().min(1),
+  avatarInitial: z.string().min(1),
+}).passthrough();
+
+const deviceEntitySchema = entitySchema.extend({
+  memberId: z.string().min(1),
+  platform: z.enum(["android", "web"]),
+}).passthrough();
+
+const accountEntitySchema = entitySchema.extend({
+  name: z.string().min(1),
+  type: z.enum(["cash", "debit", "credit", "savings", "debt"]),
+  currency,
+  initialBalanceMinor: intAmount,
+}).passthrough();
+
+const categoryEntitySchema = entitySchema.extend({
+  name: z.string().min(1),
+  type: z.enum(["income", "expense"]),
+}).passthrough();
+
+const tagEntitySchema = entitySchema.extend({
+  name: z.string().min(1),
+  color: z.string().min(1),
+}).passthrough();
+
 const transactionEntitySchema = entitySchema.extend({
   type: z.enum(["income", "expense", "transfer"]),
-  amountMinor: z.number().int(),
+  amountMinor: intAmount.positive(), // v1.5.1: было без .positive()
+  currency,
+  baseCurrencyCode: currency,
+  accountId: z.string().min(1), // ТЗ: accountId обязателен всегда
+  date: dateIso,
+}).passthrough();
+
+const recurringRuleEntitySchema = entitySchema.extend({
+  type: z.enum(["income", "expense", "transfer"]),
+  amountMinor: intAmount.positive(),
+  currency,
   accountId: z.string().min(1),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  frequency: z.enum(["daily", "weekly", "monthly", "yearly"]),
+  interval: intAmount.min(1),
+  startDate: dateIso,
 }).passthrough();
 
 const budgetEntitySchema = entitySchema.extend({
   categoryId: z.string().min(1),
-  amountMinor: z.number().int().positive(),
+  amountMinor: intAmount.positive(),
+  currency,
+  periodStartDay: intAmount.min(1).max(28),
   monthKey: z.string().regex(/^\d{4}-\d{2}$/),
+  rolloverEnabled: z.boolean(),
+  isLocked: z.boolean(),
+}).passthrough();
+
+const goalEntitySchema = entitySchema.extend({
+  name: z.string().min(1),
+  targetMinor: intAmount,
+  currency,
+}).passthrough();
+
+const debtEntitySchema = entitySchema.extend({
+  direction: z.enum(["i_owe", "owed_to_me"]),
+  counterparty: z.string().min(1),
+  principalMinor: intAmount,
+  currency,
+}).passthrough();
+
+const debtPaymentEntitySchema = entitySchema.extend({
+  debtId: z.string().min(1),
+  kind: z.enum(["repayment", "increase"]),
+  amountMinor: intAmount,
+  date: dateIso,
+}).passthrough();
+
+const exchangeRateEntitySchema = entitySchema.extend({
+  fromCurrency: currency,
+  toCurrency: currency,
+  rate: z.number().positive(),
+  source: z.enum(["auto", "manual"]),
+}).passthrough();
+
+const templateEntitySchema = entitySchema.extend({
+  type: z.enum(["income", "expense", "transfer"]),
+  amountMinor: intAmount.positive(),
+  currency,
+  // accountId может быть пустым у шаблонов, импортированных из v1.4.x
+  // («Без счёта» существовало в v1.4.0) — строгость только для v2-таблиц.
+  accountId: z.string(),
+}).passthrough();
+
+const importBatchEntitySchema = entitySchema.extend({
+  importedAt: z.string().min(1),
+  filename: z.string().min(1),
 }).passthrough();
 
 const familySettingsSchema = entitySchema.extend({
-  baseCurrency: z.string().min(3),
-  budgetPeriodStartDay: z.number().int().min(1).max(28),
+  baseCurrency: currency,
+  budgetPeriodStartDay: intAmount.min(1).max(28),
 }).passthrough();
-
-const storeArraySchema = z.array(z.unknown());
 
 const backupSchema = z.object({
   schemaVersion: z.literal(2),
@@ -128,21 +225,21 @@ const backupSchema = z.object({
   appVersion: z.string().min(1),
   sha256: z.string().regex(hex64),
   data: z.object({
-    members: storeArraySchema.optional(),
-    devices: storeArraySchema.optional(),
+    members: z.array(memberEntitySchema).optional(),
+    devices: z.array(deviceEntitySchema).optional(),
     family_settings: z.array(familySettingsSchema).max(1).optional(),
-    accounts: storeArraySchema.optional(),
-    categories: storeArraySchema.optional(),
-    tags: storeArraySchema.optional(),
+    accounts: z.array(accountEntitySchema).optional(),
+    categories: z.array(categoryEntitySchema).optional(),
+    tags: z.array(tagEntitySchema).optional(),
     transactions: z.array(transactionEntitySchema).optional(),
-    recurring_rules: storeArraySchema.optional(),
+    recurring_rules: z.array(recurringRuleEntitySchema).optional(),
     budgets: z.array(budgetEntitySchema).optional(),
-    goals: storeArraySchema.optional(),
-    debts: storeArraySchema.optional(),
-    debt_payments: storeArraySchema.optional(),
-    exchange_rates: storeArraySchema.optional(),
-    templates: storeArraySchema.optional(),
-    import_batches: storeArraySchema.optional(),
+    goals: z.array(goalEntitySchema).optional(),
+    debts: z.array(debtEntitySchema).optional(),
+    debt_payments: z.array(debtPaymentEntitySchema).optional(),
+    exchange_rates: z.array(exchangeRateEntitySchema).optional(),
+    templates: z.array(templateEntitySchema).optional(),
+    import_batches: z.array(importBatchEntitySchema).optional(),
   }).passthrough(),
 });
 
@@ -196,16 +293,18 @@ function remoteWins(remote: Record<string, unknown>, local: Record<string, unkno
 
 /**
  * Восстановление бэкапа. Автобэкап текущего состояния делается ДО изменений
- * и возвращается вызывающему (UI предлагает сохранить/скачать). Текущее
- * LocalDeviceSettings не перезаписывается: deviceId устройства и настройки
- * темы/локали сохраняются (identity устройства важнее бэкапа).
+ * (v1.5.1: его можно передать уже собранным — prebuiltAutoBackup, чтобы UI
+ * сохранил файл в Downloads до начала записи) и возвращается вызывающему.
+ * Текущее LocalDeviceSettings не перезаписывается: deviceId устройства и
+ * настройки темы/локали сохраняются (identity устройства важнее бэкапа).
  */
 export async function restoreBackup(
   db: IDBDatabase,
   payload: BackupPayload,
   mode: RestoreMode,
+  prebuiltAutoBackup?: string,
 ): Promise<RestoreResult> {
-  const autoBackupJson = await buildBackupJson(db);
+  const autoBackupJson = prebuiltAutoBackup ?? (await buildBackupJson(db));
   const data = payload.data;
   const allStores: StoreName[] = [
     ...SYNC_STORE_KEYS,
@@ -214,44 +313,48 @@ export async function restoreBackup(
   ];
 
   if (mode === "replace") {
-    // Заменить всё: очистка + запись (кроме local_device_settings и локального
-    // deviceId-контекста; sync_outbox чистится — данные заменены целиком).
-    for (const store of [...allStores, STORE.syncOutbox]) {
-      if (store === STORE.localSettings) continue;
-      await clearStore(db, store);
-    }
-    let written = 0;
-    for (const store of allStores) {
-      if (store === STORE.localSettings) continue;
-      const items = (data[store] ?? []) as Record<string, unknown>[];
-      if (items.length === 0) continue;
-      await putMany(db, store, items);
-      written += items.length;
-    }
-    // family_settings singleton: если в бэкапе отсутствует — пишем дефолт,
-    // чтобы loadFamilySettings не падал.
+    // Заменить всё (v1.5.1: ОДНА readwrite-транзакция на очистку и запись —
+    // сбой посреди восстановления больше не оставляет БД наполовину
+    // очищенной; раньше каждый store чистился/писался своей транзакцией).
+    // local_device_settings не трогается; sync_outbox чистится — данные
+    // заменены целиком.
+    const storesInTx: StoreName[] = [...allStores, STORE.syncOutbox];
     const fsItems = (data[STORE.familySettings] ?? []) as FamilySettings[];
-    if (fsItems.length === 0) {
-      const fallback: FamilySettings = {
-        id: "family_settings",
-        baseCurrency: "RUB",
-        budgetPeriodStartDay: 1,
-        defaultScopeFilter: "shared_and_mine",
-        updatedAt: new Date().toISOString(),
-        deletedAt: null,
-        deviceId: "",
-        authorId: "",
-      };
-      await putMany(db, STORE.familySettings, [fallback]);
-      written += 1;
-    }
+    let written = 0;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storesInTx, "readwrite");
+      const os = (store: StoreName) => tx.objectStore(store);
+      for (const store of storesInTx) os(store).clear();
+      for (const store of allStores) {
+        const items = (data[store] ?? []) as Record<string, unknown>[];
+        for (const item of items) os(store).put(item);
+        written += items.length;
+      }
+      // family_settings singleton: если в бэкапе отсутствует — пишем дефолт,
+      // чтобы loadFamilySettings не падал.
+      if (fsItems.length === 0) {
+        os(STORE.familySettings).put({
+          id: "family_settings",
+          baseCurrency: "RUB",
+          budgetPeriodStartDay: 1,
+          defaultScopeFilter: "shared_and_mine",
+          updatedAt: new Date().toISOString(),
+          deletedAt: null,
+          deviceId: "",
+          authorId: "",
+        } satisfies FamilySettings);
+        written += 1;
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
     return { mode, autoBackupJson, written };
   }
 
   // Объединить (LWW merge): по id, побеждает свежий updatedAt (ничья — больший deviceId).
   let written = 0;
   for (const store of allStores) {
-    if (store === STORE.localSettings) continue;
     const remoteItems = (data[store] ?? []) as Record<string, unknown>[];
     if (remoteItems.length === 0) continue;
     const localItems = await getAll<Record<string, unknown>>(db, store);
