@@ -1,0 +1,191 @@
+/**
+ * Транспорт Яндекс.Диска WebDAV (T2.1). Два варианта:
+ *  - Android (WebView): нативный мост KaznacheiBridge.webdavRequest — CORS не
+ *    применяется; домен ЖЁСТКО ограничен https://webdav.yandex.ru/ (отдельный
+ *    allowlist, НЕ смешанный с ALLOWED_UPDATE_PREFIX обновлений, T0.3.2);
+ *    Authorization (Basic с паролем приложения) нативная сторона берёт сама
+ *    из EncryptedSharedPreferences — пароль не попадает в JS.
+ *  - Браузер: window.fetch с Basic-авторизацией. webdav.yandex.ru не отдаёт
+ *    CORS-заголовки — ожидаемая ошибка с понятным текстом «используйте
+ *    приложение Android» (в v1.6.0 синхронизация рассчитана на APK).
+ *
+ * Методы: только PROPFIND / GET / PUT / DELETE / MKCOL.
+ * Тела ответов ограничены (10 МБ), таймауты в нативной стороне.
+ */
+import { bytesToBase64, base64ToBytes, utf8Bytes, utf8FromBytes } from "./crypto";
+import { getBridge } from "@/domain/bridge";
+
+export const WEBDAV_BASE = "https://webdav.yandex.ru";
+
+const WEBDAV_METHODS = new Set(["PROPFIND", "GET", "PUT", "DELETE", "MKCOL"]);
+/** v1.6.0: единственный разрешённый префикс WebDAV (отдельно от обновлений). */
+export const ALLOWED_WEBDAV_PREFIX = `${WEBDAV_BASE}/`;
+
+export interface TransportResponse {
+  status: number;
+  body?: Uint8Array;
+  /** Короткая причина сетевого сбоя (не HTTP-код). */
+  error?: string;
+}
+
+export interface SyncTransport {
+  request(method: string, path: string, body?: Uint8Array): Promise<TransportResponse>;
+}
+
+/** Проверка URL: https и только webdav.yandex.ru (T2.1, отдельный allowlist). */
+export function isAllowedWebDavUrl(url: string): boolean {
+  return url === WEBDAV_BASE || url.startsWith(ALLOWED_WEBDAV_PREFIX);
+}
+
+export function assertAllowedPath(path: string): void {
+  if (path.startsWith("/")) throw new Error("Путь WebDAV должен быть относительным");
+  if (path.includes("..")) throw new Error("Путь WebDAV не должен содержать «..»");
+}
+
+// ---------------------------------------------------------------------------
+// Android: нативный мост
+// ---------------------------------------------------------------------------
+
+interface BridgeWebDavResult {
+  status: number;
+  bodyBase64?: string | null;
+  error?: string;
+}
+
+/**
+ * Мост-транспорт. Авторизация: нативная сторона сама читает
+ * secureGet("sync:webdav_creds") (base64 "login:password") — JS пароль не видит.
+ * Метод webdavRequest есть в KaznacheiBridge с v1.6.0; на старой обёртке
+ * typeof-проверка вернёт null → UI покажет «обновите приложение».
+ */
+export function createBridgeTransport(): SyncTransport | null {
+  const bridge = getBridge();
+  if (!bridge || typeof (bridge as { webdavRequest?: unknown }).webdavRequest !== "function") {
+    return null;
+  }
+  return {
+    async request(method, path, body): Promise<TransportResponse> {
+      assertAllowedPath(path);
+      if (!WEBDAV_METHODS.has(method)) return { status: 0, error: `Метод ${method} запрещён` };
+      const b = bridge as unknown as {
+        webdavRequest(method: string, path: string, bodyB64?: string): string;
+      };
+      const raw = b.webdavRequest(method, path, body ? bytesToBase64(body) : undefined);
+      let result: BridgeWebDavResult;
+      try {
+        result = JSON.parse(raw) as BridgeWebDavResult;
+      } catch {
+        return { status: 0, error: "Некорректный ответ нативного моста" };
+      }
+      if (result.error) return { status: result.status ?? 0, error: result.error };
+      return {
+        status: result.status,
+        body: result.bodyBase64 ? base64ToBytes(result.bodyBase64) : undefined,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Браузер: fetch (фолбэк; CORS Яндекс.Диска почти наверняка заблокирует)
+// ---------------------------------------------------------------------------
+
+export function createFetchTransport(credsBase64: string): SyncTransport {
+  return {
+    async request(method, path, body): Promise<TransportResponse> {
+      assertAllowedPath(path);
+      if (!WEBDAV_METHODS.has(method)) return { status: 0, error: `Метод ${method} запрещён` };
+      try {
+        const res = await fetch(`${WEBDAV_BASE}/${path}`, {
+          method,
+          headers: {
+            Authorization: `Basic ${credsBase64}`,
+            ...(body ? { "Content-Type": "application/octet-stream" } : {}),
+          },
+          body: body ? (body as unknown as ArrayBuffer) : undefined,
+        });
+        const buf = res.status >= 200 && res.status < 300 && method !== "PUT" && method !== "MKCOL" && method !== "DELETE"
+          ? new Uint8Array(await res.arrayBuffer())
+          : undefined;
+        return { status: res.status, body: buf };
+      } catch (e) {
+        return {
+          status: 0,
+          error:
+            "Сеть недоступна или браузер заблокировал запрос (CORS Яндекс.Диска). Синхронизация рассчитана на приложение Android.",
+        };
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// PROPFIND: разбор списка файлов каталога
+// ---------------------------------------------------------------------------
+
+/** Раскрывает XML-сущности, встречающиеся в href Диска. */
+function xmlUnescape(s: string): string {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
+    .replace(/&amp;/g, "&");
+}
+
+/**
+ * Минимальный разбор multistatus: список путей Depth:1 от корня Диска
+ * (без хоста): /Kaznachei/<family>/batches/… → Kaznachei/<family>/batches/…
+ * Сортировка и фильтрация — на вызывающей стороне (сравнение с familyPath).
+ * Протокол синка использует только ASCII-имена, но href может прийти
+ * percent-encoded — декодируем.
+ */
+export function parsePropfindHrefs(xml: string): string[] {
+  const hrefs: string[] = [];
+  const re = /<(?:[A-Za-z0-9]+:)?href>([^<]+)<\/(?:[A-Za-z0-9]+:)?href>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(xml)) !== null) {
+    hrefs.push(xmlUnescape(m[1]));
+  }
+  return hrefs
+    .map((h) => {
+      try {
+        return decodeURIComponent(h);
+      } catch {
+        return h;
+      }
+    })
+    .map((h) => h.replace(/^https?:\/\/[^/]+/, "").replace(/\/+$/, ""))
+    .filter((p) => p.length > 0)
+    .map((p) => (p.startsWith("/") ? p.slice(1) : p)); // путь от корня Диска
+}
+
+/** Стандартный текст ошибки по HTTP-коду WebDAV. */
+export function transportErrorText(res: TransportResponse, action: string): string {
+  if (res.error) return `${action}: ${res.error}`;
+  switch (res.status) {
+    case 401:
+    case 403:
+      return `${action}: неверный логин или пароль приложения Яндекса (${res.status})`;
+    case 404:
+      return `${action}: файл не найден (${res.status})`;
+    case 429:
+      return `${action}: слишком много запросов к Диску, повторите позже (${res.status})`;
+    case 503:
+    case 507:
+      return `${action}: Диск недоступен или переполнен (${res.status})`;
+    default:
+      return `${action}: HTTP ${res.status}`;
+  }
+}
+
+/** Чтение текстового тела ответа (лимит задаётся нативной стороной). */
+export function bodyText(res: TransportResponse): string {
+  return res.body ? utf8FromBytes(res.body) : "";
+}
+
+/** Тело запроса из строки UTF-8. */
+export function bodyBytes(text: string): Uint8Array {
+  return utf8Bytes(text);
+}
