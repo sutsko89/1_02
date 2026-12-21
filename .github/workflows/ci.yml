@@ -36,6 +36,7 @@ jobs:
         with:
           name: web-out
           path: web/out
+          include-hidden-files: true
           retention-days: 7
 
   android:
