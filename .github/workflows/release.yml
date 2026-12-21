@@ -115,6 +115,29 @@ jobs:
             exit 1
           fi
 
+      # v1.5.1: отпечаток APK сверяется ещё и с web/public/.well-known/assetlinks.json —
+      # именно этот файл публикуется в веб-экспорте для TWA App Links. Если ключ
+      # подписи когда-нибудь сменится, а assetlinks.json не обновят — ссылки
+      # приложения и верификация домена молча сломаются. Шаг падает заранее.
+      - name: Сверка отпечатка APK с assetlinks.json (TWA)
+        run: |
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          FP=$("$APKSIGNER" verify --print-certs "$APK" | grep -i "SHA-256 digest" | head -1 | sed 's/.*SHA-256 digest: *//' | tr -d ' :' | tr 'a-f' 'A-F')
+          AL_FP=$(node -e "
+            const fs = require('fs');
+            const al = JSON.parse(fs.readFileSync('web/public/.well-known/assetlinks.json', 'utf8'));
+            const fps = (al || []).flatMap((s) => (s.target && s.target.sha256_cert_fingerprints) || []);
+            if (fps.length === 0) { console.error('assetlinks.json: отпечатки не найдены'); process.exit(1); }
+            console.log(fps[0].replace(/:/g, '').toUpperCase());
+          ")
+          echo "APK:            $FP"
+          echo "assetlinks.json: $AL_FP"
+          if [ "$FP" != "$AL_FP" ]; then
+            echo "::error::Отпечаток APK ($FP) не совпадает с assetlinks.json ($AL_FP) — TWA-ссылки сломаются"
+            exit 1
+          fi
+
       - name: checksums.txt
         run: |
           APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
