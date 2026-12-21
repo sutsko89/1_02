@@ -1,16 +1,19 @@
 "use client";
 
 /**
- * Корневой компонент приложения (реплика v1.4.0): инициализация БД и
- * миграции v1→v2, тема, вкладки, проверка обновлений.
+ * Корневой компонент приложения: инициализация БД и миграции v1→v2, тема,
+ * вкладки, FAB быстрого ввода (T1.3), проверка обновлений.
+ * T1.4.4: при > 100 накопленных автоплатежей — подтверждение вместо молчаливой
+ * заливки.
  */
 import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { ConfirmHost, ToastHost, toast } from "./feedback";
+import { ConfirmHost, ToastHost, confirmRequest, toast } from "./feedback";
 import { OperationsTab } from "./tabs/operations";
 import { StatisticsTab } from "./tabs/stats";
 import { BudgetsTab } from "./tabs/budgets";
 import { TemplatesTab } from "./tabs/templates";
 import { SettingsTab } from "./tabs/settings";
+import { QuickInputSheet } from "./quick-input";
 import {
   ensureMigrated,
   loadFamilySettings,
@@ -18,7 +21,8 @@ import {
   loadMember,
   openDb,
 } from "@/db/db";
-import { processDueRecurring, setDb, setRepoContext } from "@/db/repo";
+import { applyDueRecurring, collectDueRecurring, setDb, setRepoContext } from "@/db/repo";
+import { todayIso } from "@/domain/format";
 import { APP_VERSION } from "@/domain/updates";
 import { applyTheme, themeFromStorage, type Theme } from "@/domain/theme";
 
@@ -38,6 +42,7 @@ export function App(): ReactNode {
   const [bannerVisible, setBannerVisible] = useState(false);
   const [snapshotAvailable, setSnapshotAvailable] = useState(false);
   const [tab, setTab] = useState<TabKey>("operations");
+  const [quickOpen, setQuickOpen] = useState(false);
   const themeRef = useRef<Theme>("system");
   const [migrationBanner, setMigrationBanner] = useState(false);
 
@@ -66,11 +71,25 @@ export function App(): ReactNode {
         window.addEventListener("kaznachei-theme-changed", (() => {
           themeRef.current = themeFromStorage();
         }) as EventListener);
+        // T1.4: пропущенные даты автоплатежей; > 100 — подтверждение.
         let created = 0;
         try {
-          created = await processDueRecurring();
+          const due = await collectDueRecurring(todayIso());
+          const total = due.reduce((acc, d) => acc + d.dates.length, 0);
+          if (total > 0) {
+            if (total > 100) {
+              const ok = await confirmRequest({
+                title: "Много пропущенных автоплатежей",
+                message: `Накоплено ${total} пропущенных срабатываний повторяющихся операций. Создать их все?`,
+                confirmLabel: "Создать",
+              });
+              if (ok) created = await applyDueRecurring(due);
+            } else {
+              created = await applyDueRecurring(due);
+            }
+          }
         } catch (e) {
-          console.warn("processDueRecurring failed:", e);
+          console.warn("recurring processing failed:", e);
         }
         if (cancelled) return;
         setRecurringCreated(created);
@@ -92,6 +111,12 @@ export function App(): ReactNode {
     if ("serviceWorker" in navigator && window.location.protocol.startsWith("http")) {
       navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("SW registration failed:", e));
     }
+  }, []);
+
+  const reloadAfterQuickSave = useCallback(() => {
+    // Быстрый ввод влияет на ленту/статистику/бюджеты — текущая вкладка
+    // перезагружается через свои effect-ы при mount; для ленты — событие.
+    window.dispatchEvent(new CustomEvent("kaznachei-data-changed"));
   }, []);
 
   useEffect(() => {
@@ -180,13 +205,23 @@ export function App(): ReactNode {
           </div>
         )}
 
-        <main className="no-scrollbar flex-1 overflow-y-auto pb-20">
+        <main className="no-scrollbar flex-1 overflow-y-auto pb-24">
           {tab === "operations" && <OperationsTab />}
           {tab === "stats" && <StatisticsTab />}
           {tab === "budgets" && <BudgetsTab />}
           {tab === "templates" && <TemplatesTab />}
           {tab === "settings" && <SettingsTab />}
         </main>
+
+        {/* FAB быстрого ввода (T1.3): ввод траты за 2 тапа */}
+        <button
+          onClick={() => setQuickOpen(true)}
+          className="fixed bottom-24 z-20 flex h-14 w-14 items-center justify-center rounded-full bg-emerald-600 text-3xl font-light text-white shadow-lg active:bg-emerald-700"
+          style={{ left: "50%", transform: "translateX(-50%)" }}
+          aria-label="Быстрый ввод операции"
+        >
+          +
+        </button>
 
         <nav className="safe-bottom fixed inset-x-0 bottom-0 z-10 flex border-t border-line bg-surface">
           {TABS.map((t) => (
@@ -203,6 +238,7 @@ export function App(): ReactNode {
           ))}
         </nav>
       </div>
+      <QuickInputSheet open={quickOpen} onClose={() => setQuickOpen(false)} onSaved={reloadAfterQuickSave} />
       <ConfirmHost />
       <ToastHost />
       <span className="hidden">{APP_VERSION}</span>

@@ -5,6 +5,7 @@ import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { EnrichedTx } from "@/types-ui";
 import { CHART_COLORS, monthLabel, todayIso } from "@/domain/format";
 import { formatMoney } from "@/domain/money";
+import { expensesByCategory, totalsByType, TRANSFER_FEE_CATEGORY_ID } from "@/domain/balance";
 import { listTransactions } from "@/db/repo";
 import { loadFamilySettings } from "@/db/db";
 
@@ -62,25 +63,27 @@ export function StatisticsTab(): ReactNode {
   }, [load]);
 
   const totals = useMemo(() => {
-    let income = 0;
-    let expense = 0;
-    for (const t of txs) {
-      if (t.type === "income") income += t.amountMinor;
-      else if (t.type === "expense") expense += t.amountMinor;
-    }
-    return { income, expense, net: income - expense };
+    // T1.1.2: переводы исключены; их комиссии — отдельной строкой «Комиссии
+    // переводов» в составе расходов периода (expenseWithFees).
+    const t = totalsByType(txs);
+    return { income: t.income, expense: t.expense, fees: t.transferFees, net: t.net };
   }, [txs]);
 
   const expenseByCategory = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const t of txs) {
-      if (t.type !== "expense") continue;
-      const name = t.categoryName || "Без категории";
-      map.set(name, (map.get(name) ?? 0) + t.amountMinor);
-    }
-    const entries = Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-    const total = entries.reduce((acc, [, v]) => acc + v, 0);
-    return { entries, total };
+    // Разрез расходов (без transfer) + системная строка комиссий, если > 0.
+    const rows = expensesByCategory(txs);
+    const entries = rows.map((r) => {
+      const name =
+        r.categoryId === TRANSFER_FEE_CATEGORY_ID
+          ? "Комиссии переводов"
+          : txs.find((t) => t.categoryId === r.categoryId)?.categoryName || (r.categoryId ? "—" : "Без категории");
+      return [name, r.amountMinor] as [string, number];
+    });
+    const merged = new Map<string, number>();
+    for (const [name, value] of entries) merged.set(name, (merged.get(name) ?? 0) + value);
+    const list = Array.from(merged.entries()).sort((a, b) => b[1] - a[1]);
+    const total = list.reduce((acc, [, v]) => acc + v, 0);
+    return { entries: list, total };
   }, [txs]);
 
   const incomeByCategory = useMemo(() => {
@@ -123,8 +126,8 @@ export function StatisticsTab(): ReactNode {
       1,
       Math.round((new Date(`${today}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000) + 1,
     );
-    return Math.round(totals.expense / days);
-  }, [totals.expense, period, txs]);
+    return Math.round((totals.expense + totals.fees) / days);
+  }, [totals.expense, totals.fees, period, txs]);
 
   const top5 = expenseByCategory.entries.slice(0, 5);
   const restSum = expenseByCategory.entries.slice(5).reduce((acc, [, v]) => acc + v, 0);
@@ -169,7 +172,8 @@ export function StatisticsTab(): ReactNode {
               </div>
               <div>
                 <p className="text-xs text-muted">Расходы</p>
-                <p className="text-base font-semibold text-red-500">{formatMoney(totals.expense, baseCurrency)}</p>
+                <p className="text-base font-semibold text-red-500">{formatMoney(totals.expense + totals.fees, baseCurrency)}</p>
+                {totals.fees > 0 && <p className="text-[10px] text-muted">вкл. комиссии {formatMoney(totals.fees, baseCurrency)}</p>}
               </div>
               <div>
                 <p className="text-xs text-muted">Сальдо</p>
@@ -307,7 +311,8 @@ export function StatisticsTab(): ReactNode {
           )}
 
           <p className="pb-2 text-center text-xs text-faint">
-            Все суммы в валюте {baseCurrency}. Переводы не учитываются в доходах и расходах.
+            Все суммы в валюте {baseCurrency}. Переводы не учитываются в доходах и расходах; их комиссии входят в расходы
+            отдельной строкой «Комиссии переводов».
           </p>
         </>
       )}

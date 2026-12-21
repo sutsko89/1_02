@@ -1,79 +1,232 @@
 "use client";
 
-/** Вкладка «Бюджеты» (реплика v1.4.0: лимиты категорий с прогрессом). */
-import { ReactNode, useCallback, useEffect, useState } from "react";
+/**
+ * Вкладка «Бюджеты» (v1.5, T1.5): расчётный месяц от дня зарплаты
+ * (FamilySettings.budgetPeriodStartDay), общий бюджет __total__ (с комиссиями
+ * переводов), лимиты категорий с прогрессом 80/100% и перерасходом, rollover,
+ * закрытые прошлые периоды (isLocked — read-only).
+ */
+import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { AccountDialog, CategoryDialog } from "@/components/dialogs";
 import { confirmRequest, toast } from "@/components/feedback";
 import { Account, Budget, Category, EnrichedTx } from "@/types-ui";
 import { formatMoney } from "@/domain/money";
 import { todayIso } from "@/domain/format";
-import { deleteCategory, listAccounts, listCategories, listTransactions } from "@/db/repo";
+import { TOTAL_BUDGET_CATEGORY_ID, budgetTier, effectiveLimit, getBudgetPeriod, isPeriodLocked, periodFromMonthKey, spentForBudget } from "@/domain/budgets";
+import { TRANSFER_FEE_CATEGORY_ID } from "@/domain/balance";
+import { categoryIcon } from "@/domain/category-visuals";
+import { deleteCategory, listAccounts, listCategories, listTransactions, upsertBudget } from "@/db/repo";
+import { getAll, loadFamilySettings, STORE } from "@/db/db";
+
+const MONTH_KEYS_BACK = 12;
+
+function monthKeyShift(monthKey: string, delta: number): string {
+  const y = Number(monthKey.slice(0, 4));
+  const m = Number(monthKey.slice(5, 7)) - 1 + delta;
+  const ny = y + Math.floor(m / 12);
+  const nm = ((m % 12) + 12) % 12;
+  return `${ny}-${String(nm + 1).padStart(2, "0")}`;
+}
 
 export function BudgetsTab(): ReactNode {
   const [monthKey, setMonthKey] = useState(todayIso().slice(0, 7));
+  const [startDay, setStartDay] = useState(1);
   const [categories, setCategories] = useState<Category[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
-  const [spending, setSpending] = useState<Map<string, { spent: number; percent: number; over: boolean }>>(new Map());
+  const [totalBudget, setTotalBudget] = useState<Budget | null>(null);
+  const [totalSpent, setTotalSpent] = useState(0);
+  const [totalSkipped, setTotalSkipped] = useState(0);
+  const [feesSpent, setFeesSpent] = useState(0);
+  const [spending, setSpending] = useState<Map<string, { spent: number; percent: number; over: boolean; limit: number; skipped: number }>>(new Map());
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<Category | null>(null);
+  const [totalEditOpen, setTotalEditOpen] = useState(false);
+  const [totalInput, setTotalInput] = useState("");
   const [accOpen, setAccOpen] = useState(false);
   const [accEditing, setAccEditing] = useState<Account | null>(null);
 
+  const period = useMemo(() => periodFromMonthKey(monthKey, startDay), [monthKey, startDay]);
+  const currentPeriodMonthKey = useMemo(() => getBudgetPeriod(todayIso(), startDay).monthKey, [startDay]);
+  const locked = isPeriodLocked(monthKey, currentPeriodMonthKey);
+
   const load = useCallback(async () => {
-    const [cats, budgetItems] = await Promise.all([listCategories({ activeOnly: false }), import("@/db/repo").then((m) => m.budgetsForMonth(monthKey))]);
+    const fs = await loadFamilySettings(getDb());
+    const day = Math.min(Math.max(fs.budgetPeriodStartDay, 1), 28);
+    setStartDay(day);
+    const [cats, budgetItems] = await Promise.all([
+      listCategories({ activeOnly: false }),
+      import("@/db/repo").then((m) => m.budgetsForMonth(monthKey)),
+    ]);
     setCategories(cats);
-    setBudgets(budgetItems);
-    const year = Number(monthKey.slice(0, 4));
-    const month = Number(monthKey.slice(5, 7));
-    const from = `${monthKey}-01`;
-    const to =
-      month === 12
-        ? `${year + 1}-01-01`
-        : `${monthKey.slice(0, 4)}-${String(month + 1).padStart(2, "0")}-01`;
-    const txs = await listTransactions({ dateFrom: from, dateTo: to });
-    const spentByCategory = new Map<string, number>();
-    for (const t of txs as EnrichedTx[]) {
-      if (t.type !== "expense") continue;
-      if (t.categoryId) spentByCategory.set(t.categoryId, (spentByCategory.get(t.categoryId) ?? 0) + t.amountMinor);
+    setBudgets(budgetItems.filter((b) => b.categoryId !== TOTAL_BUDGET_CATEGORY_ID));
+    setTotalBudget(budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID) ?? null);
+    const range = periodFromMonthKey(monthKey, day);
+    const txs = await listTransactions({ dateFrom: range.from, dateTo: range.to });
+    const rates = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates);
+    // Общий бюджет: расходы + комиссии переводов.
+    const total = spentForBudget(txs as EnrichedTx[], { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID)?.currency ?? fs.baseCurrency }, rates);
+    setTotalSpent(total.spent);
+    setTotalSkipped(total.skipped);
+    setFeesSpent(
+      (txs as EnrichedTx[])
+        .filter((t) => t.type === "transfer" && !t.deletedAt && t.baseCurrencyCode === (budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID)?.currency ?? fs.baseCurrency))
+        .reduce((acc, t) => acc + Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1)), 0),
+    );
+    // Лимиты категорий: rollover подтягивает остаток прошлого периода.
+    const prevStats = new Map<string, { limit: number; spent: number }>();
+    const prevKey = monthKeyShift(monthKey, -1);
+    if (!isPeriodLocked(prevKey, currentPeriodMonthKey)) {
+      const prevBudgets = (await import("@/db/repo")).budgetsForMonth(prevKey);
+      const prevRange = periodFromMonthKey(prevKey, day);
+      const prevTxs = await listTransactions({ dateFrom: prevRange.from, dateTo: prevRange.to });
+      for (const b of await prevBudgets) {
+        if (b.categoryId === TOTAL_BUDGET_CATEGORY_ID) continue;
+        const spent = spentForBudget(prevTxs as EnrichedTx[], b, rates).spent;
+        prevStats.set(b.categoryId, { limit: b.amountMinor, spent });
+      }
     }
-    const stats = new Map<string, { spent: number; percent: number; over: boolean }>();
+    const stats = new Map<string, { spent: number; percent: number; over: boolean; limit: number; skipped: number }>();
     for (const c of cats) {
-      const limitBudget = budgetItems.find((b) => b.categoryId === c.id);
-      const spent = spentByCategory.get(c.id) ?? 0;
-      const limit = limitBudget?.amountMinor ?? 0;
+      const b = budgetItems.find((x) => x.categoryId === c.id);
+      if (!b) continue;
+      const res = spentForBudget(txs as EnrichedTx[], b, rates);
+      const limit = effectiveLimit(b, prevStats.get(c.id));
+      const tier = budgetTier(res.spent, limit);
       stats.set(c.id, {
-        spent,
-        percent: limit > 0 ? (spent / limit) * 100 : 0,
-        over: limit > 0 && spent > limit,
+        spent: res.spent,
+        percent: tier.percent,
+        over: tier.tier === "over",
+        limit,
+        skipped: res.skipped,
       });
     }
     setSpending(stats);
-  }, [monthKey]);
+  }, [monthKey, currentPeriodMonthKey]);
 
   useEffect(() => {
     load().catch(() => undefined);
   }, [load]);
 
-  const budgetOf = (categoryId: string): Budget | undefined => budgets.find((b) => b.categoryId === categoryId);
+  async function saveTotalBudget(): Promise<void> {
+    let amountMinor: number | null = null;
+    if (totalInput.trim()) {
+      const { toMinor } = await import("@/domain/money");
+      try {
+        amountMinor = toMinor(totalInput);
+      } catch {
+        toast("Лимит должен быть числом", "error");
+        return;
+      }
+    }
+    try {
+      await upsertBudget(TOTAL_BUDGET_CATEGORY_ID, monthKey, amountMinor, {
+        currency: totalBudget?.currency,
+        rolloverEnabled: totalBudget?.rolloverEnabled ?? false,
+      });
+      setTotalEditOpen(false);
+      await load();
+      toast(amountMinor ? "Общий бюджет сохранён" : "Общий бюджет удалён", "success");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось сохранить", "error");
+    }
+  }
 
   return (
     <div className="mx-auto max-w-md px-4 py-4">
-      <div className="mb-4 flex items-center gap-2">
-        <label className="text-sm text-muted">Месяц:</label>
-        <input
-          type="month"
-          value={monthKey}
-          onChange={(e) => setMonthKey(e.target.value)}
-          className="flex-1 rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
-        />
+      {/* Выбор расчётного периода (месяц-НАЧАЛО периода) */}
+      <div className="mb-3 flex items-center gap-2">
+        <button
+          onClick={() => setMonthKey(monthKeyShift(monthKey, -1))}
+          className="rounded-lg bg-surface-2 px-3 py-2 text-sm text-main active:bg-surface-3"
+          aria-label="Предыдущий период"
+        >
+          ←
+        </button>
+        <div className="flex-1 text-center">
+          <input
+            type="month"
+            value={monthKey}
+            onChange={(e) => e.target.value && setMonthKey(e.target.value)}
+            className="w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-center focus:border-emerald-500 focus:outline-none"
+          />
+          <p className="mt-1 text-xs text-muted">
+            период {period.from.slice(8, 10)}.{period.from.slice(5, 7)} – {period.to.slice(8, 10)}.{period.to.slice(5, 7)} (зарплата {startDay}-го)
+          </p>
+        </div>
+        <button
+          onClick={() => setMonthKey(monthKeyShift(monthKey, 1))}
+          className="rounded-lg bg-surface-2 px-3 py-2 text-sm text-main active:bg-surface-3"
+          aria-label="Следующий период"
+        >
+          →
+        </button>
       </div>
-      <div className="mb-3 grid grid-cols-3 gap-2">
+
+      {locked && (
+        <div className="mb-3 rounded-xl border border-slate-300 bg-surface-2 px-3 py-2 text-xs text-muted">
+          🔒 Период закрыт (прошлый). Лимиты не редактируются — смена дня зарплаты не перекраивает историю (T1.5.2).
+        </div>
+      )}
+
+      {/* Общий бюджет __total__ (расходы + комиссии переводов) */}
+      <div className="mb-3 rounded-xl bg-surface p-3 shadow-sm">
+        <div className="mb-2 flex items-start justify-between">
+          <div>
+            <p className="text-sm font-medium text-main">Общий бюджет периода</p>
+            <p className="text-xs text-muted">включает «Комиссии переводов»{totalSkipped > 0 ? ` · ${totalSkipped} без курса` : ""}</p>
+          </div>
+          <button
+            onClick={() => {
+              setTotalInput(totalBudget ? String(totalBudget.amountMinor / 100) : "");
+              setTotalEditOpen(true);
+            }}
+            disabled={locked}
+            className="rounded-lg bg-surface-2 px-3 py-1.5 text-xs font-medium text-main active:bg-surface-3 disabled:opacity-50"
+          >
+            {totalBudget ? "Изменить" : "+ Лимит"}
+          </button>
+        </div>
+        {totalBudget && totalBudget.amountMinor > 0 ? (
+          (() => {
+            const tier = budgetTier(totalSpent, totalBudget.amountMinor);
+            return (
+              <div>
+                <div className="mb-1 flex justify-between text-xs">
+                  <span className="text-main">
+                    Потрачено {formatMoney(totalSpent, totalBudget.currency)}
+                    {feesSpent > 0 && ` (из них комиссии ${formatMoney(feesSpent, totalBudget.currency)})`}
+                  </span>
+                  <span className={tier.tier === "over" ? "font-semibold text-red-600" : "text-muted"}>
+                    из {formatMoney(totalBudget.amountMinor, totalBudget.currency)}
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-surface-2">
+                  <div
+                    className={`h-full rounded-full ${tier.tier === "over" ? "bg-red-500" : tier.tier === "warn" ? "bg-amber-500" : "bg-emerald-500"}`}
+                    style={{ width: `${Math.min(100, tier.percent)}%` }}
+                  />
+                </div>
+                <p className={`mt-1 text-xs ${tier.tier === "over" ? "font-semibold text-red-600" : "text-muted"}`}>
+                  {tier.percent.toFixed(0)}%
+                  {tier.tier === "over" && ` · перерасход ${formatMoney(tier.overspend, totalBudget.currency)}`}
+                </p>
+              </div>
+            );
+          })()
+        ) : (
+          <p className="text-xs text-faint">Лимит не задан. Общий бюджет показывает: расходы + комиссии переводов.</p>
+        )}
+      </div>
+
+      {/* Категории */}
+      <div className="mb-3 grid grid-cols-2 gap-2">
         <button
           onClick={() => {
             setEditing(null);
             setDialogOpen(true);
           }}
-          className="rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white active:bg-emerald-700"
+          disabled={locked}
+          className="rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white active:bg-emerald-700 disabled:opacity-50"
         >
           + Категория
         </button>
@@ -86,35 +239,35 @@ export function BudgetsTab(): ReactNode {
         >
           + Счёт
         </button>
-        <button
-          onClick={() => void (async () => {
-            const accs = await listAccounts();
-            if (accs.length === 0) return;
-            setAccEditing(accs[0]);
-            setAccOpen(true);
-          })()}
-          className="hidden rounded-lg bg-surface-2 py-2.5 text-sm font-medium text-main active:bg-surface-3"
-        >
-          ✏️ Счёт
-        </button>
       </div>
       <div className="space-y-2">
         {categories.length === 0 && <p className="py-8 text-center text-sm text-faint">Категорий нет</p>}
         {categories.map((c) => {
           const s = spending.get(c.id);
+          const budget = budgets.find((b) => b.categoryId === c.id);
+          const Icon = categoryIcon(c.icon);
           const spent = s?.spent ?? 0;
-          const percent = s?.percent ?? 0;
-          const over = s?.over ?? false;
-          const budget = budgetOf(c.id);
+          const limit = s?.limit ?? budget?.amountMinor ?? 0;
+          const tier = budgetTier(spent, limit);
+          const hasBudget = budget && budget.amountMinor > 0 && c.type === "expense";
           return (
             <div key={c.id} className="rounded-xl bg-surface p-3 shadow-sm">
               <div className="mb-2 flex items-start justify-between">
-                <div>
-                  <p className="text-sm font-medium text-main">{c.name}</p>
-                  <p className="text-xs text-muted">
-                    {c.type === "income" ? "Доход" : "Расход"}
-                    {!c.isArchived ? "" : " · неактивна"}
-                  </p>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                    style={{ backgroundColor: `${c.color}22`, color: c.color }}
+                  >
+                    {Icon ? <Icon size={15} /> : <span className="text-xs font-bold">{c.name.slice(0, 1)}</span>}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-main">{c.name}</p>
+                    <p className="text-xs text-muted">
+                      {c.type === "income" ? "Доход" : "Расход"}
+                      {budget?.rolloverEnabled ? " · rollover" : ""}
+                      {!c.isArchived ? "" : " · в архиве"}
+                    </p>
+                  </div>
                 </div>
                 <div className="flex gap-1">
                   <button
@@ -122,7 +275,9 @@ export function BudgetsTab(): ReactNode {
                       setEditing(c);
                       setDialogOpen(true);
                     }}
-                    className="p-1 text-faint active:text-main"
+                    disabled={locked}
+                    className="p-1 text-faint active:text-main disabled:opacity-40"
+                    title="Редактировать"
                   >
                     ✏️
                   </button>
@@ -131,21 +286,23 @@ export function BudgetsTab(): ReactNode {
                       void (async () => {
                         if (
                           await confirmRequest({
-                            title: `Деактивировать категорию «${c.name}»?`,
-                            message: "Она исчезнет из списков, но история операций сохранится.",
-                            confirmLabel: "Деактивировать",
+                            title: `Архивировать категорию «${c.name}»?`,
+                            message: "Она исчезнет из формы нового ввода, но история и отчёты сохранятся.",
+                            confirmLabel: "Архивировать",
                           })
                         ) {
-                          const { saveCategory } = await import("@/db/repo");
-                          await saveCategory({ id: c.id, isArchived: true });
+                          const { archiveCategory } = await import("@/db/repo");
+                          await archiveCategory(c.id);
                           await load();
-                          toast("Категория деактивирована", "success");
+                          toast("Категория в архиве", "success");
                         }
                       })()
                     }
-                    className="p-1 text-faint active:text-main"
+                    disabled={locked}
+                    className="p-1 text-faint active:text-main disabled:opacity-40"
+                    title="Архивировать"
                   >
-                    ⏸
+                    📦
                   </button>
                   <button
                     onClick={() =>
@@ -155,39 +312,59 @@ export function BudgetsTab(): ReactNode {
                         if (
                           await confirmRequest({
                             title: `Удалить категорию «${c.name}»?`,
-                            message: count > 0 ? `Вместе с категорией будут удалены её операции (${count}).` : "Категорию нельзя будет восстановить.",
+                            message:
+                              count > 0
+                                ? `У категории есть операции (${count}) — удаление недоступно. Используйте архивацию.`
+                                : "Категорию нельзя будет восстановить.",
                             danger: true,
+                            confirmLabel: count > 0 ? "Архивировать" : "Удалить",
                           })
                         ) {
-                          await deleteCategory(c.id);
-                          await load();
-                          toast("Категория удалена", "success");
+                          try {
+                            if (count > 0) {
+                              const { archiveCategory } = await import("@/db/repo");
+                              await archiveCategory(c.id);
+                              toast("Категория в архиве", "success");
+                            } else {
+                              await deleteCategory(c.id);
+                              toast("Категория удалена", "success");
+                            }
+                            await load();
+                          } catch (e) {
+                            toast(e instanceof Error ? e.message : "Ошибка", "error");
+                          }
                         }
                       })()
                     }
                     className="p-1 text-faint active:text-red-500"
+                    title="Удалить (только без операций)"
                   >
                     🗑
                   </button>
                 </div>
               </div>
-              {c.type === "expense" && budget && budget.amountMinor > 0 ? (
+              {hasBudget && limit > 0 ? (
                 <div>
                   <div className="mb-1 flex justify-between text-xs">
-                    <span className="text-main">Потрачено {formatMoney(spent, budget.currency)}</span>
-                    <span className={over ? "font-semibold text-red-600" : "text-muted"}>
-                      из {formatMoney(budget.amountMinor, budget.currency)}
+                    <span className="text-main">
+                      Потрачено {formatMoney(spent, budget!.currency)}
+                      {s && s.skipped > 0 ? ` (${s.skipped} без курса)` : ""}
+                    </span>
+                    <span className={tier.tier === "over" ? "font-semibold text-red-600" : "text-muted"}>
+                      из {formatMoney(limit, budget!.currency)}
+                      {budget!.rolloverEnabled ? " (с переносом)" : ""}
                     </span>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full bg-surface-2">
                     <div
-                      className={`h-full rounded-full ${over ? "bg-red-500" : percent > 80 ? "bg-amber-500" : "bg-emerald-500"}`}
-                      style={{ width: `${Math.min(100, percent)}%` }}
+                      className={`h-full rounded-full ${tier.tier === "over" ? "bg-red-500" : tier.tier === "warn" ? "bg-amber-500" : "bg-emerald-500"}`}
+                      style={{ width: `${Math.min(100, tier.percent)}%` }}
                     />
                   </div>
-                  <p className={`mt-1 text-xs ${over ? "font-semibold text-red-600" : "text-muted"}`}>
-                    {percent.toFixed(0)}%
-                    {over && " · превышен лимит"}
+                  <p className={`mt-1 text-xs ${tier.tier === "over" ? "font-semibold text-red-600" : "text-muted"}`}>
+                    {tier.percent.toFixed(0)}%
+                    {tier.tier === "over" && ` · перерасход ${formatMoney(tier.overspend, budget!.currency)}`}
+                    {tier.tier === "warn" && " · 80% лимита"}
                   </p>
                 </div>
               ) : (
@@ -197,6 +374,36 @@ export function BudgetsTab(): ReactNode {
           );
         })}
       </div>
+
+      {/* Диалог общего бюджета */}
+      {totalEditOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center" onClick={() => setTotalEditOpen(false)}>
+          <div className="safe-bottom w-full max-w-md rounded-t-2xl bg-surface p-5 sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
+            <h2 className="mb-3 text-lg font-semibold text-main">Общий бюджет периода</h2>
+            <label className="mb-1 block text-xs font-medium text-muted">Лимит на весь период (0/пусто = удалить)</label>
+            <input
+              type="text"
+              inputMode="decimal"
+              value={totalInput}
+              onChange={(e) => setTotalInput(e.target.value)}
+              placeholder="0"
+              className="w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+            />
+            <p className="mt-2 text-xs text-faint">
+              Учитывает все расходы периода плюс «Комиссии переводов» ({TRANSFER_FEE_CATEGORY_ID === "__system_transfer_fee__" ? "системная строка" : ""}).
+            </p>
+            <div className="mt-4 flex gap-2">
+              <button onClick={() => setTotalEditOpen(false)} className="flex-1 rounded-lg bg-surface-2 py-2.5 text-sm font-medium text-muted active:bg-surface-3">
+                Отмена
+              </button>
+              <button onClick={() => void saveTotalBudget()} className="flex-1 rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white active:bg-emerald-700">
+                Сохранить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <CategoryDialog
         open={dialogOpen}
         onClose={() => setDialogOpen(false)}
@@ -207,4 +414,9 @@ export function BudgetsTab(): ReactNode {
       <AccountDialog open={accOpen} onClose={() => setAccOpen(false)} account={accEditing} onSaved={load} />
     </div>
   );
+}
+
+function getDb(): IDBDatabase {
+  if (!globalThis.__kaznacheiDb) throw new Error("БД не открыта");
+  return globalThis.__kaznacheiDb;
 }

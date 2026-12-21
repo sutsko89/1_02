@@ -1,23 +1,39 @@
 "use client";
 
-/** Вкладка «Настройки» (реплика v1.4.0 + экспорт/импорт v2 и миграция v1-бэкапов). */
+/**
+ * Вкладка «Настройки» (v1.5):
+ *  - день зарплаты FamilySettings.budgetPeriodStartDay (T1.5.1);
+ *  - теги CRUD (T1.2.4) и архив категорий с разархивацией (T1.2.3);
+ *  - бэкап JSON v2: { schemaVersion: 2, exportedAt, appVersion, sha256, data },
+ *    восстановление с zod-валидацией, проверкой sha256, обязательным
+ *    автобэкапом и режимами «Заменить всё» / «Объединить (LWW merge)» (T1.7);
+ *  - импорт v2-simple (v1.4.1) и v1 (миграция) — как в Этапе 0;
+ *  - тема, счета, базовая валюта, CSV-импорт, обновления, опасная зона.
+ */
 import { ReactNode, useCallback, useEffect, useState } from "react";
 import { Select } from "@/components/ui";
 import { AccountDialog } from "@/components/dialogs";
 import { ConfirmHost, confirmRequest, toast } from "@/components/feedback";
-import { Account, EnrichedTx } from "@/types-ui";
+import { Account, Category, Tag } from "@/types-ui";
 import { APP_VERSION, RELEASES_URL, UpdateInfo, checkForUpdates, startUpdate } from "@/domain/updates";
 import { applyTheme } from "@/domain/theme";
 import { CURRENCIES, formatMoney } from "@/domain/money";
 import { importCsv } from "@/domain/csv";
+import { buildBackupJson, parseBackup, restoreBackup, type RestoreMode } from "@/domain/backup";
 import { saveOrDownload } from "@/domain/bridge";
+import { CATEGORY_COLORS } from "@/domain/category-visuals";
 import {
   balancesForAccounts,
   clearAllData,
   listAccounts,
+  listCategories,
+  listTags,
   saveAccount,
+  saveCategory,
   saveFamilySettings,
   saveLocalSettings,
+  saveTag,
+  deleteTag,
 } from "@/db/repo";
 import {
   buildSnapshotJson,
@@ -47,11 +63,14 @@ export function SettingsTab(): ReactNode {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [balances, setBalances] = useState<Map<string, number>>(new Map());
   const [baseCurrency, setBaseCurrency] = useState("RUB");
+  const [startDay, setStartDay] = useState(1);
   const [theme, setTheme] = useState<"light" | "dark" | "system">("system");
   const [lastBackup, setLastBackup] = useState<string | null>(null);
   const [accOpen, setAccOpen] = useState(false);
   const [accEditing, setAccEditing] = useState<Account | null>(null);
   const [csvReport, setCsvReport] = useState<CsvReport | null>(null);
+  const [tags, setTags] = useState<Tag[]>([]);
+  const [archivedCategories, setArchivedCategories] = useState<Category[]>([]);
   const [updateState, setUpdateState] = useState<{ checking: boolean; result: UpdateInfo | null; checkedAt: string | null }>({
     checking: false,
     result: null,
@@ -59,11 +78,20 @@ export function SettingsTab(): ReactNode {
   });
 
   const load = useCallback(async () => {
-    const [accs, fs, local] = await Promise.all([listAccounts(true), loadFamilySettings(getDb()), loadLocalSettings(getDb())]);
+    const [accs, fs, local, tagList, cats] = await Promise.all([
+      listAccounts(true),
+      loadFamilySettings(getDb()),
+      loadLocalSettings(getDb()),
+      listTags(),
+      listCategories({ activeOnly: false }),
+    ]);
     setAccounts(accs);
     setBalances(await balancesForAccounts(accs));
     setBaseCurrency(fs.baseCurrency || "RUB");
+    setStartDay(Math.min(Math.max(fs.budgetPeriodStartDay, 1), 28));
     setTheme(local.theme);
+    setTags(tagList);
+    setArchivedCategories(cats.filter((c) => c.isArchived));
     setLastBackup(null);
   }, []);
 
@@ -73,59 +101,80 @@ export function SettingsTab(): ReactNode {
 
   async function exportJson(): Promise<void> {
     const db = getDb();
-    const local = await loadLocalSettings(db);
-    const data = {
-      accounts: await getAll<Account>(db, STORE.accounts),
-      categories: await getAll(db, STORE.categories),
-      transactions: await getAll(db, STORE.transactions),
-      recurring_rules: await getAll(db, STORE.recurringRules),
-      budgets: await getAll(db, STORE.budgets),
-      templates: await getAll(db, STORE.templates),
-      members: await getAll(db, STORE.members),
-      devices: await getAll(db, STORE.devices),
-      family_settings: await getAll(db, STORE.familySettings),
-      local_device_settings: await getAll(db, STORE.localSettings),
-    };
-    const payload = JSON.stringify({ version: 2, exportedAt: new Date().toISOString(), data }, null, 2);
+    const payload = await buildBackupJson(db, APP_VERSION);
     const date = new Date().toISOString().slice(0, 10);
-    const mode = saveOrDownload(`kaznachei_backup_${date}.json`, payload, "application/json");
-    void local;
-    toast(
-      mode === "bridge" ? "Бэкап сохранён в Downloads" : "Бэкап скачан",
-      "success",
-    );
+    const mode = saveOrDownload(`kaznachei_backup_v2_${date}.json`, payload, "application/json");
+    setLastBackup(new Date().toLocaleString("ru-RU"));
+    toast(mode === "bridge" ? "Бэкап v2 сохранён в Downloads" : "Бэкап v2 скачан", "success");
   }
 
-  async function exportV1Snapshot(): Promise<void> {
-    const json = await buildSnapshotJson(getDb());
-    const date = new Date().toISOString().slice(0, 10);
-    const mode = saveOrDownload(`kaznachei_v1_snapshot_${date}.json`, json, "application/json");
-    if (mode === "bridge") toast("Снимок v1 сохранён в Downloads", "success");
+  async function doRestore(file: File, mode: RestoreMode): Promise<void> {
+    try {
+      const parsed = await parseBackup(await file.text());
+      if (!parsed.integrityOk) {
+        toast(`Целостность бэкапа нарушена: sha256 не совпал (${parsed.recomputedSha256.slice(0, 8)}…)`, "error", 5000);
+        return;
+      }
+      const db = getDb();
+      // T1.7.3: обязательный автобэкап текущего состояния ДО изменений.
+      const result = await restoreBackup(db, parsed.payload, mode);
+      const autoDate = new Date().toISOString().slice(0, 10);
+      saveOrDownload(`kaznachei_autobackup_${autoDate}.json`, result.autoBackupJson, "application/json");
+      toast(
+        mode === "replace"
+          ? `Заменено записей: ${result.written}. Автобэкап сохранён в Downloads`
+          : `Объединено записей: ${result.written}. Автобэкап сохранён в Downloads`,
+        "success",
+        4500,
+      );
+      await load();
+    } catch (e) {
+      toast(`Бэкап отклонён: ${e instanceof Error ? e.message : "неверный файл"}`, "error", 5000);
+    }
   }
 
   async function importJson(file: File): Promise<void> {
-    if (
-      !(await confirmRequest({
-        title: "Заменить все данные?",
-        message: "Импорт удалит текущие счета, категории и операции и вставит данные из файла.",
-        confirmLabel: "Заменить",
-        danger: true,
-      }))
-    ) {
-      return;
-    }
     try {
-      const parsed = JSON.parse(await file.text()) as {
-        version?: number;
+      const raw = await file.text();
+      const parsed = JSON.parse(raw) as {
+        schemaVersion?: number;
         data?: Record<string, unknown[]>;
+        version?: number;
         categories?: unknown[];
         transactions?: unknown[];
         settings?: unknown[];
         accounts?: unknown[];
         recurring?: unknown[];
       };
-      const db = getDb();
+      // Формат v2 (с sha256) — через zod-валидацию и режимы восстановления.
+      if (parsed.schemaVersion === 2) {
+        if (
+          !(await confirmRequest({
+            title: "Восстановить бэкап v2?",
+            message: "Перед восстановлением будет автоматически сохранён текущий бэкап. Выберите режим.",
+            confirmLabel: "Заменить всё",
+            cancelLabel: "Объединить (LWW)",
+          }))
+        ) {
+          await doRestore(file, "merge");
+          return;
+        }
+        await doRestore(file, "replace");
+        return;
+      }
+      // Упрощённый v2 из v1.4.1.
       if (parsed.version === 2 && parsed.data) {
+        if (
+          !(await confirmRequest({
+            title: "Заменить все данные?",
+            message: "Импорт удалит текущие счета, категории и операции и вставит данные из файла.",
+            confirmLabel: "Заменить",
+            danger: true,
+          }))
+        ) {
+          return;
+        }
+        const db = getDb();
         for (const store of Object.values(STORE)) await clearStoreExport(db, store);
         const d = parsed.data;
         await putMany(db, STORE.accounts, d.accounts ?? []);
@@ -142,10 +191,10 @@ export function SettingsTab(): ReactNode {
         await load();
         return;
       }
+      // Формат v1.4.0 — миграция.
       if (Array.isArray(parsed.categories) && Array.isArray(parsed.transactions)) {
-        // Формат v1.4.0 — прогоняем через ту же миграцию, что и при старте (T0.5).
         const { importV1DumpIntoDb } = await import("@/db/db");
-        await importV1DumpIntoDb(db, {
+        await importV1DumpIntoDb(getDb(), {
           accounts: (parsed.accounts ?? []) as never[],
           categories: parsed.categories as never[],
           transactions: parsed.transactions as never[],
@@ -160,6 +209,13 @@ export function SettingsTab(): ReactNode {
     } catch (e) {
       toast(`Ошибка импорта: ${e instanceof Error ? e.message : "неверный файл"}`, "error", 4000);
     }
+  }
+
+  async function exportV1Snapshot(): Promise<void> {
+    const json = await buildSnapshotJson(getDb());
+    const date = new Date().toISOString().slice(0, 10);
+    const mode = saveOrDownload(`kaznachei_v1_snapshot_${date}.json`, json, "application/json");
+    if (mode === "bridge") toast("Снимок v1 сохранён в Downloads", "success");
   }
 
   async function runUpdateCheck(): Promise<void> {
@@ -179,6 +235,8 @@ export function SettingsTab(): ReactNode {
   }
 
   const sectionCls = "rounded-xl bg-surface p-4 shadow-sm";
+  const inputCls =
+    "w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none";
 
   return (
     <div className="mx-auto max-w-md space-y-4 px-4 py-4">
@@ -203,6 +261,28 @@ export function SettingsTab(): ReactNode {
             </button>
           ))}
         </div>
+      </section>
+
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">📅 Дата зарплаты</h2>
+        <p className="mb-3 text-xs text-muted">
+          День начала расчётного месяца для бюджетов (1–28). Прошлые закрытые периоды не пересчитываются.
+        </p>
+        <Select
+          value={String(startDay)}
+          onChange={(v) =>
+            void (async () => {
+              const day = Number(v);
+              setStartDay(day);
+              await saveFamilySettings({ budgetPeriodStartDay: day });
+              toast(`Расчётный месяц начинается ${day}-го числа`, "success");
+            })()
+          }
+          options={Array.from({ length: 28 }, (_, i) => ({
+            value: String(i + 1),
+            label: `${i + 1}-е число`,
+          }))}
+        />
       </section>
 
       <section className={sectionCls}>
@@ -266,6 +346,69 @@ export function SettingsTab(): ReactNode {
         </div>
       </section>
 
+      {/* Теги (T1.2.4) */}
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">🏷️ Теги</h2>
+        <p className="mb-3 text-xs text-muted">Метки для группировки трат (#отпуск, #ремонт); используются в форме ввода и фильтрах.</p>
+        <div className="space-y-2">
+          {tags.map((t) => (
+            <div key={t.id} className="flex items-center gap-2 rounded-lg bg-surface-2 px-3 py-2">
+              <span className="h-4 w-4 rounded-full" style={{ backgroundColor: t.color }} />
+              <span className="min-w-0 flex-1 truncate text-sm text-main">#{t.name}</span>
+              <button
+                onClick={() =>
+                  void (async () => {
+                    if (
+                      await confirmRequest({
+                        title: `Удалить тег «#${t.name}»?`,
+                        message: "Метка исчезнет из списков; ссылки в операциях останутся в истории.",
+                        danger: true,
+                      })
+                    ) {
+                      await deleteTag(t.id);
+                      await load();
+                      toast("Тег удалён", "success");
+                    }
+                  })()
+                }
+                className="p-1 text-faint active:text-red-500"
+              >
+                🗑
+              </button>
+            </div>
+          ))}
+          {tags.length === 0 && <p className="py-2 text-center text-sm text-faint">Тегов ещё нет</p>}
+        </div>
+        <TagCreateInline onCreated={load} />
+      </section>
+
+      {/* Архив категорий (T1.2.3) */}
+      {archivedCategories.length > 0 && (
+        <section className={sectionCls}>
+          <h2 className="mb-1 text-base font-semibold text-main">📦 Архив категорий</h2>
+          <p className="mb-3 text-xs text-muted">Категории скрыты из ввода, но видны в истории. Можно вернуть.</p>
+          <div className="space-y-2">
+            {archivedCategories.map((c) => (
+              <div key={c.id} className="flex items-center justify-between rounded-lg bg-surface-2 px-3 py-2">
+                <span className="min-w-0 truncate text-sm text-main">{c.name}</span>
+                <button
+                  onClick={() =>
+                    void (async () => {
+                      await saveCategory({ id: c.id, isArchived: false });
+                      await load();
+                      toast("Категория восстановлена", "success");
+                    })()
+                  }
+                  className="rounded-lg bg-surface px-3 py-1.5 text-xs font-medium text-emerald-600 active:bg-surface-3"
+                >
+                  Разархивировать
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       <section className={sectionCls}>
         <h2 className="mb-1 text-base font-semibold text-main">💱 Базовая валюта</h2>
         <p className="mb-3 text-xs text-muted">Используется для отображения сумм по умолчанию</p>
@@ -288,7 +431,7 @@ export function SettingsTab(): ReactNode {
             onClick={() => void exportJson()}
             className="w-full rounded-lg bg-surface-2 py-2.5 text-sm font-medium text-main active:bg-surface-3"
           >
-            Экспорт бэкапа в JSON
+            Экспорт бэкапа JSON v2 (с sha256)
           </button>
           <div className="block">
             <input
@@ -305,7 +448,7 @@ export function SettingsTab(): ReactNode {
               htmlFor="import-json"
               className="block w-full cursor-pointer rounded-lg bg-surface-2 py-2.5 text-center text-sm font-medium text-main active:bg-surface-3"
             >
-              Импорт бэкапа из JSON
+              Восстановление из бэкапа (v2 / v1)
             </label>
           </div>
           <div className="block">
@@ -361,7 +504,13 @@ export function SettingsTab(): ReactNode {
               ? `Последний бэкап: ${lastBackup}. Не забывайте делать копию раз в месяц.`
               : "Бэкапов ещё не было. Рекомендуем сохранять копию раз в месяц."}
           </p>
-          <p className="text-xs text-faint">Формат CSV: Дата;Тип;Категория;Сумма;Валюта;Счёт;Комментарий (как в экспорте).</p>
+          <p className="text-xs text-faint">
+            Бэкап v2 содержит {APP_VERSION}-структуру и sha256-контрольную сумму. Восстановление проверяет файл (zod +
+            sha256), делает автобэкап текущих данных и предлагает режимы «Заменить всё» или «Объединить (LWW merge)».
+          </p>
+          <button onClick={() => void exportV1Snapshot()} className="w-full rounded-lg bg-surface-2 py-2.5 text-xs font-medium text-muted active:bg-surface-3">
+            Скачать снимок старых данных v1 (если есть)
+          </button>
         </div>
       </section>
 
@@ -476,6 +625,58 @@ export function SettingsTab(): ReactNode {
   );
 }
 
+/** Создание тега (имя + цвет из палитры). */
+function TagCreateInline({ onCreated }: { onCreated: () => void }): ReactNode {
+  const [name, setName] = useState("");
+  const [color, setColor] = useState<string>(CATEGORY_COLORS[0]);
+  const [error, setError] = useState("");
+  return (
+    <div className="mt-3">
+      <div className="flex gap-2">
+        <input
+          type="text"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Новый тег, напр. отпуск"
+          maxLength={32}
+          className="flex-1 rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none"
+        />
+        <button
+          onClick={() =>
+            void (async () => {
+              setError("");
+              try {
+                await saveTag({ name, color });
+                setName("");
+                onCreated();
+                toast("Тег создан", "success");
+              } catch (e) {
+                setError(e instanceof Error ? e.message : "Ошибка");
+              }
+            })()
+          }
+          className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white active:bg-emerald-700"
+        >
+          +
+        </button>
+      </div>
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        {CATEGORY_COLORS.map((c) => (
+          <button
+            key={c}
+            type="button"
+            onClick={() => setColor(c)}
+            className={`h-6 w-6 rounded-full transition ${color === c ? "ring-2 ring-emerald-500 ring-offset-1" : ""}`}
+            style={{ backgroundColor: c }}
+            aria-label={c}
+          />
+        ))}
+      </div>
+      {error && <p className="mt-1 text-xs font-medium text-red-600">{error}</p>}
+    </div>
+  );
+}
+
 function getDb(): IDBDatabase {
   if (!globalThis.__kaznacheiDb) throw new Error("БД не открыта");
   return globalThis.__kaznacheiDb;
@@ -492,4 +693,3 @@ async function clearStoreExport(db: IDBDatabase, store: string): Promise<void> {
 }
 
 export { ConfirmHost };
-export type { EnrichedTx };

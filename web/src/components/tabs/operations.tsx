@@ -1,23 +1,37 @@
 "use client";
 
-/** Вкладка «Операции» (реплика v1.4.0, деньги в amountMinor). */
-import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+/**
+ * Вкладка «Операции» (v1.5): группировка по датам с итогами, свайпы
+ * (влево — удаление + Undo 5 сек, вправо — дублирование на сегодня),
+ * чипсы-фильтры (период, тип, счёт, категория, тег), кириллический поиск
+ * с дебаунсом 150 мс (T1.6.4), сводка строго по отфильтрованному набору,
+ * виртуализация при > 300 записей (@tanstack/react-virtual, T1.6.5),
+ * комиссии переводов отображаются в строках переводов.
+ */
+import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { Select } from "@/components/ui";
+import { SwipeRow } from "@/components/swipe-row";
+import { QuickInputSheet } from "@/components/quick-input";
 import { AccountDialog, TransactionDialog } from "@/components/dialogs";
 import { confirmRequest, toast } from "@/components/feedback";
-import { Account, Category, EnrichedTx, Template } from "@/types-ui";
+import { Account, Category, EnrichedTx, Tag } from "@/types-ui";
 import { buildCsv } from "@/domain/csv";
 import { saveOrDownload } from "@/domain/bridge";
 import { formatMoney } from "@/domain/money";
 import { dayLabel, todayIso } from "@/domain/format";
+import { totalsByType } from "@/domain/balance";
+import { debounceSearch } from "@/domain/search";
 import {
   balancesForAccounts,
   deleteTransaction,
+  duplicateTransactionToday,
   listAccounts,
   listCategories,
+  listTags,
   listTemplates,
   listTransactions,
-  saveTransaction,
+  restoreTransaction,
 } from "@/db/repo";
 
 type Period = "day" | "week" | "month" | "all" | "custom";
@@ -29,6 +43,8 @@ const PERIOD_LABELS: Record<Period, string> = {
   all: "Все",
   custom: "Свой",
 };
+
+const UNDO_TOAST_MS = 5000; // T1.6.3: окно отмены 5 секунд
 
 function periodRange(period: Period, customFrom: string, customTo: string): { from: string; to: string } {
   const iso = (d: Date) => d.toISOString().slice(0, 10);
@@ -49,19 +65,24 @@ function periodRange(period: Period, customFrom: string, customTo: string): { fr
   return { from: "", to: "" };
 }
 
+type Row = { kind: "header"; date: string; income: number; expense: number } | { kind: "tx"; tx: EnrichedTx };
+
 export function OperationsTab(): ReactNode {
   const [transactions, setTransactions] = useState<EnrichedTx[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [tags, setTags] = useState<Tag[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [balances, setBalances] = useState<Map<string, number>>(new Map());
   const [accountFilter, setAccountFilter] = useState<string>("all");
   const [period, setPeriod] = useState<Period>("month");
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
+  const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
-  const [summary, setSummary] = useState({ income: 0, expense: 0, balance: 0 });
+  const [tagFilter, setTagFilter] = useState("");
+  const [quickOpen, setQuickOpen] = useState(false);
   const [txOpen, setTxOpen] = useState(false);
   const [txEditing, setTxEditing] = useState<EnrichedTx | null>(null);
   const [templateSheetOpen, setTemplateSheetOpen] = useState(false);
@@ -69,6 +90,8 @@ export function OperationsTab(): ReactNode {
   const [accOpen, setAccOpen] = useState(false);
   const [accEditing, setAccEditing] = useState<Account | null>(null);
   const [baseCurrency, setBaseCurrency] = useState("RUB");
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const debouncer = useRef(debounceSearch((q: string) => setSearch(q), 150));
 
   const range = useMemo(() => periodRange(period, customFrom, customTo), [period, customFrom, customTo]);
 
@@ -77,35 +100,48 @@ export function OperationsTab(): ReactNode {
     const txs = await listTransactions({
       type: (typeFilter || undefined) as EnrichedTx["type"] | undefined,
       categoryId: categoryFilter || undefined,
+      tagId: tagFilter || undefined,
       accountId: accountFilter === "all" ? undefined : accountFilter,
       dateFrom: rangeNow.from || undefined,
       dateTo: rangeNow.to || undefined,
       search: search.trim() || undefined,
     });
     setTransactions(txs);
-    const [cats, accs] = await Promise.all([
+    const [cats, accs, tagList, fs] = await Promise.all([
       listCategories({ activeOnly: true }),
       listAccounts(),
+      listTags(),
+      import("@/db/db").then((m) => m.loadFamilySettings(getDb())),
     ]);
     setCategories(cats);
     setAccounts(accs);
+    setTags(tagList);
+    setBaseCurrency(fs.baseCurrency || "RUB");
     setBalances(await balancesForAccounts(accs));
-    const periodTxs = await listTransactions({
-      dateFrom: rangeNow.from || undefined,
-      dateTo: rangeNow.to || undefined,
-    });
-    const income = periodTxs
-      .filter((t) => t.type === "income")
-      .reduce((acc, t) => acc + t.amountMinor, 0);
-    const expense = periodTxs
-      .filter((t) => t.type === "expense")
-      .reduce((acc, t) => acc + t.amountMinor, 0);
-    setSummary({ income, expense, balance: income - expense });
-  }, [period, customFrom, customTo, typeFilter, categoryFilter, accountFilter, search]);
+  }, [period, customFrom, customTo, typeFilter, categoryFilter, tagFilter, accountFilter, search]);
 
   useEffect(() => {
     load().catch((e) => toast(e instanceof Error ? e.message : "Ошибка загрузки", "error"));
   }, [load]);
+
+  // Событие от быстрого ввода (FAB сохраняет операцию с любой вкладки).
+  useEffect(() => {
+    const onDataChanged = () => void load().catch(() => undefined);
+    window.addEventListener("kaznachei-data-changed", onDataChanged);
+    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
+  }, [load]);
+
+  // Дебаунс поиска 150 мс (T1.6.4).
+  function onSearchChange(value: string): void {
+    setSearchInput(value);
+    debouncer.current.push(value);
+  }
+
+  // Сводка СТРОГО по отфильтрованному набору (T1.6.2).
+  const summary = useMemo(() => {
+    const t = totalsByType(transactions);
+    return { income: t.income, expense: t.expense, fees: t.transferFees, balance: t.net };
+  }, [transactions]);
 
   const groups = useMemo(() => {
     const byDate = new Map<string, { income: number; expense: number; items: EnrichedTx[] }>();
@@ -119,11 +155,111 @@ export function OperationsTab(): ReactNode {
     return Array.from(byDate.entries()).sort((a, b) => (a[0] < b[0] ? 1 : -1));
   }, [transactions]);
 
+  // Плоский список строк для виртуализации (> 300 записей, T1.6.5).
+  const rows = useMemo<Row[]>(() => {
+    const out: Row[] = [];
+    for (const [date, group] of groups) {
+      out.push({ kind: "header", date, income: group.income, expense: group.expense });
+      for (const tx of group.items) out.push({ kind: "tx", tx });
+    }
+    return out;
+  }, [groups]);
+
+  const VIRTUAL_THRESHOLD = 300;
+  const useVirtual = rows.length > VIRTUAL_THRESHOLD;
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: (i) => (rows[i].kind === "header" ? 30 : 66),
+    overscan: 12,
+    enabled: useVirtual,
+  });
+
   async function exportCsv(): Promise<void> {
     const csv = buildCsv(transactions);
     const filename = `operations_${todayIso()}.csv`;
     const mode = saveOrDownload(filename, csv, "text/csv");
     if (mode === "bridge") toast("Файл сохранён в Downloads", "success");
+  }
+
+  function swipeDelete(tx: EnrichedTx): void {
+    void (async () => {
+      await deleteTransaction(tx.id);
+      await load();
+      // T1.6.3: тост с «Отменить» — 1 тап полностью восстанавливает запись.
+      toast("Операция удалена", "info", UNDO_TOAST_MS, () => {
+        void (async () => {
+          await restoreTransaction(tx.id);
+          await load();
+          toast("Восстановлено", "success");
+        })();
+      });
+    })();
+  }
+
+  function swipeDuplicate(tx: EnrichedTx): void {
+    void (async () => {
+      await duplicateTransactionToday(tx.id);
+      await load();
+      toast("Скопировано на сегодня", "success");
+    })();
+  }
+
+  function renderTx(t: EnrichedTx): ReactNode {
+    return (
+      <div
+        className="flex cursor-pointer items-center gap-3 rounded-xl bg-surface p-3 shadow-sm active:bg-surface-2"
+        onClick={() => {
+          setTxEditing(t);
+          setTxOpen(true);
+        }}
+      >
+        <div
+          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+            t.type === "income"
+              ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+              : t.type === "expense"
+                ? "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                : "bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300"
+          }`}
+        >
+          {t.type === "income" ? "+" : t.type === "expense" ? "−" : "⇄"}
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-medium text-main">
+            {t.type === "transfer" ? `${t.accountName || "—"} → ${t.accountToName || "—"}` : t.categoryName || "—"}
+          </p>
+          <p className="truncate text-xs text-muted">
+            {t.date}
+            {t.description ? ` · ${t.description}` : ""}
+            {t.tagNames.length > 0 ? ` · ${t.tagNames.map((n) => `#${n}`).join(" ")}` : ""}
+          </p>
+          {t.type === "transfer" && t.feeMinor > 0 && (
+            <p className="text-xs text-amber-600 dark:text-amber-400">комиссия {formatMoney(t.feeMinor, t.currency)}</p>
+          )}
+        </div>
+        <div className="text-right">
+          <p
+            className={`text-sm font-semibold tabular-nums ${
+              t.type === "income" ? "text-emerald-600" : t.type === "expense" ? "text-red-500" : "text-sky-600"
+            }`}
+            style={{ fontVariantNumeric: "tabular-nums" }}
+          >
+            {t.type === "income" ? "+" : t.type === "expense" ? "−" : ""}
+            {formatMoney(t.amountMinor, t.currency)}
+          </p>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              swipeDelete(t);
+            }}
+            className="mt-1 p-1 text-xs text-faint active:text-red-500"
+          >
+            🗑
+          </button>
+        </div>
+      </div>
+    );
   }
 
   const chipBase = "shrink-0 rounded-full px-3 py-1.5 text-xs font-medium whitespace-nowrap transition";
@@ -165,19 +301,23 @@ export function OperationsTab(): ReactNode {
         </button>
       </div>
 
-      {/* Сводка периода */}
-      <div className="mb-4 grid grid-cols-3 gap-2 rounded-xl bg-surface p-3 shadow-sm">
+      {/* Сводка периода — строго по отфильтрованному набору */}
+      <div className="mb-4 grid grid-cols-4 gap-2 rounded-xl bg-surface p-3 shadow-sm">
         <div>
           <p className="text-xs text-muted">Доходы</p>
-          <p className="text-sm font-semibold text-emerald-600">{formatMoney(summary.income, baseCurrency)}</p>
+          <p className="text-sm font-semibold text-emerald-600 tabular-nums">{formatMoney(summary.income, baseCurrency)}</p>
         </div>
         <div>
           <p className="text-xs text-muted">Расходы</p>
-          <p className="text-sm font-semibold text-red-500">{formatMoney(summary.expense, baseCurrency)}</p>
+          <p className="text-sm font-semibold text-red-500 tabular-nums">{formatMoney(summary.expense, baseCurrency)}</p>
+        </div>
+        <div>
+          <p className="text-xs text-muted">Комиссии</p>
+          <p className="text-sm font-semibold text-amber-600 tabular-nums">{formatMoney(summary.fees, baseCurrency)}</p>
         </div>
         <div>
           <p className="text-xs text-muted">Баланс</p>
-          <p className={`text-sm font-semibold ${summary.balance >= 0 ? "text-main" : "text-red-600"}`}>
+          <p className={`text-sm font-semibold tabular-nums ${summary.balance >= 0 ? "text-main" : "text-red-600"}`}>
             {formatMoney(summary.balance, baseCurrency)}
           </p>
         </div>
@@ -203,13 +343,13 @@ export function OperationsTab(): ReactNode {
         ))}
       </div>
 
-      {/* Фильтры */}
+      {/* Фильтры: поиск (дебаунс 150 мс), тип, категория, тег */}
       <div className="mb-3 space-y-2 rounded-xl bg-surface p-3 shadow-sm">
         <input
           type="search"
-          placeholder="Поиск по описанию, категории, счёту…"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Поиск: описание, категория, тег, счёт, сумма…"
+          value={searchInput}
+          onChange={(e) => onSearchChange(e.target.value)}
           className="w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main placeholder:text-faint focus:border-emerald-500 focus:outline-none"
         />
         <div className="flex gap-2">
@@ -221,6 +361,7 @@ export function OperationsTab(): ReactNode {
               { value: "", label: "Все типы" },
               { value: "income", label: "Доходы" },
               { value: "expense", label: "Расходы" },
+              { value: "transfer", label: "Переводы" },
             ]}
           />
           <Select
@@ -233,6 +374,13 @@ export function OperationsTab(): ReactNode {
             ]}
           />
         </div>
+        {tags.length > 0 && (
+          <Select
+            value={tagFilter}
+            onChange={setTagFilter}
+            options={[{ value: "", label: "Все теги" }, ...tags.map((t) => ({ value: t.id, label: `#${t.name}` }))]}
+          />
+        )}
         {period === "custom" && (
           <div className="flex gap-2">
             <input
@@ -254,10 +402,7 @@ export function OperationsTab(): ReactNode {
       {/* Действия */}
       <div className="mb-3 grid grid-cols-3 gap-2">
         <button
-          onClick={() => {
-            setTxEditing(null);
-            setTxOpen(true);
-          }}
+          onClick={() => setQuickOpen(true)}
           className="rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white active:bg-emerald-700"
         >
           + Добавить
@@ -268,7 +413,7 @@ export function OperationsTab(): ReactNode {
             const cats = await listCategories({ activeOnly: false });
             const catName = new Map(cats.map((c) => [c.id, c.name]));
             setTemplates(
-              templatesFull.map((t: Template) => ({
+              templatesFull.map((t) => ({
                 id: t.id,
                 categoryName: t.categoryId ? catName.get(t.categoryId) ?? "" : "",
                 description: t.description,
@@ -293,87 +438,77 @@ export function OperationsTab(): ReactNode {
         </button>
       </div>
 
-      {/* Лента */}
-      <div className="space-y-3">
-        {groups.length === 0 && <p className="py-8 text-center text-sm text-faint">Операций не найдено</p>}
-        {groups.map(([date, group]) => (
-          <div key={date}>
-            <div className="mb-1.5 flex items-center justify-between px-1">
-              <p className="text-xs font-semibold text-muted">{dayLabel(date)}</p>
-              <p className="text-xs text-faint">
-                {group.income > 0 && (
-                  <span className="text-emerald-600">+{formatMoney(group.income, baseCurrency)}</span>
-                )}
-                {group.income > 0 && group.expense > 0 && " · "}
-                {group.expense > 0 && <span className="text-red-500">−{formatMoney(group.expense, baseCurrency)}</span>}
-              </p>
-            </div>
-            <div className="space-y-2">
-              {group.items.map((t) => (
+      {/* Лента: виртуализация при > 300 строк */}
+      {useVirtual ? (
+        <div ref={listRef} className="max-h-[70dvh] overflow-y-auto pr-1">
+          <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+            {virtualizer.getVirtualItems().map((vRow) => {
+              const row = rows[vRow.index];
+              return (
                 <div
-                  key={t.id}
-                  className="flex cursor-pointer items-center gap-3 rounded-xl bg-surface p-3 shadow-sm active:bg-surface-2"
-                  onClick={() => {
-                    setTxEditing(t);
-                    setTxOpen(true);
+                  key={row.kind === "header" ? `h-${row.date}` : row.tx.id}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${vRow.start}px)`,
                   }}
                 >
-                  <div
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-                      t.type === "income"
-                        ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                        : t.type === "expense"
-                          ? "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
-                          : "bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300"
-                    }`}
-                  >
-                    {t.type === "income" ? "+" : t.type === "expense" ? "−" : "⇄"}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium text-main">
-                      {t.type === "transfer" ? `${t.accountName || "—"} → ${t.accountToName || "—"}` : t.categoryName || "—"}
-                    </p>
-                    <p className="truncate text-xs text-muted">
-                      {t.date}
-                      {t.description ? ` · ${t.description}` : ""}
-                    </p>
-                  </div>
-                  <div className="text-right">
-                    <p
-                      className={`text-sm font-semibold ${
-                        t.type === "income" ? "text-emerald-600" : t.type === "expense" ? "text-red-500" : "text-sky-600"
-                      }`}
-                    >
-                      {t.type === "income" ? "+" : t.type === "expense" ? "−" : ""}
-                      {formatMoney(t.amountMinor, t.currency)}
-                    </p>
-                  </div>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void (async () => {
-                        if (
-                          await confirmRequest({
-                            title: "Удалить операцию?",
-                            danger: true,
-                          })
-                        ) {
-                          await deleteTransaction(t.id);
-                          await load();
-                          toast("Операция удалена", "success");
-                        }
-                      })();
-                    }}
-                    className="ml-1 p-1 text-faint active:text-red-500"
-                  >
-                    🗑
-                  </button>
+                  {row.kind === "header" ? (
+                    <div className="flex items-center justify-between bg-bg px-1 py-1.5">
+                      <p className="text-xs font-semibold text-muted">{dayLabel(row.date)}</p>
+                      <p className="text-xs text-faint tabular-nums">
+                        {row.income > 0 && <span className="text-emerald-600">+{formatMoney(row.income, baseCurrency)}</span>}
+                        {row.income > 0 && row.expense > 0 && " · "}
+                        {row.expense > 0 && <span className="text-red-500">−{formatMoney(row.expense, baseCurrency)}</span>}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="mb-2">
+                      <SwipeRow
+                        onSwipeLeft={() => swipeDelete(row.tx)}
+                        onSwipeRight={() => swipeDuplicate(row.tx)}
+                      >
+                        {renderTx(row.tx)}
+                      </SwipeRow>
+                    </div>
+                  )}
                 </div>
-              ))}
-            </div>
+              );
+            })}
           </div>
-        ))}
-      </div>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {groups.length === 0 && <p className="py-8 text-center text-sm text-faint">Операций не найдено</p>}
+          {groups.map(([date, group]) => (
+            <div key={date}>
+              <div className="mb-1.5 flex items-center justify-between px-1">
+                <p className="text-xs font-semibold text-muted">{dayLabel(date)}</p>
+                <p className="text-xs text-faint tabular-nums">
+                  {group.income > 0 && (
+                    <span className="text-emerald-600">+{formatMoney(group.income, baseCurrency)}</span>
+                  )}
+                  {group.income > 0 && group.expense > 0 && " · "}
+                  {group.expense > 0 && <span className="text-red-500">−{formatMoney(group.expense, baseCurrency)}</span>}
+                </p>
+              </div>
+              <div className="space-y-2">
+                {group.items.map((t) => (
+                  <SwipeRow
+                    key={t.id}
+                    onSwipeLeft={() => swipeDelete(t)}
+                    onSwipeRight={() => swipeDuplicate(t)}
+                  >
+                    {renderTx(t)}
+                  </SwipeRow>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Шаблоны: быстрая операция */}
       {templateSheetOpen && (
@@ -392,6 +527,7 @@ export function OperationsTab(): ReactNode {
                     key={t.id}
                     onClick={() =>
                       void (async () => {
+                        const { saveTransaction } = await import("@/db/repo");
                         await saveTransaction({
                           type: t.type,
                           amountMinor: t.amountMinor,
@@ -427,6 +563,7 @@ export function OperationsTab(): ReactNode {
         </div>
       )}
 
+      <QuickInputSheet open={quickOpen} onClose={() => setQuickOpen(false)} onSaved={load} />
       <TransactionDialog
         open={txOpen}
         onClose={() => setTxOpen(false)}
@@ -439,9 +576,12 @@ export function OperationsTab(): ReactNode {
                 currency: txEditing.currency,
                 accountId: txEditing.accountId,
                 toAccountId: txEditing.toAccountId,
+                toAmountMinor: txEditing.toAmountMinor,
+                feeMinor: txEditing.feeMinor,
                 categoryId: txEditing.categoryId,
                 date: txEditing.date,
                 description: txEditing.description,
+                tagIds: txEditing.tagIds,
               }
             : null
         }
@@ -458,3 +598,7 @@ export function OperationsTab(): ReactNode {
   );
 }
 
+function getDb(): IDBDatabase {
+  if (!globalThis.__kaznacheiDb) throw new Error("БД не открыта");
+  return globalThis.__kaznacheiDb;
+}

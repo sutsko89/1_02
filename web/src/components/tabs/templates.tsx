@@ -84,56 +84,101 @@ export function TemplatesTab(): ReactNode {
             </p>
           )}
           {rules.map((r) => (
-            <div key={r.id} className="flex items-center gap-3 rounded-xl bg-surface p-3 shadow-sm">
-              <div
-                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-                  r.type === "income"
-                    ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                    : "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
-                }`}
-              >
-                {r.type === "income" ? "+" : "−"}
+            <div key={r.id} className="rounded-xl bg-surface p-3 shadow-sm">
+              <div className="flex items-center gap-3">
+                <div
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                    r.type === "income"
+                      ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                      : "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                  }`}
+                >
+                  {r.type === "income" ? "+" : "−"}
+                </div>
+                <div
+                  className="min-w-0 flex-1 cursor-pointer"
+                  onClick={() => {
+                    setRecurringEditing(r);
+                    setRecurringOpen(true);
+                  }}
+                >
+                  <p className="truncate text-sm font-medium text-main">
+                    {r.description || (r.categoryId ? categoryNames.get(r.categoryId) ?? "—" : "—")}
+                  </p>
+                  <p className="truncate text-xs text-muted">
+                    {FREQUENCY_LABELS[r.frequency] ?? r.frequency}
+                    {(r.interval ?? 1) > 1 ? ` ×${r.interval}` : ""} · след.: {r.startDate}
+                    {r.isPaused ? " · пауза" : ""}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className={`text-sm font-semibold ${r.type === "income" ? "text-emerald-600" : "text-red-500"}`}>
+                    {formatMoney(r.amountMinor, r.currency)}
+                  </p>
+                </div>
+                <button
+                  onClick={() =>
+                    void (async () => {
+                      if (
+                        await confirmRequest({
+                          title: `Удалить повтор «${r.description || "без описания"}»?`,
+                          message: "Новые операции по этому графику создаваться не будут.",
+                          danger: true,
+                        })
+                      ) {
+                        await deleteRecurringRule(r.id);
+                        await load();
+                        toast("Повтор удалён", "success");
+                      }
+                    })()
+                  }
+                  className="ml-1 p-1 text-faint active:text-red-500"
+                >
+                  🗑
+                </button>
               </div>
-              <div
-                className="min-w-0 flex-1 cursor-pointer"
-                onClick={() => {
-                  setRecurringEditing(r);
-                  setRecurringOpen(true);
-                }}
-              >
-                <p className="truncate text-sm font-medium text-main">
-                  {r.description || (r.categoryId ? categoryNames.get(r.categoryId) ?? "—" : "—")}
-                </p>
-                <p className="truncate text-xs text-muted">
-                  {FREQUENCY_LABELS[r.frequency] ?? r.frequency} · след.: {r.startDate}
-                  {r.isPaused ? " · пауза" : ""}
-                </p>
-              </div>
-              <div className="text-right">
-                <p className={`text-sm font-semibold ${r.type === "income" ? "text-emerald-600" : "text-red-500"}`}>
-                  {formatMoney(r.amountMinor, r.currency)}
-                </p>
-              </div>
-              <button
-                onClick={() =>
-                  void (async () => {
-                    if (
-                      await confirmRequest({
-                        title: `Удалить повтор «${r.description || "без описания"}»?`,
-                        message: "Новые операции по этому графику создаваться не будут.",
-                        danger: true,
-                      })
-                    ) {
-                      await deleteRecurringRule(r.id);
+              {/* T1.4.3: Пауза/Возобновить · Пропустить ближайший · Применить сейчас */}
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                <button
+                  onClick={() =>
+                    void (async () => {
+                      const { saveRecurringRule } = await import("@/db/repo");
+                      await saveRecurringRule({ id: r.id, isPaused: !r.isPaused });
                       await load();
-                      toast("Повтор удалён", "success");
-                    }
-                  })()
-                }
-                className="ml-1 p-1 text-faint active:text-red-500"
-              >
-                🗑
-              </button>
+                      toast(r.isPaused ? "Возобновлено" : "На паузе", "success");
+                    })()
+                  }
+                  className="rounded-lg bg-surface-2 px-2.5 py-1.5 text-xs font-medium text-main active:bg-surface-3"
+                >
+                  {r.isPaused ? "▶ Возобновить" : "⏸ Пауза"}
+                </button>
+                <button
+                  onClick={() =>
+                    void (async () => {
+                      const { skipNextRecurring } = await import("@/db/repo");
+                      const date = await skipNextRecurring(r.id, new Date().toISOString().slice(0, 10));
+                      await load();
+                      toast(date ? `Ближайший платёж ${date} пропущен` : "Нет будущих платежей", date ? "success" : "info");
+                    })()
+                  }
+                  className="rounded-lg bg-surface-2 px-2.5 py-1.5 text-xs font-medium text-main active:bg-surface-3"
+                >
+                  ⤼ Пропустить
+                </button>
+                <button
+                  onClick={() =>
+                    void (async () => {
+                      const { applyRecurringNow } = await import("@/db/repo");
+                      const tx = await applyRecurringNow(r.id, new Date().toISOString().slice(0, 10));
+                      await load();
+                      toast(tx ? `Создано на ${tx.date}` : "Нет будущих платежей", tx ? "success" : "info");
+                    })()
+                  }
+                  className="rounded-lg bg-surface-2 px-2.5 py-1.5 text-xs font-medium text-main active:bg-surface-3"
+                >
+                  ⚡ Применить сейчас
+                </button>
+              </div>
             </div>
           ))}
         </div>

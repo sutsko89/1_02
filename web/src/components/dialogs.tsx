@@ -1,35 +1,37 @@
 "use client";
 
 /**
- * Диалоги v1.4.0: операция/шаблон, счёт, категория (с месячным лимитом →
- * Budget v2), повторяющаяся операция (RecurringRule v2).
+ * Диалоги v1.5: операция/шаблон (переводы с комиссией + теги, T1.1/T1.2),
+ * счёт, категория (иконка/цвет из lucide-палитры T1.2 + лимит с rollover T1.5),
+ * повторяющаяся операция (T1.4: yearly, interval, daysOfWeek, конец месяца).
  */
 import { ReactNode, useEffect, useState } from "react";
 import { Select } from "./ui";
 import { confirmRequest } from "./feedback";
-import { ACCOUNT_ICONS, FREQUENCY_LABELS, validateAccountName, validateCategoryName, validateCurrency, validateDate, todayIso } from "@/domain/format";
+import { FREQUENCY_LABELS, validateAccountName, validateCategoryName, validateCurrency, validateDate, todayIso, ACCOUNT_ICONS } from "@/domain/format";
+import { CATEGORY_COLORS, CATEGORY_ICONS, categoryIcon } from "@/domain/category-visuals";
+import { pickRate } from "@/domain/rates";
+import { evaluateExpression } from "@/domain/calc";
+import { CURRENCIES, toMinor, fromMinor } from "@/domain/money";
 import { isoWeekday } from "@/domain/recurrence";
-import { CURRENCIES, currencySymbol, toMinor, fromMinor } from "@/domain/money";
-import {
-  Account,
-  Category,
-  RecurringRule,
-  Template,
-} from "@/db/schema";
+import { Account, Category, RecurringRule, Tag, Template } from "@/db/schema";
 import {
   TxInput,
   budgetsForMonth,
   deleteTemplate,
   listAccounts,
   listCategories,
+  listTags,
   listTemplates,
   saveAccount,
   saveCategory,
   saveRecurringRule,
+  saveTag,
   saveTemplate,
   saveTransaction,
   upsertBudget,
 } from "@/db/repo";
+import { getAll, STORE } from "@/db/db";
 
 const INPUT_CLS =
   "w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none";
@@ -41,6 +43,18 @@ function currencyOptions(current: string) {
     ...CURRENCIES.map((c) => ({ value: c.code, label: `${c.code} · ${c.symbol}`, hint: c.label })),
     ...(current && !known ? [{ value: current, label: current }] : []),
   ];
+}
+
+/** Курс из сохранённых ExchangeRate (manual > auto, прямая/обратная пара). */
+async function lookupRate(from: string, to: string): Promise<number> {
+  if (from === to) return 1;
+  const rates = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getStoreDb(), STORE.exchangeRates);
+  return pickRate(rates, from, to) ?? 1;
+}
+
+function getStoreDb(): IDBDatabase {
+  if (!globalThis.__kaznacheiDb) throw new Error("БД не открыта");
+  return globalThis.__kaznacheiDb;
 }
 
 // ---------------------------------------------------------------------------
@@ -71,11 +85,21 @@ export function TransactionDialog({
   const [accountId, setAccountId] = useState<string>("");
   const [accountToId, setAccountToId] = useState<string>("");
   const [amount, setAmount] = useState("");
+  const [toAmount, setToAmount] = useState("");
+  const [fee, setFee] = useState("");
   const [currency, setCurrency] = useState("RUB");
   const [date, setDate] = useState(todayIso());
   const [description, setDescription] = useState("");
+  const [tags, setTags] = useState<Tag[]>([]);
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [newTagName, setNewTagName] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+
+  const accById = new Map(accounts.map((a) => [a.id, a]));
+  const fromAcc = accById.get(accountId);
+  const toAcc = accById.get(accountToId);
+  const crossCurrency = type === "transfer" && fromAcc && toAcc && fromAcc.currency !== toAcc.currency;
 
   useEffect(() => {
     if (!open) return;
@@ -88,24 +112,31 @@ export function TransactionDialog({
         );
       })
       .catch(() => setAccounts([]));
+    listTags().then(setTags).catch(() => setTags([]));
     if (transaction) {
       setType(transaction.type);
       setCategoryId(transaction.categoryId ?? null);
       setAccountId(transaction.accountId ?? defaultAccountId ?? "");
       setAccountToId(transaction.toAccountId ?? "");
       setAmount(fromMinor(transaction.amountMinor).toString());
+      setToAmount(transaction.toAmountMinor != null ? fromMinor(transaction.toAmountMinor).toString() : "");
+      setFee(transaction.feeMinor ? fromMinor(transaction.feeMinor).toString() : "");
       setCurrency(transaction.currency || "RUB");
       setDate(transaction.date || todayIso());
       setDescription(transaction.description ?? "");
+      setSelectedTagIds(transaction.tagIds ?? []);
     } else {
       setType("expense");
       setCategoryId(null);
       setAccountId(defaultAccountId ?? "");
       setAccountToId("");
       setAmount("");
+      setToAmount("");
+      setFee("");
       setCurrency("RUB");
       setDate(todayIso());
       setDescription("");
+      setSelectedTagIds([]);
     }
   }, [open, transaction, defaultAccountId]);
 
@@ -118,6 +149,30 @@ export function TransactionDialog({
       })
       .catch(() => setCategories([]));
   }, [open, type]);
+
+  // Авторасчёт суммы зачисления по курсу при смене валют/суммы (T1.1.1).
+  useEffect(() => {
+    if (!open || type !== "transfer" || !crossCurrency || !fromAcc || !toAcc) return;
+    let cancelled = false;
+    void (async () => {
+      const rate = await lookupRate(fromAcc.currency, toAcc.currency);
+      if (cancelled) return;
+      let amountMinor = 0;
+      try {
+        amountMinor = toMinor(amount);
+      } catch {
+        amountMinor = 0;
+      }
+      setToAmount((prev) => {
+        // Не затираем ручную правку, если поле уже заполнено и сумма не менялась.
+        return amountMinor > 0 ? fromMinor(Math.round(amountMinor * rate)).toString() : "";
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, type, crossCurrency, accountId, accountToId, amount]);
 
   if (!open) return null;
 
@@ -133,19 +188,64 @@ export function TransactionDialog({
         ? "Новый перевод"
         : "Новая операция";
 
+  function addNewTag(): void {
+    const name = newTagName.trim().replace(/^#+/, "");
+    if (!name) return;
+    void (async () => {
+      try {
+        const tag = await saveTag({ name });
+        setTags((prev) => [...prev.filter((t) => t.id !== tag.id), tag].sort((a, b) => a.name.localeCompare(b.name)));
+        setSelectedTagIds((prev) => [...new Set([...prev, tag.id])]);
+        setNewTagName("");
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Не удалось создать тег");
+      }
+    })();
+  }
+
   async function onSave(): Promise<void> {
     setError("");
+    // Сумма: поддерживаем выражения калькулятора (125+89*2) — T1.3.
     let amountMinor: number;
-    try {
-      amountMinor = toMinor(amount);
-    } catch {
-      amountMinor = 0;
+    const calc = evaluateExpression(amount);
+    if (calc.ok && calc.value != null) {
+      amountMinor = toMinor(String(calc.value));
+    } else {
+      try {
+        amountMinor = toMinor(amount);
+      } catch {
+        amountMinor = 0;
+      }
     }
     if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
-      setError("Сумма должна быть положительным числом");
+      setError(calc.ok ? "Сумма должна быть положительным числом" : calc.error || "Сумма должна быть положительным числом");
       return;
     }
+    let feeMinor = 0;
+    let toAmountMinor: number | null = null;
     if (type === "transfer") {
+      try {
+        feeMinor = fee ? toMinor(fee) : 0;
+      } catch {
+        setError("Комиссия должна быть числом");
+        return;
+      }
+      if (feeMinor < 0) {
+        setError("Комиссия не может быть отрицательной");
+        return;
+      }
+      if (crossCurrency && toAmount) {
+        try {
+          toAmountMinor = toMinor(toAmount);
+        } catch {
+          setError("Сумма зачисления должна быть числом");
+          return;
+        }
+        if (toAmountMinor <= 0) {
+          setError("Сумма зачисления должна быть положительной");
+          return;
+        }
+      }
       if (!accountId || !accountToId) {
         setError("Выберите счёт списания и счёт зачисления");
         return;
@@ -196,9 +296,12 @@ export function TransactionDialog({
             currency: currency.toUpperCase(),
             accountId,
             toAccountId: type === "transfer" ? accountToId : null,
+            toAmountMinor: type === "transfer" ? toAmountMinor : null,
+            feeMinor: type === "transfer" ? feeMinor : 0,
             categoryId: type === "transfer" ? null : categoryId,
             date: effectiveDate,
             description: description.trim(),
+            tagIds: selectedTagIds,
           },
           transaction?.id,
         );
@@ -212,10 +315,13 @@ export function TransactionDialog({
     }
   }
 
+  const tagToggle = (id: string): void =>
+    setSelectedTagIds((prev) => (prev.includes(id) ? prev.filter((t) => t !== id) : [...prev, id]));
+
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center" onClick={onClose}>
       <div
-        className="safe-bottom w-full max-w-md rounded-t-2xl bg-surface p-5 sm:rounded-2xl"
+        className="safe-bottom max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-2xl bg-surface p-5 sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
@@ -287,33 +393,120 @@ export function TransactionDialog({
               </div>
             )}
           </div>
-          <div>
-            <label className={LABEL_CLS}>Сумма</label>
-            <input
-              type="text"
-              inputMode="decimal"
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-              placeholder="0.00"
-              className={INPUT_CLS}
-            />
-          </div>
           <div className="flex gap-2">
             <div className="flex-1">
-              <label className={LABEL_CLS}>Валюта</label>
-              <Select
-                value={CURRENCIES.some((c) => c.code === currency) ? currency : currency || ""}
-                onChange={(v) => v !== "" && setCurrency(v)}
-                options={currencyOptions(currency)}
+              <label className={LABEL_CLS}>Сумма{crossCurrency && " списания"}</label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                placeholder="0.00"
+                className={INPUT_CLS}
               />
             </div>
-            {!isTemplateMode && (
+            {crossCurrency && (
               <div className="flex-1">
-                <label className={LABEL_CLS}>Дата</label>
-                <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={INPUT_CLS} />
+                <label className={LABEL_CLS}>Сумма зачисления ({toAcc?.currency})</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={toAmount}
+                  onChange={(e) => setToAmount(e.target.value)}
+                  placeholder="авто по курсу"
+                  className={INPUT_CLS}
+                />
               </div>
             )}
           </div>
+          {type === "transfer" && (
+            <div className="flex gap-2">
+              <div className="flex-1">
+                <label className={LABEL_CLS}>Комиссия (в валюте списания)</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={fee}
+                  onChange={(e) => setFee(e.target.value)}
+                  placeholder="0"
+                  className={INPUT_CLS}
+                />
+              </div>
+              <div className="flex-1">
+                <label className={LABEL_CLS}>Валюта списания</label>
+                <Select
+                  value={CURRENCIES.some((c) => c.code === currency) ? currency : currency || ""}
+                  onChange={(v) => v !== "" && setCurrency(v)}
+                  options={currencyOptions(currency)}
+                />
+              </div>
+            </div>
+          )}
+          {type !== "transfer" && (
+            <div className="flex gap-2">
+              <div className="flex-1">
+                <label className={LABEL_CLS}>Валюта</label>
+                <Select
+                  value={CURRENCIES.some((c) => c.code === currency) ? currency : currency || ""}
+                  onChange={(v) => v !== "" && setCurrency(v)}
+                  options={currencyOptions(currency)}
+                />
+              </div>
+              {!isTemplateMode && (
+                <div className="flex-1">
+                  <label className={LABEL_CLS}>Дата</label>
+                  <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={INPUT_CLS} />
+                </div>
+              )}
+            </div>
+          )}
+          {/* Теги (T1.2.4): чипы с мультивыбором + создание на лету */}
+          {type !== "transfer" || !isTemplateMode ? (
+            <div>
+              <label className={LABEL_CLS}>Теги</label>
+              <div className="flex flex-wrap gap-1.5">
+                {tags.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => tagToggle(t.id)}
+                    className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                      selectedTagIds.includes(t.id)
+                        ? "bg-emerald-600 text-white"
+                        : "bg-surface-2 text-muted active:bg-surface-3"
+                    }`}
+                    style={selectedTagIds.includes(t.id) ? { backgroundColor: t.color } : undefined}
+                  >
+                    #{t.name}
+                  </button>
+                ))}
+                {tags.length === 0 && <span className="text-xs text-faint">Теги ещё не созданы</span>}
+              </div>
+              <div className="mt-2 flex gap-2">
+                <input
+                  type="text"
+                  value={newTagName}
+                  onChange={(e) => setNewTagName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addNewTag();
+                    }
+                  }}
+                  placeholder="Новый тег"
+                  maxLength={32}
+                  className="flex-1 rounded-lg border border-line-strong bg-surface px-3 py-1.5 text-sm text-main focus:border-emerald-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={addNewTag}
+                  className="rounded-lg bg-surface-2 px-3 py-1.5 text-sm font-medium text-main active:bg-surface-3"
+                >
+                  + Тег
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div>
             <label className={LABEL_CLS}>Комментарий</label>
             <input
@@ -343,6 +536,82 @@ export function TransactionDialog({
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Пикеры иконки/цвета категории (T1.2.1)
+// ---------------------------------------------------------------------------
+
+export function IconColorPicker({
+  icon,
+  color,
+  onChange,
+}: {
+  icon: string;
+  color: string;
+  onChange: (icon: string, color: string) => void;
+}): ReactNode {
+  const [tab, setTab] = useState<"icon" | "color" | null>(null);
+  return (
+    <div>
+      <label className={LABEL_CLS}>Иконка и цвет</label>
+      <div className="flex items-center gap-3">
+        <div
+          className="flex h-11 w-11 items-center justify-center rounded-xl"
+          style={{ backgroundColor: `${color}22`, color }}
+        >
+          {(() => {
+            const Icon = categoryIcon(icon);
+            return Icon ? <Icon size={22} /> : <span className="text-sm">?</span>;
+          })()}
+        </div>
+        <button
+          type="button"
+          onClick={() => setTab(tab === "icon" ? null : "icon")}
+          className="rounded-lg bg-surface-2 px-3 py-2 text-xs font-medium text-main active:bg-surface-3"
+        >
+          Иконка
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab(tab === "color" ? null : "color")}
+          className="rounded-lg bg-surface-2 px-3 py-2 text-xs font-medium text-main active:bg-surface-3"
+        >
+          Цвет
+        </button>
+      </div>
+      {tab === "icon" && (
+        <div className="mt-2 grid max-h-44 grid-cols-6 gap-1.5 overflow-y-auto rounded-xl bg-surface-2 p-2">
+          {CATEGORY_ICONS.map(({ key, icon: Icon }) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => onChange(key, color)}
+              className={`flex h-10 items-center justify-center rounded-lg transition ${
+                icon === key ? "bg-emerald-600 text-white" : "bg-surface text-muted active:bg-surface-3"
+              }`}
+            >
+              <Icon size={18} />
+            </button>
+          ))}
+        </div>
+      )}
+      {tab === "color" && (
+        <div className="mt-2 grid grid-cols-8 gap-1.5 rounded-xl bg-surface-2 p-2">
+          {CATEGORY_COLORS.map((c) => (
+            <button
+              key={c}
+              type="button"
+              onClick={() => onChange(icon, c)}
+              className={`h-8 rounded-lg transition ${color === c ? "ring-2 ring-emerald-500 ring-offset-1" : ""}`}
+              style={{ backgroundColor: c }}
+              aria-label={c}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -515,7 +784,7 @@ export function AccountDialog({
 }
 
 // ---------------------------------------------------------------------------
-// Категория (+ месячный лимит → Budget v2)
+// Категория (+ месячный лимит → Budget v2, rollover T1.5)
 // ---------------------------------------------------------------------------
 
 export function CategoryDialog({
@@ -533,7 +802,10 @@ export function CategoryDialog({
 }): ReactNode {
   const [name, setName] = useState("");
   const [type, setType] = useState<"expense" | "income">("expense");
+  const [icon, setIcon] = useState("Other");
+  const [color, setColor] = useState(CATEGORY_COLORS[0]);
   const [limit, setLimit] = useState("");
+  const [rollover, setRollover] = useState(false);
   const [isActive, setIsActive] = useState(true);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -544,17 +816,23 @@ export function CategoryDialog({
     if (category) {
       setName(category.name);
       setType(category.type === "income" ? "income" : "expense");
+      setIcon(category.icon || "Other");
+      setColor(category.color || CATEGORY_COLORS[0]);
       budgetsForMonth(monthKey)
         .then((budgets) => {
           const b = budgets.find((x) => x.categoryId === category.id);
           setLimit(b ? fromMinor(b.amountMinor).toString() : "");
+          setRollover(b?.rolloverEnabled ?? false);
         })
         .catch(() => setLimit(""));
       setIsActive(!category.isArchived);
     } else {
       setName("");
       setType("expense");
+      setIcon("Other");
+      setColor(CATEGORY_COLORS[0]);
       setLimit("");
+      setRollover(false);
       setIsActive(true);
     }
   }, [open, category, monthKey]);
@@ -593,9 +871,11 @@ export function CategoryDialog({
         id: category?.id,
         name: name.trim(),
         type,
+        icon,
+        color,
         isArchived: !isActive,
       });
-      await upsertBudget(saved.id, monthKey, limitMinor);
+      await upsertBudget(saved.id, monthKey, limitMinor, { rolloverEnabled: rollover });
       onSaved();
       onClose();
     } catch (e) {
@@ -608,7 +888,7 @@ export function CategoryDialog({
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center" onClick={onClose}>
       <div
-        className="safe-bottom w-full max-w-md rounded-t-2xl bg-surface p-5 sm:rounded-2xl"
+        className="safe-bottom max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-2xl bg-surface p-5 sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
@@ -645,6 +925,14 @@ export function CategoryDialog({
               Доход
             </button>
           </div>
+          <IconColorPicker
+            icon={icon}
+            color={color}
+            onChange={(i, c) => {
+              setIcon(i);
+              setColor(c);
+            }}
+          />
           <div>
             <label className={LABEL_CLS}>Месячный лимит (0 = без лимита)</label>
             <input
@@ -655,6 +943,17 @@ export function CategoryDialog({
               placeholder="0"
               className={INPUT_CLS}
             />
+            {type === "expense" && (
+              <label className="mt-2 flex items-center gap-2 text-sm text-main">
+                <input
+                  type="checkbox"
+                  checked={rollover}
+                  onChange={(e) => setRollover(e.target.checked)}
+                  className="h-4 w-4 rounded border-line-strong"
+                />
+                <span>Переносить остаток/перерасход на следующий период</span>
+              </label>
+            )}
           </div>
           <label className="flex items-center gap-2 text-sm">
             <input
@@ -688,8 +987,10 @@ export function CategoryDialog({
 }
 
 // ---------------------------------------------------------------------------
-// Повторяющаяся операция
+// Повторяющаяся операция (T1.4: yearly, interval, дни недели, конец месяца)
 // ---------------------------------------------------------------------------
+
+const WEEKDAY_LABELS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
 export function RecurringDialog({
   open,
@@ -709,7 +1010,10 @@ export function RecurringDialog({
   const [accountId, setAccountId] = useState("");
   const [amount, setAmount] = useState("");
   const [currency, setCurrency] = useState("RUB");
-  const [frequency, setFrequency] = useState<"daily" | "weekly" | "monthly">("monthly");
+  const [frequency, setFrequency] = useState<"daily" | "weekly" | "monthly" | "yearly">("monthly");
+  const [interval, setIntervalValue] = useState("1");
+  const [daysOfWeek, setDaysOfWeek] = useState<number[]>([]);
+  const [dayOfMonth, setDayOfMonth] = useState("1");
   const [nextDate, setNextDate] = useState(todayIso());
   const [description, setDescription] = useState("");
   const [isActive, setIsActive] = useState(true);
@@ -722,9 +1026,7 @@ export function RecurringDialog({
     listAccounts()
       .then((items) => {
         setAccounts(items);
-        setAccountId(
-          (prev) => prev || (recurring ? recurring.accountId : "") || items[0]?.id || "",
-        );
+        setAccountId((prev) => prev || (recurring ? recurring.accountId : "") || items[0]?.id || "");
       })
       .catch(() => setAccounts([]));
     if (recurring) {
@@ -733,9 +1035,10 @@ export function RecurringDialog({
       setAccountId(recurring.accountId);
       setAmount(fromMinor(recurring.amountMinor).toString());
       setCurrency(recurring.currency || "RUB");
-      setFrequency(
-        recurring.frequency === "daily" || recurring.frequency === "weekly" ? recurring.frequency : "monthly",
-      );
+      setFrequency(recurring.frequency);
+      setIntervalValue(String(recurring.interval || 1));
+      setDaysOfWeek(recurring.daysOfWeek ?? []);
+      setDayOfMonth(recurring.dayOfMonth != null ? String(recurring.dayOfMonth) : "1");
       setNextDate(recurring.startDate);
       setDescription(recurring.description);
       setIsActive(!recurring.isPaused);
@@ -746,6 +1049,9 @@ export function RecurringDialog({
       setAmount("");
       setCurrency("RUB");
       setFrequency("monthly");
+      setIntervalValue("1");
+      setDaysOfWeek([]);
+      setDayOfMonth("1");
       setNextDate(todayIso());
       setDescription("");
       setIsActive(true);
@@ -794,6 +1100,15 @@ export function RecurringDialog({
       setError("Выберите счёт");
       return;
     }
+    const intervalNum = Math.max(1, Math.min(52, Number(interval) || 1));
+    let days: number[] | null = null;
+    let dom: number | null = null;
+    if (frequency === "weekly") {
+      days = daysOfWeek.length > 0 ? [...daysOfWeek].sort((a, b) => a - b) : [isoWeekday(nextDate)];
+    } else if (frequency === "monthly") {
+      const parsed = Number(dayOfMonth);
+      dom = parsed === -1 ? -1 : Math.min(Math.max(parsed, 1), 28);
+    }
     setSaving(true);
     try {
       await saveRecurringRule({
@@ -806,9 +1121,9 @@ export function RecurringDialog({
         categoryId,
         description: description.trim(),
         frequency,
-        interval: 1,
-        daysOfWeek: frequency === "weekly" ? [isoWeekday(nextDate)] : null,
-        dayOfMonth: frequency === "monthly" ? Number(nextDate.slice(8, 10)) : null,
+        interval: intervalNum,
+        daysOfWeek: days,
+        dayOfMonth: dom,
         startDate: nextDate,
         isPaused: !isActive,
         // повторное сохранение не сбрасывает историю применения
@@ -903,17 +1218,72 @@ export function RecurringDialog({
               <label className={LABEL_CLS}>Периодичность</label>
               <Select
                 value={frequency}
-                onChange={(v) => setFrequency(v as "daily" | "weekly" | "monthly")}
-                options={(["daily", "weekly", "monthly"] as const).map((f) => ({
+                onChange={(v) => setFrequency(v as "daily" | "weekly" | "monthly" | "yearly")}
+                options={(["daily", "weekly", "monthly", "yearly"] as const).map((f) => ({
                   value: f,
                   label: FREQUENCY_LABELS[f],
                 }))}
               />
             </div>
             <div className="flex-1">
-              <label className={LABEL_CLS}>Следующая дата</label>
-              <input type="date" value={nextDate} onChange={(e) => setNextDate(e.target.value)} className={INPUT_CLS} />
+              <label className={LABEL_CLS}>Каждые N (интервал)</label>
+              <input
+                type="number"
+                min={1}
+                max={52}
+                value={interval}
+                onChange={(e) => setIntervalValue(e.target.value)}
+                className={INPUT_CLS}
+              />
             </div>
+          </div>
+          {frequency === "weekly" && (
+            <div>
+              <label className={LABEL_CLS}>Дни недели (1=Пн … 7=Вс)</label>
+              <div className="flex gap-1.5">
+                {WEEKDAY_LABELS.map((label, i) => {
+                  const day = i + 1;
+                  const on = daysOfWeek.includes(day);
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      onClick={() =>
+                        setDaysOfWeek((prev) => (on ? prev.filter((d) => d !== day) : [...prev, day].sort((a, b) => a - b)))
+                      }
+                      className={`flex-1 rounded-lg py-2 text-xs font-medium ${
+                        on ? "bg-emerald-600 text-white" : "bg-surface-2 text-muted"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {frequency === "monthly" && (
+            <div>
+              <label className={LABEL_CLS}>День месяца (−1 = последний день)</label>
+              <Select
+                value={dayOfMonth}
+                onChange={(v) => setDayOfMonth(v)}
+                options={[
+                  { value: "-1", label: "Последний день месяца" },
+                  ...Array.from({ length: 28 }, (_, i) => ({ value: String(i + 1), label: `${i + 1}-е число` })),
+                ]}
+              />
+              <p className="mt-1 text-xs text-faint">31-е число клампится к длине месяца (28/29/30)</p>
+            </div>
+          )}
+          {frequency === "yearly" && (
+            <p className="text-xs text-faint">
+              Ежегодно: месяц и день берутся из «Следующей даты» (29 февраля → 28 февраля в невисокосный год).
+            </p>
+          )}
+          <div>
+            <label className={LABEL_CLS}>Следующая дата</label>
+            <input type="date" value={nextDate} onChange={(e) => setNextDate(e.target.value)} className={INPUT_CLS} />
           </div>
           <div>
             <label className={LABEL_CLS}>Комментарий</label>
@@ -936,7 +1306,8 @@ export function RecurringDialog({
             <span>Активно (создавать операции автоматически)</span>
           </label>
           <p className="text-xs text-faint">
-            При каждом запуске приложения создаются все пропущенные операции до сегодняшнего дня.
+            При каждом запуске создаются все пропущенные операции до сегодняшнего дня. При &gt; 100 накопленных —
+            приложение запросит подтверждение.
           </p>
           {error && <p className="text-sm font-medium text-red-600">{error}</p>}
           <div className="flex gap-2 pt-2">
