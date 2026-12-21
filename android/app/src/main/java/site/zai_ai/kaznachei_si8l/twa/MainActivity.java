@@ -7,11 +7,17 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Pair;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -56,7 +62,23 @@ public class MainActivity extends Activity {
         bridge = new KaznacheiBridge(this);
 
         webView = new WebView(this);
-        setContentView(webView);
+        ViewGroup root = new FrameLayout(this);
+        root.addView(webView, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+
+        // Android 15 edge-to-edge (targetSdk 35): система принудительно рисует окно
+        // под статус-баром и жестовой полосой. env(safe-area-inset-*) в WebView
+        // поддерживается не на всех версиях, поэтому insets применяются нативно
+        // как padding WebView — контент не заезжает под системные панели.
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, windowInsets) -> {
+            Insets bars = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+            int bottom = Math.max(bars.bottom, ime.bottom);
+            webView.setPadding(bars.left, bars.top, bars.right, bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -218,7 +240,8 @@ public class MainActivity extends Activity {
 
     static String guessMime(String path) {
         String lower = path.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".html") || lower.endsWith(".txt")) return "text/html";
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+        if (lower.endsWith(".txt")) return "text/plain"; // RSC-файлы и текст — не HTML
         if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
         if (lower.endsWith(".css")) return "text/css";
         if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) return "application/json";

@@ -41,6 +41,8 @@ public class KaznacheiBridge {
     public static final String ALLOWED_UPDATE_PREFIX =
             "https://github.com/sutsko89/1_02/releases/download/";
     private static final long MAX_SAVE_BYTES = 50L * 1024 * 1024; // T0.4.5: ≤ 50 МБ
+    /** Верхняя граница длины base64-строки для 50 МБ: (размер/3 + 1) * 4 + запас на padding. */
+    private static final long MAX_SAVE_BASE64_CHARS = (MAX_SAVE_BYTES / 3 + 1) * 4 + 4;
     private static final Pattern SAFE_FILENAME = Pattern.compile("[^A-Za-z0-9._\\- ]");
     private static final Pattern HEX_64 = Pattern.compile("^[0-9a-fA-F]{64}$");
     private static final Pattern SEMVER = Pattern.compile("^\\d+(\\.\\d+){0,3}$");
@@ -89,11 +91,14 @@ public class KaznacheiBridge {
             return "Некорректная контрольная сумма обновления";
         }
         // Разрешение уведомлений (API 33+) — запрос в момент запуска обновления (T0.2).
+        // @JavascriptInterface вызывается в фоновом потоке (JavaBridge):
+        // requestPermissions обязан выполняться на UI-потоке.
         if (Build.VERSION.SDK_INT >= 33
                 && ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
-            activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                    REQUEST_WRITE_STORAGE + 1);
+            activity.runOnUiThread(() ->
+                    activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            REQUEST_WRITE_STORAGE + 1));
         }
 
         try {
@@ -135,9 +140,16 @@ public class KaznacheiBridge {
     public void saveFile(String filename, String contentBase64, String mimeType) {
         final String safeName = sanitizeFilename(filename);
         final String mime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
+        // T0.4.5: проверка размера ДО декодирования — гигантская base64-строка
+        // способна вызвать OutOfMemoryError внутри Base64.decode раньше проверки
+        // байтового размера.
+        if (contentBase64 == null || contentBase64.length() > MAX_SAVE_BASE64_CHARS) {
+            toast("Не удалось сохранить: файл больше 50 МБ");
+            return;
+        }
         final byte[] bytes;
         try {
-            bytes = Base64.decode(contentBase64 == null ? "" : contentBase64, Base64.DEFAULT);
+            bytes = Base64.decode(contentBase64, Base64.DEFAULT);
         } catch (IllegalArgumentException e) {
             toast("Не удалось сохранить: некорректные данные");
             return;
@@ -158,9 +170,11 @@ public class KaznacheiBridge {
             saveLegacy(safeName, bytes);
         } else {
             // API 24–28: запрашиваем разрешение и завершаем запись после ответа.
+            // Фоновый поток JavaBridge — requestPermissions только через UI-поток.
             pendingSave = new PendingSave(safeName, bytes);
-            activity.requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
-                    REQUEST_WRITE_STORAGE);
+            activity.runOnUiThread(() ->
+                    activity.requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                            REQUEST_WRITE_STORAGE));
         }
     }
 
@@ -253,19 +267,38 @@ public class KaznacheiBridge {
         return BuildConfig.VERSION_NAME;
     }
 
-    /** T0.3.3: удаление старых скачанных APK из updates/ (files-path). */
+    /** T0.3.3: удаление старых скачанных APK: staging external/Download/updates и files/updates. */
     static void cleanupUpdatesDir(Context context) {
-        File dir = updatesDir(context);
-        File[] files = dir.listFiles();
-        if (files == null) return;
-        for (File f : files) {
-            //noinspection ResultOfMethodCallIgnored
-            f.delete();
+        for (File dir : new File[]{updatesDir(context), stagingUpdatesDir(context)}) {
+            File[] files = dir.listFiles();
+            if (files == null) continue;
+            for (File f : files) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
         }
     }
 
     static File updatesDir(Context context) {
         File dir = new File(context.getFilesDir(), UPDATES_DIR);
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    /**
+     * Каталог загрузки DownloadManager: {@code <external-files>/Download/updates/} —
+     * путь обязан совпадать с setDestinationInExternalFilesDir(...) в installUpdate
+     * (раньше receiver искал файл в <external-files>/updates/ и спасал только
+     * fallback на COLUMN_LOCAL_URI).
+     */
+    static File stagingUpdatesDir(Context context) {
+        File externalFiles = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        File dir = externalFiles == null
+                ? new File(new File(context.getFilesDir(), Environment.DIRECTORY_DOWNLOADS), UPDATES_DIR)
+                : new File(externalFiles, UPDATES_DIR);
         if (!dir.exists()) {
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();

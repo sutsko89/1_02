@@ -8,6 +8,7 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -41,10 +42,17 @@ public class UpdateCompleteReceiver extends BroadcastReceiver {
         if (downloadId == -1L || pendingId == -1L || downloadId != pendingId) {
             return; // чужой или поддельный broadcast — игнорируем
         }
-        prefs.edit().remove(KaznacheiBridge.KEY_PENDING_ID).apply(); // сброс сразу (T0.2.4)
-
         String expectedSha = prefs.getString(KaznacheiBridge.KEY_PENDING_SHA, "");
         String version = prefs.getString(KaznacheiBridge.KEY_PENDING_VERSION, "");
+        // T0.2.4: сброс СРАЗУ после первой проверки — все pending-ключи разом,
+        // чтобы после завершения/сбоя обновления в SharedPreferences не оставалось
+        // хвостов (раньше чистился только KEY_PENDING_ID).
+        prefs.edit()
+                .remove(KaznacheiBridge.KEY_PENDING_ID)
+                .remove(KaznacheiBridge.KEY_PENDING_SHA)
+                .remove(KaznacheiBridge.KEY_PENDING_VERSION)
+                .remove(KaznacheiBridge.KEY_PENDING_NAME)
+                .apply();
 
         DownloadManager dm = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
         if (dm == null) return;
@@ -133,7 +141,9 @@ public class UpdateCompleteReceiver extends BroadcastReceiver {
 
     /** Поиск скачанного файла: сначала COLUMN_LOCAL_URI, затем каталог updates/. */
     private File findDownloadedFile(Context context, long downloadId, Uri fileUri) {
-        File updates = new File(context.getExternalFilesDir(null), KaznacheiBridge.UPDATES_DIR);
+        // Путь совпадает с setDestinationInExternalFilesDir(...) в
+        // KaznacheiBridge.installUpdate: <external-files>/Download/updates/.
+        File updates = KaznacheiBridge.stagingUpdatesDir(context);
         File expected = new File(updates, KaznacheiBridge.UPDATE_APK_NAME);
         if (expected.exists()) return expected;
         if (fileUri != null && "file".equals(fileUri.getScheme())) {
