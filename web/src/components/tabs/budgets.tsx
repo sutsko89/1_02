@@ -75,7 +75,12 @@ export function BudgetsTab(): ReactNode {
     // Лимиты категорий: rollover подтягивает остаток прошлого периода.
     const prevStats = new Map<string, { limit: number; spent: number }>();
     const prevKey = monthKeyShift(monthKey, -1);
-    if (!isPeriodLocked(prevKey, currentPeriodMonthKey)) {
+    // v1.5.1 (P0): читаем ПРЕДЫДУЩИЙ ЗАКРЫТЫЙ период (rollover всегда
+    // работает от закрытого prevKey). Раньше условие было инвертировано
+    // (!isPeriodLocked): для текущего месяца prevKey < current всегда даёт
+    // isPeriodLocked = true, «!» делало false — prevStats оставалась пустой
+    // и перенос остатка/перерасхода не работал ровно там, где он нужен.
+    if (isPeriodLocked(prevKey, currentPeriodMonthKey)) {
       const prevBudgets = (await import("@/db/repo")).budgetsForMonth(prevKey);
       const prevRange = periodFromMonthKey(prevKey, day);
       const prevTxs = await listTransactions({ dateFrom: prevRange.from, dateTo: prevRange.to });
@@ -105,6 +110,13 @@ export function BudgetsTab(): ReactNode {
 
   useEffect(() => {
     load().catch(() => undefined);
+  }, [load]);
+
+  // v1.5.1: быстрый ввод «+» с любой вкладки — перечитываем данные по событию.
+  useEffect(() => {
+    const onDataChanged = () => void load().catch(() => undefined);
+    window.addEventListener("kaznachei-data-changed", onDataChanged);
+    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
   }, [load]);
 
   async function saveTotalBudget(): Promise<void> {
