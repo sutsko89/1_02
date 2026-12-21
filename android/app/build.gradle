@@ -21,8 +21,8 @@ android {
         applicationId 'site.zai_ai.kaznachei_si8l.twa'
         minSdk 24          // T0.2: совместимость с выпущенным v1.4.0
         targetSdk 35       // T0.2: целевой API 35
-        versionCode 8      // строго +1 к v1.4.1 (versionCode 7)
-        versionName "1.5.0"
+        versionCode 9      // строго +1 к v1.5.0 (versionCode 8)
+        versionName "1.5.1"
     }
 
     signingConfigs {
