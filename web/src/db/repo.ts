@@ -49,6 +49,11 @@ export function setRepoContext(value: RepoContext): void {
   ctx = value;
 }
 
+/** Текущий контекст (v1.6.0): для бэкапа/синка; null до установки. */
+export function getRepoContext(): RepoContext | null {
+  return ctx;
+}
+
 function requireCtx(): RepoContext {
   if (!ctx) throw new Error("RepoContext не установлен (setRepoContext)");
   return ctx;

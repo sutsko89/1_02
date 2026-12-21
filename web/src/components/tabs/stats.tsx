@@ -3,7 +3,7 @@
 /** Вкладка «Статистика» (реплика v1.4.0, деньги в amountMinor). */
 import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { EnrichedTx } from "@/types-ui";
-import { CHART_COLORS, monthLabel, todayIso } from "@/domain/format";
+import { CHART_COLORS, localIso, monthLabel, todayIso } from "@/domain/format";
 import { formatMoney } from "@/domain/money";
 import { expensesByCategory, totalsByType, TRANSFER_FEE_CATEGORY_ID } from "@/domain/balance";
 import { listTransactions } from "@/db/repo";
@@ -20,7 +20,7 @@ const PERIOD_LABELS: Record<StatsPeriod, string> = {
 };
 
 function statsRange(period: StatsPeriod): { from: string; to: string } {
-  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const iso = localIso; // v1.6.0: локальный календарный день вместо UTC-среза
   const now = new Date();
   const from = new Date(now.getFullYear(), now.getMonth(), 1);
   if (period === "month") return { from: iso(from), to: iso(now) };

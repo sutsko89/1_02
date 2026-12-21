@@ -19,7 +19,7 @@ import { Account, Category, EnrichedTx, Tag } from "@/types-ui";
 import { buildCsv } from "@/domain/csv";
 import { saveOrDownload } from "@/domain/bridge";
 import { formatMoney } from "@/domain/money";
-import { dayLabel, todayIso } from "@/domain/format";
+import { dayLabel, localIso, todayIso } from "@/domain/format";
 import { totalsByType } from "@/domain/balance";
 import { debounceSearch } from "@/domain/search";
 import {
@@ -47,7 +47,7 @@ const PERIOD_LABELS: Record<Period, string> = {
 const UNDO_TOAST_MS = 5000; // T1.6.3: окно отмены 5 секунд
 
 function periodRange(period: Period, customFrom: string, customTo: string): { from: string; to: string } {
-  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const iso = localIso; // v1.6.0: локальный календарный день (UTC-срез во Владивостоке до 10:00 давал «вчера»)
   const now = new Date();
   if (period === "day") {
     const t = iso(now);

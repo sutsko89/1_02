@@ -22,7 +22,7 @@ import {
   openDb,
 } from "@/db/db";
 import { applyDueRecurring, collectDueRecurring, setDb, setRepoContext } from "@/db/repo";
-import { todayIso } from "@/domain/format";
+import { localTodayIso, todayIso } from "@/domain/format";
 import { APP_VERSION } from "@/domain/updates";
 import { applyTheme, themeFromStorage, type Theme } from "@/domain/theme";
 
@@ -178,7 +178,7 @@ export function App(): ReactNode {
                     const { buildSnapshotJson } = await import("@/db/db");
                     const { saveOrDownload } = await import("@/domain/bridge");
                     const json = await buildSnapshotJson(globalThis.__kaznacheiDb!);
-                    const date = new Date().toISOString().slice(0, 10);
+                    const date = localTodayIso(); // v1.6.0: локальная дата в имени файла
                     const mode = saveOrDownload(`kaznachei_v1_snapshot_${date}.json`, json, "application/json");
                     if (mode === "bridge") toast("Снимок v1 сохранён в Downloads", "success");
                   })()

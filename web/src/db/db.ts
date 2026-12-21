@@ -30,6 +30,7 @@ import {
   migrateV1Dump,
 } from "./migrate";
 import { uuid } from "./ids";
+import { localTodayIso } from "@/domain/format";
 
 export const DB_NAME = "kaznachei";
 export const DB_VERSION = 3;
@@ -242,7 +243,7 @@ function makeContext(deviceId: string, platform: "android" | "web"): MigrationCo
     deviceId,
     platform,
     nowUtc: new Date().toISOString(),
-    today: new Date().toISOString().slice(0, 10),
+    today: localTodayIso(), // v1.6.0: локальная дата (UTC-срез во Владивостоке до 10:00 давал «вчера»)
     uuid,
   };
 }
