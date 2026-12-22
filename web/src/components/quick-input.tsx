@@ -9,6 +9,7 @@
  */
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Select } from "./ui";
+import { useBackClose } from "@/domain/back-close";
 import { confirmRequest, toast } from "./feedback";
 import { categoryIcon } from "@/domain/category-visuals";
 import { evaluateExpression } from "@/domain/calc";
@@ -75,6 +76,8 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
   const [showFee, setShowFee] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  // v1.6.1: Android Back закрывает шторку быстрого ввода до выхода из приложения.
+  useBackClose(open, onClose);
 
   const preview = useMemo(() => {
     const r = evaluateExpression(expr);
