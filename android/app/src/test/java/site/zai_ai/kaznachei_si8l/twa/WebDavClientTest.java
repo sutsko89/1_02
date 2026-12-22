@@ -136,6 +136,25 @@ public class WebDavClientTest {
         }
     }
 
+    /**
+     * v1.7.0 (хвост ревью v1.6.1): пустое тело — ровные Content-Length: 0,
+     * а не Transfer-Encoding: chunked (анонимный RequestBody с contentLength()
+     * = -1 ломал некоторые прокси WebDAV).
+     */
+    @Test
+    public void пустое_тело_уходит_Content_Length_0_без_chunked() throws Exception {
+        for (int i = 0; i < 2; i++) server.enqueue(ok());
+        WebDavClient c = client();
+        c.request("MKCOL", "Kaznachei/fam/x", null);
+        c.request("PROPFIND", "Kaznachei/fam/", null);
+        RecordedRequest mkcol = server.takeRequest();
+        assertEquals("0", mkcol.getHeader("Content-Length"));
+        assertNull("chunked не допустим для пустого тела", mkcol.getHeader("Transfer-Encoding"));
+        RecordedRequest propfind = server.takeRequest();
+        assertEquals("0", propfind.getHeader("Content-Length"));
+        assertNull(propfind.getHeader("Transfer-Encoding"));
+    }
+
     @Test
     public void запрещённый_метод_не_выполняет_сеть() throws Exception {
         String raw = client().request("POST", "Kaznachei/fam/x", null);

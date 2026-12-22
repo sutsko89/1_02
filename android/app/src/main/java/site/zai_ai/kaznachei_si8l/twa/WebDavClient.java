@@ -13,7 +13,6 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
-import okio.BufferedSink;
 
 /**
  * v1.6.1: нативный WebDAV-клиент на OkHttp (T2.1) — БЕЗ android.*-зависимостей,
@@ -154,18 +153,14 @@ public class WebDavClient {
         }
     }
 
+    /**
+     * v1.7.0: RequestBody.create(new byte[0], null) вместо анонимного RequestBody —
+     * у анонимного contentLength() был -1, и OkHttp уходил в
+     * Transfer-Encoding: chunked; некоторые WebDAV-серверы (прокси) такое
+     * ломало. Теперь уходят ровные Content-Length: 0.
+     */
     private static RequestBody emptyBody() {
-        return new RequestBody() {
-            @Override
-            public MediaType contentType() {
-                return null;
-            }
-
-            @Override
-            public void writeTo(BufferedSink sink) {
-                // пусто
-            }
-        };
+        return RequestBody.create(new byte[0], null);
     }
 
     private static String statusJson(int status, String date, byte[] bodyBytes, Function<byte[], String> base64Encode) {
