@@ -5,6 +5,7 @@
  * с внешним store на модульных слушателях).
  */
 import { ReactNode, useEffect, useState } from "react";
+import { useBackClose } from "@/domain/back-close";
 
 export interface ConfirmOptions {
   title: string;
@@ -52,6 +53,9 @@ export function ConfirmHost(): ReactNode {
       listeners.delete(listener);
     };
   }, []);
+  // v1.7.0 (хвост ревью v1.6.1): Android Back закрывает confirm с уровнем
+  // истории — отказ (false), ничего не выполняет.
+  useBackClose(state !== null, () => resolveConfirm(false));
   useEffect(() => {
     if (!state) return;
     const onKey = (e: KeyboardEvent) => {
@@ -146,6 +150,9 @@ export function ChoiceHost(): ReactNode {
       choiceListeners.delete(listener);
     };
   }, []);
+  // v1.7.0 (хвост ревью v1.6.1): Android Back закрывает choice со своим
+  // уровнем истории — null (ничего не делает).
+  useBackClose(state !== null, () => resolveChoice(null));
   useEffect(() => {
     if (!state) return;
     const onKey = (e: KeyboardEvent) => {
