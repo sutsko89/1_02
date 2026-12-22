@@ -80,6 +80,11 @@ public class KaznacheiBridge {
     // v1.6.1: таймауты/лимит редиректов WebDAV переехали в WebDavClient (OkHttp).
     /** Ключ EncryptedSharedPreferences: base64("login:password приложения"). */
     public static final String KEY_WEBDAV_CREDS = "sync:webdav_creds";
+    // v1.7.0: секреты Google Диска (EncryptedSharedPreferences, тот же формат ключей).
+    /** Долгосрочный refresh_token Google OAuth (scope drive.file). */
+    public static final String KEY_GDRIVE_REFRESH = "sync:gdrive_refresh_token";
+    /** fileId корневой папки семьи Kaznachei/<familyId> на Google Диске. */
+    public static final String KEY_GDRIVE_ROOT = "sync:gdrive_root_folder_id";
     private static final String SECURE_PREFS_FILE = "kaznachei_secure";
     private static final Pattern SECURE_KEY = Pattern.compile("^[A-Za-z0-9:_-]{1,64}$");
     private SharedPreferences securePrefs;
@@ -272,6 +277,105 @@ public class KaznacheiBridge {
             webDavClient = new WebDavClient(creds, "Kaznachei/" + BuildConfig.VERSION_NAME);
         }
         return webDavClient;
+    }
+
+    // ------------------------------------------------------------------
+    // v1.7.0: Google Диск (Drive REST v3 + OAuth) — основной транспорт синка
+    // ------------------------------------------------------------------
+
+    private GoogleDriveClient gdriveClient;
+    private String gdriveClientKey;
+    private GoogleDriveAuth gdriveAuth;
+
+    /**
+     * JS вызывает: KaznacheiBridge.gdriveRequest(method, path, bodyB64).
+     * Виртуальные WebDAV-методы (PROPFIND/GET/PUT/DELETE/MKCOL) переводятся в
+     * Drive REST v3 (GoogleDriveClient). Авторизация нативная: refresh_token из
+     * EncryptedSharedPreferences (KEY_GDRIVE_REFRESH) → access-токен в памяти.
+     * rootFolderId (KEY_GDRIVE_ROOT) — виртуальный корень; null допускается
+     * только на этапе первого подключения и только внутри Kaznachei/.
+     * Возвращает JSON: {"status":N,"bodyBase64"?,"date"?} или
+     * {"status":0,"error":…,"revoked":true} при отозванном доступе.
+     */
+    @JavascriptInterface
+    public String gdriveRequest(String method, String path, String bodyB64) {
+        String refresh = secureGet(KEY_GDRIVE_REFRESH);
+        if (refresh == null || refresh.isEmpty()) {
+            return "{\"status\":0,\"error\":\"Google Диск не подключён — подключите синхронизацию\"}";
+        }
+        String root = secureGet(KEY_GDRIVE_ROOT); // может быть null — только первый запуск
+        String key = refresh + "|" + (root == null ? "" : root);
+        if (gdriveClient == null || !key.equals(gdriveClientKey)) {
+            gdriveClientKey = key;
+            gdriveClient = new GoogleDriveClient(
+                    BuildConfig.GDRIVE_CLIENT_ID, BuildConfig.GDRIVE_CLIENT_SECRET,
+                    refresh, root, "Kaznachei/" + BuildConfig.VERSION_NAME);
+        }
+        byte[] body = null;
+        if (bodyB64 != null && !bodyB64.isEmpty()) {
+            if (bodyB64.length() > (MAX_WEBDAV_BODY_BYTES / 3 + 1) * 4 + 4) {
+                return "{\"status\":0,\"error\":\"Тело запроса слишком большое\"}";
+            }
+            try {
+                body = Base64.decode(bodyB64, Base64.DEFAULT);
+            } catch (IllegalArgumentException e) {
+                return "{\"status\":0,\"error\":\"Некорректное тело запроса\"}";
+            }
+        }
+        return gdriveClient.request(method, path, body);
+    }
+
+    /**
+     * JS вызывает: KaznacheiBridge.gdriveResolve("Kaznachei/<familyId>") —
+     * ПЕРВОЕ подключение: гарантирует папку и возвращает её fileId
+     * ({"status":200,"rootFolderId":"…"}), JS сохраняет его в KEY_GDRIVE_ROOT.
+     */
+    @JavascriptInterface
+    public String gdriveResolve(String path) {
+        String refresh = secureGet(KEY_GDRIVE_REFRESH);
+        if (refresh == null || refresh.isEmpty()) {
+            return "{\"status\":0,\"error\":\"Google Диск не подключён — нет refresh-токена\"}";
+        }
+        String root = secureGet(KEY_GDRIVE_ROOT);
+        if (root != null && !root.isEmpty()) {
+            // Уже привязаны — повторное разрешение не меняет папку.
+            return "{\"status\":200,\"rootFolderId\":\"" + jsonEscape(root) + "\"}";
+        }
+        GoogleDriveClient client = new GoogleDriveClient(
+                BuildConfig.GDRIVE_CLIENT_ID, BuildConfig.GDRIVE_CLIENT_SECRET,
+                refresh, null, "Kaznachei/" + BuildConfig.VERSION_NAME);
+        return client.resolveOrCreateRoot(path);
+    }
+
+    /**
+     * JS вызывает: KaznacheiBridge.gdriveAuthStart() — открывает Chrome Custom
+     * Tab с OAuth-страницей Google (PKCE S256 + loopback redirect 127.0.0.1),
+     * НЕ блокирует мост. Возвращает "ok" или текст ошибки.
+     */
+    @JavascriptInterface
+    public String gdriveAuthStart() {
+        if (BuildConfig.GDRIVE_CLIENT_ID == null || BuildConfig.GDRIVE_CLIENT_ID.isEmpty()
+                || BuildConfig.GDRIVE_CLIENT_SECRET == null || BuildConfig.GDRIVE_CLIENT_SECRET.isEmpty()) {
+            return "OAuth-клиент Google не настроен в этой сборке (GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET) — см. docs/gdrive-setup.md";
+        }
+        gdriveAuth = new GoogleDriveAuth();
+        return gdriveAuth.start(activity, BuildConfig.GDRIVE_CLIENT_ID, BuildConfig.GDRIVE_CLIENT_SECRET);
+    }
+
+    /**
+     * JS опрашивает результат входа (раз в ~1.5 c): {"state":"pending"} |
+     * {"state":"ok","refreshToken":…} | {"state":"error","error":…}.
+     */
+    @JavascriptInterface
+    public String gdriveAuthPoll() {
+        return gdriveAuth != null ? gdriveAuth.poll() : "{\"state\":\"error\",\"error\":\"Вход в Google не запускался\"}";
+    }
+
+    /** JS вызывает при отмене/закрытии формы: останавливает ожидание входа. */
+    @JavascriptInterface
+    public String gdriveAuthCancel() {
+        if (gdriveAuth != null) gdriveAuth.cancel();
+        return "ok";
     }
 
     /** Минимальное JSON-экранирование для коротких сообщений об ошибке. */
