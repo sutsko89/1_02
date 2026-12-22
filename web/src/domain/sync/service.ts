@@ -45,7 +45,7 @@ import {
   SyncBatch,
   SyncPointer,
 } from "./batches";
-import { detectClockDrift, mergeRemoteChanges, MergeableEntity } from "./merge";
+import { detectClockDrift, mergeRemoteChanges, remoteWins } from "./merge";
 import {
   SyncTransport,
   bodyText,
@@ -446,7 +446,9 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       snapshotN = maxSnapshotN;
     }
 
-    // 2c. Батчи других устройств.
+    // 2c. Батчи других устройств. Depth:1 отдаёт КАТАЛОГИ устройств
+    // (batches/<dev>/), поэтому нужен второй PROPFIND на каждый каталог
+    // (≤ 10 устройств → ≤ 11 запросов).
     const batchesRes = await transport.request("PROPFIND", `${dir}/batches/`, utf8Bytes(""));
     if (batchesRes.status !== 207 && batchesRes.status !== 200 && batchesRes.status !== 404) {
       return fail(transportErrorText(batchesRes, "Список батчей недоступен"));
@@ -455,9 +457,22 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
     const batchRels: string[] = [];
     for (const p of batchesList) {
       const rel = p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p;
-      const info = parseBatchName(rel);
-      if (!info) continue;
-      batchRels.push(rel);
+      if (parseBatchName(rel)) {
+        batchRels.push(rel); // файлы лежат прямо в batches/ (фолбэк)
+        continue;
+      }
+      // Каталог устройства batches/<dev> — читаем его содержимое.
+      const devDir = /^batches\/([^/]+)$/.exec(rel);
+      if (!devDir) continue;
+      const subRes = await transport.request("PROPFIND", `${dir}/${rel}/`, utf8Bytes(""));
+      if (subRes.status === 404) continue;
+      if (subRes.status !== 207 && subRes.status !== 200) {
+        return fail(transportErrorText(subRes, `Список батчей устройства ${devDir[1]}`));
+      }
+      for (const sub of parsePropfindHrefs(bodyText(subRes))) {
+        const subRel = sub.startsWith(`${dir}/`) ? sub.slice(dir.length + 1) : sub;
+        if (parseBatchName(subRel)) batchRels.push(subRel);
+      }
     }
     const sortedRels = sortBatchPaths(batchRels).slice(0, MAX_PULL_BATCHES);
     for (const rel of sortedRels) {
@@ -587,7 +602,8 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
           for (const c of filterBatchChanges(batch.changes)) {
             const e = c.entity as SyncableEntity;
             const prev = merged.get(`${c.store}:${e.id}`);
-            if (!prev || remoteWinsEntity(prev, e)) merged.set(`${c.store}:${e.id}`, e);
+            // Тот же LWW, что и в merge.ts (tombstone-aware), — единая семантика.
+            if (!prev || remoteWins(prev, e)) merged.set(`${c.store}:${e.id}`, e);
           }
         }
         const entities: Record<string, SyncableEntity[]> = {};
@@ -646,18 +662,14 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       tx.onabort = () => reject(tx.error);
     });
     if (pulled > 0 || compacted > 0) {
-      window.dispatchEvent?.(new CustomEvent("kaznachei-data-changed"));
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("kaznachei-data-changed"));
+      }
     }
     return { status: "ok", pushed, pulled, compacted, driftMs };
   } catch (e) {
     return fail(e instanceof Error ? e.message : "Неизвестная ошибка синхронизации");
   }
-}
-
-/** remoteWins для произвольных MergeableEntity (без конфликта типов). */
-function remoteWinsEntity(local: MergeableEntity, remote: MergeableEntity): boolean {
-  if (remote.updatedAt !== local.updatedAt) return remote.updatedAt > local.updatedAt;
-  return String(remote.deviceId) > String(local.deviceId);
 }
 
 /** Краткая сводка указателей других устройств (для экрана «Устройства», T2.6). */
