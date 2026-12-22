@@ -43,6 +43,8 @@ import {
   MAX_ACTIVE_DEVICES,
   MAX_PULL_BATCHES,
   SECRET_FAMILY_KEY,
+  SECRET_GDRIVE_REFRESH_TOKEN,
+  SECRET_GDRIVE_ROOT_FOLDER_ID,
   SECRET_WEBDAV_CREDS,
   SecretStore,
   SyncRunResult,
@@ -50,6 +52,7 @@ import {
   connectNewFamily,
   credsBase64,
   joinFamily,
+  parseConnectionCode,
   runSync,
 } from "@/domain/sync/service";
 
@@ -891,5 +894,124 @@ describe("v1.7.0 joinFamily: облачный лимит устройств", ()
     const localB = await loadLocalSettings(b.db);
     expect(localB.sync?.enabled).toBe(true);
     expect(localB.sync?.familyId).toBe(familyId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.7.1 (P0 ревью v1.7.0): connectNewFamily для provider "gdrive" — ТОЧНЫЙ
+// порядок вызовов: сохранение refresh-токена → probe → resolveRootFolder →
+// сохранение rootFolderId → только ЗАТЕМ MKCOL (ensureDirs). Прежний порядок
+// создавал batches/ и pointers/ прямо в корне Google Диска: клиент без
+// привязки (rootFolderId == null) разыменовывал пути от корня Диска.
+// ---------------------------------------------------------------------------
+
+describe("v1.7.1 connectNewFamily (gdrive): порядок привязки папки", () => {
+  it("save refreshToken → probe → resolveRootFolder → save rootFolderId → MKCOL уже с папкой семьи", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "A");
+    applyDevice(a);
+
+    // Лог ВСЕХ вызовов (транспорт + секреты + resolveRootFolder) в общем порядке.
+    const calls: string[] = [];
+    const baseTransport = disk.transport;
+    const transport: SyncTransport = {
+      async request(method, path, body) {
+        calls.push(`${method} ${path}`);
+        return baseTransport.request(method, path, body);
+      },
+    };
+    const baseSecrets = a.secrets;
+    const secrets: SecretStore = {
+      async get(key) {
+        return baseSecrets.get(key);
+      },
+      async set(key, value) {
+        calls.push(`set ${key}`);
+        return baseSecrets.set(key, value);
+      },
+      async delete(key) {
+        calls.push(`delete ${key}`);
+        return baseSecrets.delete(key);
+      },
+    };
+    const resolveRootFolder = async (familyId: string): Promise<string> => {
+      calls.push(`resolveRootFolder ${familyId}`);
+      return "rootFolderId-fake-123";
+    };
+
+    const { familyId, connectionCode } = await connectNewFamily({
+      db: a.db,
+      transport,
+      secrets,
+      identity: { deviceId: a.deviceId, memberId: a.memberId },
+      provider: "gdrive",
+      gdriveRefreshToken: "1//test-refresh-token-abc123",
+      resolveRootFolder,
+      label: "Наша семья",
+    });
+
+    // Точный порядок (индексы должны возрастать именно в такой последовательности):
+    // set(refreshToken) → PROPFIND (probe) → resolveRootFolder → set(rootFolderId) → MKCOL.
+    const idxSetRefresh = calls.indexOf(`set ${SECRET_GDRIVE_REFRESH_TOKEN}`);
+    const idxProbe = calls.findIndex((c) => c === "PROPFIND ");
+    const idxResolve = calls.findIndex((c) => c.startsWith("resolveRootFolder "));
+    const idxSetRoot = calls.indexOf(`set ${SECRET_GDRIVE_ROOT_FOLDER_ID}`);
+    const idxFirstMkcol = calls.findIndex((c) => c.startsWith("MKCOL "));
+    expect(idxSetRefresh).toBeGreaterThanOrEqual(0);
+    expect(idxProbe).toBeGreaterThanOrEqual(0);
+    // refresh-токен сохранён ДО probe: мост читает секрет при каждом запросе.
+    expect(idxProbe).toBeGreaterThan(idxSetRefresh);
+    // resolveRootFolder — после probe; rootFolderId — сразу после него.
+    expect(idxResolve).toBeGreaterThan(idxProbe);
+    expect(idxSetRoot).toBe(idxResolve + 1);
+    // ensureDirs — только ПОСЛЕ сохранения rootFolderId (иначе batches/pointers
+    // создаются в корне Диска клиентом без привязки).
+    expect(idxFirstMkcol).toBeGreaterThan(idxSetRoot);
+
+    // Никаких записей ВНЕ Kaznachei/…: подкаталоги создаются внутри папки семьи.
+    const mkcolPaths = calls.filter((c) => c.startsWith("MKCOL ")).map((c) => c.slice("MKCOL ".length));
+    for (const p of mkcolPaths) {
+      expect(p === "Kaznachei" || p.startsWith(`Kaznachei/${familyId}`)).toBe(true);
+    }
+    expect(mkcolPaths).toContain(`Kaznachei/${familyId}/batches`);
+    expect(mkcolPaths).toContain(`Kaznachei/${familyId}/pointers`);
+
+    // Секреты действительно сохранены, код подключения несёт provider/rootFolderId/refreshToken.
+    expect(await a.secrets.get(SECRET_GDRIVE_REFRESH_TOKEN)).toBe("1//test-refresh-token-abc123");
+    expect(await a.secrets.get(SECRET_GDRIVE_ROOT_FOLDER_ID)).toBe("rootFolderId-fake-123");
+    const payload = parseConnectionCode(connectionCode);
+    expect(payload.provider).toBe("gdrive");
+    expect(payload.rootFolderId).toBe("rootFolderId-fake-123");
+    expect(payload.refreshToken).toBe("1//test-refresh-token-abc123");
+  });
+
+  it("probe падает — секреты Google подчищены, папка не создаётся", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "A");
+    applyDevice(a);
+    // Транспорт «Google недоступен» на probe.
+    const transport: SyncTransport = {
+      async request() {
+        return { status: 0, error: "Сеть недоступна" };
+      },
+    };
+    await expect(
+      connectNewFamily({
+        db: a.db,
+        transport,
+        secrets: a.secrets,
+        identity: { deviceId: a.deviceId, memberId: a.memberId },
+        provider: "gdrive",
+        gdriveRefreshToken: "1//test-refresh-token-abc123",
+        resolveRootFolder: async () => "rootFolderId-fake-123",
+        label: "Наша семья",
+      }),
+    ).rejects.toThrow(/недоступна/i);
+    // refresh-токен был сохранён ДО probe (мост) — проверка провалилась ДО
+    // resolveRootFolder и ensureDirs: ни папки, ни rootFolderId в секретах.
+    expect(await a.secrets.get(SECRET_GDRIVE_ROOT_FOLDER_ID)).toBeNull();
+    expect(await a.secrets.get(SECRET_FAMILY_KEY)).toBeNull();
+    const local = await loadLocalSettings(a.db);
+    expect(local.sync?.enabled ?? false).toBe(false);
   });
 });

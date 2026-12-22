@@ -277,17 +277,25 @@ export async function connectNewFamily(deps: ConnectDeps): Promise<{ familyId: s
   if (provider === "gdrive") {
     if (!deps.gdriveRefreshToken) throw new Error("Нет refresh-токена Google — выполните вход заново");
     if (!deps.resolveRootFolder) throw new Error("Нативный мост v1.7.0 недоступен — обновите приложение");
+    // v1.7.1 (P0 ревью v1.7.0): refresh-токен в защищённом хранилище ДО первого
+    // запроса — нативный мост читает его при каждом gdriveRequest (UI тоже
+    // сохраняет его до connectNewFamily; повторная запись идемпотентна).
+    await deps.secrets.set(SECRET_GDRIVE_REFRESH_TOKEN, deps.gdriveRefreshToken);
   }
   await probeTransport(deps.transport);
   const familyId = `fam-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const familyKey = generateFamilyKey();
-  await ensureDirs(deps.transport, familyId);
   const config: SyncConfig = { familyId, webdavLogin: deps.webdavLogin ?? "", label: deps.label, provider };
   if (provider === "gdrive") {
-    // Папка Kaznachei/<familyId> существует (ensureDirs); фиксируем её fileId.
+    // v1.7.1 (P0 ревью v1.7.0): порядок критичен — СНАЧАЛА привязываем папку
+    // семьи (resolveRootFolder) и сохраняем её fileId, и ТОЛЬКО ПОСЛЕ ЭТОГО
+    // ensureDirs. Прежний порядок (ensureDirs до resolveRootFolder при
+    // rootFolderId == null) создавал batches/ и pointers/ прямо в КОРНЕ
+    // Google Диска: клиент без привязки разыменовывал Kaznachei/<fam>/batches
+    // от корня Диска, а не от папки семьи.
     const rootFolderId = await deps.resolveRootFolder!(familyId);
-    await deps.secrets.set(SECRET_GDRIVE_REFRESH_TOKEN, deps.gdriveRefreshToken!);
     await deps.secrets.set(SECRET_GDRIVE_ROOT_FOLDER_ID, rootFolderId);
+    await ensureDirs(deps.transport, familyId);
     const code = buildConnectionCode({
       v: 1,
       familyId,
@@ -302,6 +310,7 @@ export async function connectNewFamily(deps: ConnectDeps): Promise<{ familyId: s
     await enqueueAllForSync(deps.db);
     return { familyId, familyKey, connectionCode: code };
   }
+  await ensureDirs(deps.transport, familyId);
   if (deps.webdavLogin === undefined || deps.webdavPassword === undefined) {
     throw new Error("Для Яндекс.Диска нужны логин и пароль приложения");
   }
