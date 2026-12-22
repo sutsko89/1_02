@@ -5,9 +5,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -363,10 +366,22 @@ public class GoogleDriveClientTest {
                 new JSONObject(c.request("PUT", "Kaznachei/fam-x/pointers/dev.json", payload)), 201);
         assertStatus("повторный PUT = update по кешу",
                 new JSONObject(c.request("PUT", "Kaznachei/fam-x/pointers/dev.json", payload)), 200);
-        RecordedRequest create = api.takeRequest();
+        // Перед multipart-POST клиент разыменовывает путь через files.list (GET):
+        // среди записанных запросов есть и служебные. Фильтруем ТОЛЬКО upload-запросы
+        // (создание и обновление) и проверяем их методы и порядок.
+        List<RecordedRequest> uploads = new ArrayList<>();
+        RecordedRequest rr;
+        while ((rr = api.takeRequest(500, TimeUnit.MILLISECONDS)) != null) {
+            String p = rr.getPath();
+            if (p != null && p.contains("/upload/drive/v3/files")) {
+                uploads.add(rr);
+            }
+        }
+        assertEquals("upload-запросов ровно два: create + update", 2, uploads.size());
+        RecordedRequest create = uploads.get(0);
         assertEquals("создание файла — POST (multipart)", "POST", create.getMethod());
         assertTrue(create.getPath().contains("/upload/drive/v3/files?uploadType=multipart"));
-        RecordedRequest update = api.takeRequest();
+        RecordedRequest update = uploads.get(1);
         assertEquals("обновление файла — PATCH (files.update)", "PATCH", update.getMethod());
         assertTrue(update.getPath().startsWith("/upload/drive/v3/files/"));
         assertTrue(update.getPath().contains("uploadType=media"));
