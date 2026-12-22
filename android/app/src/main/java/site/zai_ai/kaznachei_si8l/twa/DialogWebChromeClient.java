@@ -34,4 +34,29 @@ public class DialogWebChromeClient extends WebChromeClient {
             return false;
         }
     }
+
+    /**
+     * v1.6.0 (T2.5): камера для сканирования QR-кода подключения устройства
+     * (getUserMedia из WebView). Разрешение CAMERA запрашивается у пользователя
+     * только при первом сканировании; MainActivity завершает выдачу в
+     * onRequestPermissionsResult. Остальные ресурсы — deny.
+     */
+    @Override
+    public void onPermissionRequest(final android.webkit.PermissionRequest request) {
+        activity.runOnUiThread(() -> {
+            for (String resource : request.getResources()) {
+                if (android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {
+                    if (androidx.core.content.ContextCompat.checkSelfPermission(activity,
+                            android.Manifest.permission.CAMERA)
+                            == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        request.grant(request.getResources());
+                    } else {
+                        activity.requestWebCamera(request);
+                    }
+                    return;
+                }
+            }
+            request.deny();
+        });
+    }
 }

@@ -1,0 +1,699 @@
+/**
+ * Сервис синхронизации Этапа 2 (T2.1–T2.7): Яндекс.Диск WebDAV как транспорт,
+ * E2E AES-256-GCM (crypto.ts), immutable-батчи + кворум acks + компактация
+ * (batches.ts), LWW-слияние с tombstones (merge.ts).
+ *
+ * Протокол:
+ *   /Kaznachei/<familyId>/batches/<deviceId>/<seq:12>.json — immutable-батч
+ *   /Kaznachei/<familyId>/pointers/<deviceId>.json — указатель (acked, lastSeenAt)
+ *   /Kaznachei/<familyId>/snapshot-<n:12>.json — компактация
+ *
+ * Устройство за цикл runSync: PUSH outbox → батч (один раз записан — не
+ * перезаписывается), PULL чужих батчей (LWW-merge), запись указателя (ack),
+ * компактация подтверждённых всеми активными устройствами батчей.
+ */
+import {
+  STORE,
+  StoreName,
+  SyncOutboxItem,
+  getAll,
+  getOne,
+  outboxEntries,
+  deleteOutboxBySeq,
+  putMany,
+  putOne,
+  loadLocalSettings,
+} from "@/db/db";
+import { LocalSyncState, LocalDeviceSettings, SyncableEntity } from "@/db/schema";
+import { decryptFromFamily, encryptForFamily, generateFamilyKey, syncAad, utf8Bytes } from "./crypto";
+import {
+  BatchChange,
+  SYNCED_STORES,
+  SyncedStore,
+  batchPath,
+  filterBatchChanges,
+  isSyncableEntity,
+  padSeq,
+  parseBatchFile,
+  parseBatchName,
+  parsePointerFile,
+  parseSnapshotFile,
+  parseSnapshotName,
+  pointerPath,
+  snapshotPath,
+  sortBatchPaths,
+  SyncBatch,
+  SyncPointer,
+} from "./batches";
+import { detectClockDrift, mergeRemoteChanges, remoteWins } from "./merge";
+import {
+  SyncTransport,
+  bodyText,
+  transportErrorText,
+  parsePropfindHrefs,
+} from "./webdav";
+
+export const DISK_ROOT = "Kaznachei";
+/** Лимит активных устройств семьи (ТЗ раздел 2; T2.5). */
+export const MAX_ACTIVE_DEVICES = 10;
+export const SECRET_FAMILY_KEY = "sync:family_key";
+/** base64("login:пароль приложения") — на Android живёт в EncryptedSharedPreferences. */
+export const SECRET_WEBDAV_CREDS = "sync:webdav_creds";
+export const MAX_BATCH_CHANGES = 500;
+/** Компактация: не раньше N файлов в batches/ (не считая каталоги). */
+export const COMPACT_AFTER_BATCHES = 40;
+/** Предел батчей за один pull (безопасность от бесконечных каталогов). */
+export const MAX_PULL_BATCHES = 300;
+
+// ---------------------------------------------------------------------------
+// Секреты (T2.2): Android — EncryptedSharedPreferences через мост; web — IndexedDB
+// ---------------------------------------------------------------------------
+
+export interface SecretStore {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+/** Браузерный SecretStore: LocalDeviceSettings.syncSecrets (same-origin IndexedDB). */
+export function createLocalSecretStore(db: IDBDatabase): SecretStore {
+  const read = async (): Promise<LocalDeviceSettings> => loadLocalSettings(db);
+  return {
+    async get(key) {
+      const local = await read();
+      const s = local.syncSecrets ?? {};
+      return (s as Record<string, string | undefined>)[key] ?? null;
+    },
+    async set(key, value) {
+      const local = await read();
+      const next: Record<string, string | undefined> = { ...(local.syncSecrets ?? {}) };
+      next[key] = value;
+      await putOne(db, STORE.localSettings, { ...local, syncSecrets: next });
+    },
+    async delete(key) {
+      const local = await read();
+      const next: Record<string, string | undefined> = { ...(local.syncSecrets ?? {}) };
+      delete next[key];
+      await putOne(db, STORE.localSettings, { ...local, syncSecrets: next });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Подключение: код/QR (T2.5) и команды connect/join/disconnect
+// ---------------------------------------------------------------------------
+
+export interface ConnectionPayload {
+  v: 1;
+  familyId: string;
+  familyKey: string;
+  webdavLogin: string;
+  /** Пароль приложения Яндекса («Файлы») — только личная передача по QR. */
+  webdavPassword: string;
+  label: string;
+}
+
+const CONNECTION_RE = /^KAZ1\.([A-Za-z0-9_-]+)$/;
+
+/** Код подключения для QR/копирования: KAZ1.<base64url(json payload)>. */
+export function buildConnectionCode(payload: ConnectionPayload): string {
+  const json = JSON.stringify(payload);
+  const b64 = btoa(unescape(encodeURIComponent(json))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `KAZ1.${b64}`;
+}
+
+export function parseConnectionCode(code: string): ConnectionPayload {
+  const m = CONNECTION_RE.exec(code.trim());
+  if (!m) throw new Error("Код подключения не распознан (ожидается KAZ1.…)");
+  const b64 = m[1].replace(/-/g, "+").replace(/_/g, "/");
+  let json: string;
+  try {
+    json = decodeURIComponent(escape(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4))));
+  } catch {
+    throw new Error("Код подключения повреждён");
+  }
+  const parsed = JSON.parse(json) as Partial<ConnectionPayload>;
+  if (
+    parsed.v !== 1 ||
+    typeof parsed.familyId !== "string" ||
+    typeof parsed.familyKey !== "string" ||
+    typeof parsed.webdavLogin !== "string" ||
+    typeof parsed.webdavPassword !== "string" ||
+    typeof parsed.label !== "string"
+  ) {
+    throw new Error("Код подключения неполный — отсканируйте QR с первого устройства");
+  }
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(parsed.familyId)) throw new Error("Некорректный familyId в коде");
+  if (!/^[A-Za-z0-9_-]{43}$/.test(parsed.familyKey)) throw new Error("Некорректный familyKey в коде");
+  return parsed as ConnectionPayload;
+}
+
+export interface SyncIdentity {
+  deviceId: string;
+  /** Локальный Member.id этого устройства (создаётся при seed/миграции). */
+  memberId: string;
+}
+
+export interface SyncConfig {
+  familyId: string;
+  webdavLogin: string;
+  label: string;
+}
+
+/** base64("login:password приложения") — формат ключа SECRET_WEBDAV_CREDS. */
+export function credsBase64(login: string, password: string): string {
+  return btoa(unescape(encodeURIComponent(`${login}:${password}`)));
+}
+
+export function familyDir(familyId: string): string {
+  return `${DISK_ROOT}/${familyId}`;
+}
+
+/** Проверка доступности Диска/учётных данных: PROPFIND корня Depth 0. */
+export async function probeTransport(transport: SyncTransport): Promise<void> {
+  const res = await transport.request("PROPFIND", "", utf8Bytes(""));
+  if (res.status === 0) throw new Error(transportErrorText(res, "Диск недоступен"));
+  if (res.status === 401 || res.status === 403) throw new Error(transportErrorText(res, "Подключение"));
+  if (res.status >= 200 && res.status < 400) return;
+  throw new Error(transportErrorText(res, "Подключение"));
+}
+
+export interface ConnectDeps {
+  db: IDBDatabase;
+  transport: SyncTransport;
+  secrets: SecretStore;
+  identity: SyncIdentity;
+  webdavLogin: string;
+  webdavPassword: string;
+  label: string;
+  nowIso?: string;
+}
+
+async function saveSyncConfig(db: IDBDatabase, config: SyncConfig, acked: Record<string, number>, snapshotN: number): Promise<void> {
+  const local = await loadLocalSettings(db);
+  const sync: LocalSyncState = {
+    enabled: true,
+    familyId: config.familyId,
+    webdavLogin: config.webdavLogin,
+    label: config.label,
+    connectedAt: new Date().toISOString(),
+    lastSyncAt: null,
+    lastOutcome: null,
+    acked,
+    snapshotN,
+  };
+  await putOne(db, STORE.localSettings, { ...local, sync });
+}
+
+/** Каталоги семьи на Диске; 405 = уже существует (норма). */
+export async function ensureDirs(transport: SyncTransport, familyId: string): Promise<void> {
+  for (const dir of [DISK_ROOT, familyDir(familyId), `${familyDir(familyId)}/batches`, `${familyDir(familyId)}/pointers`]) {
+    const res = await transport.request("MKCOL", dir, utf8Bytes(""));
+    if (res.status !== 201 && res.status !== 405) {
+      if (res.status === 401 || res.status === 403) throw new Error(transportErrorText(res, "Подключение"));
+      // 409 (промежуточный каталог отсутствует) — повторим целиком после первого уровня
+      if (res.status !== 409) throw new Error(transportErrorText(res, `Создание каталога ${dir}`));
+    }
+  }
+}
+
+/**
+ * Первичное подключение (первое устройство): создаёт семью — familyId,
+ * familyKey, каталоги, пишет секреты и конфиг, ставит ВСЕ локальные
+ * сущности в outbox (первичный дамп уйдёт первым же sync).
+ */
+export async function connectNewFamily(deps: ConnectDeps): Promise<{ familyId: string; familyKey: string; connectionCode: string }> {
+  await probeTransport(deps.transport);
+  const familyId = `fam-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const familyKey = generateFamilyKey();
+  await ensureDirs(deps.transport, familyId);
+  await deps.secrets.set(SECRET_FAMILY_KEY, familyKey);
+  await deps.secrets.set(SECRET_WEBDAV_CREDS, credsBase64(deps.webdavLogin, deps.webdavPassword));
+  const config: SyncConfig = { familyId, webdavLogin: deps.webdavLogin, label: deps.label };
+  await saveSyncConfig(deps.db, config, {}, 0);
+  await enqueueAllForSync(deps.db);
+  const connectionCode = buildConnectionCode({
+    v: 1,
+    familyId,
+    familyKey,
+    webdavLogin: deps.webdavLogin,
+    webdavPassword: deps.webdavPassword,
+    label: deps.label,
+  });
+  return { familyId, familyKey, connectionCode };
+}
+
+/** Подключение по QR/коду (второе и следующие устройства). */
+export async function joinFamily(deps: ConnectDeps, code: string): Promise<void> {
+  const payload = parseConnectionCode(code);
+  await probeTransport(deps.transport);
+  await ensureDirs(deps.transport, payload.familyId);
+  await deps.secrets.set(SECRET_FAMILY_KEY, payload.familyKey);
+  await deps.secrets.set(SECRET_WEBDAV_CREDS, credsBase64(payload.webdavLogin, payload.webdavPassword));
+  await saveSyncConfig(deps.db, { familyId: payload.familyId, webdavLogin: payload.webdavLogin, label: payload.label }, {}, 0);
+  // Сначала PULL (семья адаптирует локальные данные), затем первичный PUSH.
+  await runSync({ ...deps, config: { familyId: payload.familyId, webdavLogin: payload.webdavLogin, label: payload.label } });
+  await enqueueAllForSync(deps.db);
+  await runSync({ ...deps, config: { familyId: payload.familyId, webdavLogin: payload.webdavLogin, label: payload.label } });
+}
+
+/** Отключение синка на ЭТОМ устройстве: секреты и конфиг стираются, данные остаются. */
+export async function disconnectSync(db: IDBDatabase, secrets: SecretStore): Promise<void> {
+  await secrets.delete(SECRET_FAMILY_KEY);
+  await secrets.delete(SECRET_WEBDAV_CREDS);
+  const local = await loadLocalSettings(db);
+  await putOne(db, STORE.localSettings, {
+    ...local,
+    sync: undefined,
+    syncSecrets: undefined,
+  } as LocalDeviceSettings);
+}
+
+/** Все сущности синхронизируемых store — в outbox (первичный дамп / bootstrap). */
+export async function enqueueAllForSync(db: IDBDatabase): Promise<number> {
+  let count = 0;
+  const now = new Date().toISOString();
+  const existing = new Set((await outboxEntries(db)).map((e) => `${e.entityType}:${e.entityId}`));
+  for (const store of SYNCED_STORES) {
+    const items = await getAll<SyncableEntity>(db, store);
+    const tx = db.transaction([store, STORE.syncOutbox], "readwrite");
+    const outbox = tx.objectStore(STORE.syncOutbox);
+    for (const item of items) {
+      const src = (item as { source?: unknown }).source;
+      if (store === STORE.exchangeRates && src !== "manual") continue;
+      const key = `${store}:${item.id}`;
+      if (existing.has(key)) continue;
+      outbox.put({ entityType: store, entityId: item.id, updatedAt: item.updatedAt ?? now });
+      count += 1;
+    }
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+  return count;
+}
+
+// ---------------------------------------------------------------------------
+// runSync
+// ---------------------------------------------------------------------------
+
+export type SyncRunStatus = "ok" | "error" | "revoked";
+
+export interface SyncRunResult {
+  status: SyncRunStatus;
+  pushed: number;
+  pulled: number;
+  compacted: number;
+  driftMs: number | null;
+  error?: string;
+}
+
+/**
+ * Deps цикла синка: креды (webdavLogin/password/label) не нужны — авторизацию
+ * нативная сторона берёт из EncryptedSharedPreferences, а конфиг семьи живёт
+ * в config (и в LocalDeviceSettings.sync).
+ */
+export type SyncRunDeps = Omit<ConnectDeps, "webdavLogin" | "webdavPassword" | "label"> & {
+  config: SyncConfig;
+};
+
+function isSyncable(e: SyncableEntity | undefined): e is SyncableEntity {
+  return e !== undefined && typeof (e as { id?: unknown }).id === "string";
+}
+
+/**
+ * Один цикл синхронизации. Отказ любой сетевой операции → статус "error",
+ * локальные данные и outbox не теряются (повтор при следующем sync).
+ */
+export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
+  const { db, transport, secrets, identity, config } = deps;
+  const nowIso = deps.nowIso ?? new Date().toISOString();
+  const familyKey = await secrets.get(SECRET_FAMILY_KEY);
+  if (!familyKey) return { status: "error", pushed: 0, pulled: 0, compacted: 0, driftMs: null, error: "Нет ключа семьи — переподключите синхронизацию" };
+  const dir = familyDir(config.familyId);
+
+  const fail = (error: string): SyncRunResult => ({ status: "error", pushed: 0, pulled: 0, compacted: 0, driftMs: null, error });
+
+  try {
+    // 0. Устройство отозвано? Sync запрещён (T2.6).
+    const ownDevice = await getOne<{ isRevoked?: boolean; deletedAt?: string | null }>(db, STORE.devices, identity.deviceId);
+    if (ownDevice?.isRevoked || ownDevice?.deletedAt) {
+      return { status: "revoked", pushed: 0, pulled: 0, compacted: 0, driftMs: null };
+    }
+    await ensureDirs(transport, config.familyId);
+
+    // 1. PUSH: outbox → immutable-батч (только успешный PUT удаляет outbox).
+    let pushed = 0;
+    let ownMaxSeq = 0;
+    const batchCache = new Map<string, SyncBatch>(); // relativePath → batch
+    const entries = await outboxEntries(db);
+    if (entries.length > 0) {
+      const slice = entries.slice(0, MAX_BATCH_CHANGES);
+      const changes: BatchChange[] = [];
+      const usedSeqs: number[] = [];
+      const seen = new Set<string>(); // дедуп (store:id) внутри батча — берём свежую запись
+      for (const entry of slice) {
+        usedSeqs.push(entry.seq);
+        const dedupKey = `${entry.entityType}:${entry.entityId}`;
+        if (seen.has(dedupKey)) continue;
+        if (!SYNCED_STORES.includes(entry.entityType as SyncedStore)) continue;
+        const entity = await getOne<SyncableEntity>(db, entry.entityType as StoreName, entry.entityId);
+        if (!isSyncable(entity)) continue;
+        if (!isSyncableEntity(entry.entityType, entity as unknown as Record<string, unknown>)) continue;
+        seen.add(dedupKey);
+        changes.push({ store: entry.entityType, entity });
+      }
+      if (changes.length > 0) {
+        const batchSeq = slice[0].seq;
+        ownMaxSeq = Math.max(ownMaxSeq, ...slice.map((e) => e.seq));
+        const batch: SyncBatch = {
+          v: 1,
+          kind: "batch",
+          batchId: String(batchSeq),
+          deviceId: identity.deviceId,
+          createdAt: nowIso,
+          changes,
+        };
+        const relName = batchPath(identity.deviceId, batchSeq);
+        const envelope = await encryptForFamily(familyKey, JSON.stringify(batch), syncAad(config.familyId, relName));
+        const putRes = await transport.request("PUT", `${dir}/${relName}`, utf8Bytes(JSON.stringify(envelope)));
+        if (putRes.status !== 201 && putRes.status !== 204 && putRes.status !== 200) {
+          return fail(transportErrorText(putRes, "Выгрузка изменений"));
+        }
+        batchCache.set(relName, batch);
+        pushed = changes.length;
+        await deleteOutboxBySeq(db, usedSeqs);
+      } else {
+        // Все записи вне синхронизируемых store / удалены жёстко — outbox чистим.
+        await deleteOutboxBySeq(db, usedSeqs);
+      }
+    }
+
+    // 2. PULL: снапшоты (компактация) затем батчи, LWW-merge.
+    const local = await loadLocalSettings(db);
+    const syncState: LocalSyncState = local.sync ?? {
+      enabled: true,
+      familyId: config.familyId,
+      webdavLogin: config.webdavLogin,
+      label: config.label,
+      connectedAt: nowIso,
+      lastSyncAt: null,
+      lastOutcome: null,
+      acked: {},
+      snapshotN: 0,
+    };
+    const acked: Record<string, number> = { ...syncState.acked };
+    let snapshotN = syncState.snapshotN;
+    if (pushed > 0) acked[identity.deviceId] = Math.max(acked[identity.deviceId] ?? 0, ownMaxSeq);
+
+    // 2a. Локальное состояние всех синхронизируемых store (для merge).
+    const localByStore = new Map<StoreName, Map<string, SyncableEntity>>();
+    for (const store of SYNCED_STORES) {
+      const items = await getAll<SyncableEntity>(db, store);
+      localByStore.set(store, new Map(items.map((i) => [i.id, i])));
+    }
+    const winnersByStore = new Map<StoreName, SyncableEntity[]>();
+    const addWinner = (store: string, entity: SyncableEntity) => {
+      const s = store as StoreName;
+      if (!winnersByStore.has(s)) winnersByStore.set(s, []);
+      winnersByStore.get(s)!.push(entity);
+    };
+    const covered: Record<string, number> = {};
+    const appliedBatchTimes: string[] = [];
+    let pulled = 0;
+
+    // 2b. Снапшоты.
+    const rootRes = await transport.request("PROPFIND", `${dir}/`, utf8Bytes(""));
+    if (rootRes.status !== 207 && rootRes.status !== 200) return fail(transportErrorText(rootRes, "Каталог семьи недоступен"));
+    const rootList = parsePropfindHrefs(bodyText(rootRes));
+    const snapshotNames = rootList.map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p)).filter((n) => parseSnapshotName(n) !== null);
+    const maxSnapshotN = snapshotNames.reduce((acc, n) => Math.max(acc, parseSnapshotName(n) ?? 0), 0);
+    if (maxSnapshotN > snapshotN) {
+      const snapRel = snapshotPath(maxSnapshotN);
+      const getRes = await transport.request("GET", `${dir}/${snapRel}`);
+      if (getRes.status !== 200) return fail(transportErrorText(getRes, "Скачивание снапшота"));
+      const snapText = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(config.familyId, snapRel));
+      const snapshot = parseSnapshotFile(snapRel, snapText);
+      for (const [store, entities] of Object.entries(snapshot.entities)) {
+        if (!SYNCED_STORES.includes(store as SyncedStore)) continue;
+        const localMap = localByStore.get(store as StoreName)!;
+        const { toWrite } = mergeRemoteChanges(localMap, entities as SyncableEntity[]);
+        for (const e of toWrite) addWinner(store, e);
+      }
+      Object.assign(covered, snapshot.covered);
+      snapshotN = maxSnapshotN;
+    }
+
+    // 2c. Батчи других устройств. Depth:1 отдаёт КАТАЛОГИ устройств
+    // (batches/<dev>/), поэтому нужен второй PROPFIND на каждый каталог
+    // (≤ 10 устройств → ≤ 11 запросов).
+    const batchesRes = await transport.request("PROPFIND", `${dir}/batches/`, utf8Bytes(""));
+    if (batchesRes.status !== 207 && batchesRes.status !== 200 && batchesRes.status !== 404) {
+      return fail(transportErrorText(batchesRes, "Список батчей недоступен"));
+    }
+    const batchesList = batchesRes.status === 404 ? [] : parsePropfindHrefs(bodyText(batchesRes));
+    const batchRels: string[] = [];
+    for (const p of batchesList) {
+      const rel = p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p;
+      if (parseBatchName(rel)) {
+        batchRels.push(rel); // файлы лежат прямо в batches/ (фолбэк)
+        continue;
+      }
+      // Каталог устройства batches/<dev> — читаем его содержимое.
+      const devDir = /^batches\/([^/]+)$/.exec(rel);
+      if (!devDir) continue;
+      const subRes = await transport.request("PROPFIND", `${dir}/${rel}/`, utf8Bytes(""));
+      if (subRes.status === 404) continue;
+      if (subRes.status !== 207 && subRes.status !== 200) {
+        return fail(transportErrorText(subRes, `Список батчей устройства ${devDir[1]}`));
+      }
+      for (const sub of parsePropfindHrefs(bodyText(subRes))) {
+        const subRel = sub.startsWith(`${dir}/`) ? sub.slice(dir.length + 1) : sub;
+        if (parseBatchName(subRel)) batchRels.push(subRel);
+      }
+    }
+    const sortedRels = sortBatchPaths(batchRels).slice(0, MAX_PULL_BATCHES);
+    for (const rel of sortedRels) {
+      const info = parseBatchName(rel)!;
+      if (info.deviceId === identity.deviceId) {
+        // Свои батчи уже локально применены при записи.
+        acked[info.deviceId] = Math.max(acked[info.deviceId] ?? 0, info.seq);
+        continue;
+      }
+      if ((covered[info.deviceId] ?? 0) >= info.seq) continue; // внутри снапшота
+      if ((acked[info.deviceId] ?? 0) >= info.seq) continue; // уже применён ранее
+      const getRes = await transport.request("GET", `${dir}/${rel}`);
+      if (getRes.status !== 200) return fail(transportErrorText(getRes, `Скачивание ${rel}`));
+      const batchText = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(config.familyId, rel));
+      const batch = parseBatchFile(rel, batchText);
+      batchCache.set(rel, batch);
+      appliedBatchTimes.push(batch.createdAt);
+      const changes = filterBatchChanges(batch.changes);
+      for (const c of changes) {
+        const localMap = localByStore.get(c.store as StoreName)!;
+        const { toWrite } = mergeRemoteChanges(localMap, [c.entity as SyncableEntity]);
+        for (const e of toWrite) addWinner(c.store, e);
+        // Свежая запись становится локальным контекстом для последующих батчей.
+        localMap.set((c.entity as SyncableEntity).id, c.entity as SyncableEntity);
+      }
+      acked[info.deviceId] = Math.max(acked[info.deviceId] ?? 0, info.seq);
+      pulled += changes.length;
+    }
+
+    // 3. Запись победителей: ОДНА транзакция на все затронутые store (T2.3).
+    if (winnersByStore.size > 0) {
+      const stores = [...winnersByStore.keys()];
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([...stores, STORE.localSettings], "readwrite");
+        for (const store of stores) {
+          const os = tx.objectStore(store);
+          for (const entity of winnersByStore.get(store)!) os.put(entity);
+        }
+        const localNow = tx.objectStore(STORE.localSettings).get(local.deviceId);
+        localNow.onsuccess = () => {
+          const cur = localNow.result as LocalDeviceSettings | undefined;
+          if (!cur) return;
+          const nextSync: LocalSyncState = {
+            ...(cur.sync ?? syncState),
+            acked,
+            snapshotN,
+          };
+          tx.objectStore(STORE.localSettings).put({ ...cur, sync: nextSync });
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+    }
+
+    // 4. Указатель (ack): последняя видимая точка этого устройства (T2.1).
+    const pointer: SyncPointer = {
+      v: 1,
+      kind: "pointer",
+      deviceId: identity.deviceId,
+      lastSeenAt: nowIso,
+      acked,
+      snapshotN,
+    };
+    const pointerRel = pointerPath(identity.deviceId);
+    const pointerEnvelope = await encryptForFamily(familyKey, JSON.stringify(pointer), syncAad(config.familyId, pointerRel));
+    const putPointerRes = await transport.request("PUT", `${dir}/${pointerRel}`, utf8Bytes(JSON.stringify(pointerEnvelope)));
+    if (putPointerRes.status !== 201 && putPointerRes.status !== 204 && putPointerRes.status !== 200) {
+      return fail(transportErrorText(putPointerRes, "Запись указателя"));
+    }
+
+    // 5. Компактация: батчи, подтверждённые ВСЕМИ активными (не отозванными)
+    //    устройствами, сливаются в snapshot-N+1, затем батчи удаляются.
+    let compacted = 0;
+    if (batchRels.length >= COMPACT_AFTER_BATCHES) {
+      const deviceList = (await getAll<{ id: string; isRevoked?: boolean; deletedAt?: string | null }>(db, STORE.devices)).filter(
+        (d) => !d.deletedAt && !d.isRevoked,
+      );
+      const pointerRels = parsePropfindHrefs(bodyText(await transport.request("PROPFIND", `${dir}/pointers/`, utf8Bytes(""))))
+        .map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p))
+        .filter((n) => /^pointers\/[^/]+\.json$/.test(n));
+      const others: Record<string, SyncPointer> = {};
+      let allPointersRead = true;
+      for (const rel of pointerRels) {
+        const devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+        if (devId === identity.deviceId) continue;
+        const getRes = await transport.request("GET", `${dir}/${rel}`);
+        if (getRes.status !== 200) {
+          allPointersRead = false;
+          break;
+        }
+        try {
+          const text = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(config.familyId, rel));
+          const p = parsePointerFile(rel, text);
+          others[p.deviceId] = p;
+        } catch {
+          allPointersRead = false;
+          break;
+        }
+      }
+      // Кворум: указатель есть у КАЖДОГО активного устройства (кроме своего — он выше).
+      const quorum = deviceList.every((d) => d.id === identity.deviceId || others[d.id] !== undefined);
+      const batchInfos = batchRels.map((rel) => parseBatchName(rel)!).filter(Boolean);
+      const allAcked =
+        quorum &&
+        allPointersRead &&
+        batchInfos.every((b) =>
+          deviceList.every((d) => {
+            const a = d.id === identity.deviceId ? acked[d.id] ?? 0 : others[d.id]?.acked[b.deviceId] ?? 0;
+            return a >= b.seq;
+          }),
+        );
+      if (allAcked) {
+        const maxExistingN = Math.max(maxSnapshotN, snapshotN);
+        const nextN = maxExistingN + 1;
+        const snapRel = snapshotPath(nextN);
+        // Слитый итог: по каждому (store,id) — победитель по updatedAt/deviceId.
+        const merged = new Map<string, SyncableEntity>();
+        for (const rel of batchRels) {
+          let batch = batchCache.get(rel);
+          if (!batch) {
+            const getRes = await transport.request("GET", `${dir}/${rel}`);
+            if (getRes.status !== 200) return fail(transportErrorText(getRes, `Скачивание ${rel} (компактация)`));
+            const text = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(config.familyId, rel));
+            batch = parseBatchFile(rel, text);
+          }
+          for (const c of filterBatchChanges(batch.changes)) {
+            const e = c.entity as SyncableEntity;
+            const prev = merged.get(`${c.store}:${e.id}`);
+            // Тот же LWW, что и в merge.ts (tombstone-aware), — единая семантика.
+            if (!prev || remoteWins(prev, e)) merged.set(`${c.store}:${e.id}`, e);
+          }
+        }
+        const entities: Record<string, SyncableEntity[]> = {};
+        for (const [key, entity] of merged) {
+          const store = key.slice(0, key.lastIndexOf(":"));
+          (entities[store] ??= []).push(entity);
+        }
+        const coveredAll: Record<string, number> = {};
+        for (const b of batchInfos) coveredAll[b.deviceId] = Math.max(coveredAll[b.deviceId] ?? 0, b.seq);
+        const snapshot = { v: 1 as const, kind: "snapshot" as const, snapshotN: nextN, createdAt: nowIso, covered: coveredAll, entities };
+        const envelope = await encryptForFamily(familyKey, JSON.stringify(snapshot), syncAad(config.familyId, snapRel));
+        const putSnapRes = await transport.request("PUT", `${dir}/${snapRel}`, utf8Bytes(JSON.stringify(envelope)));
+        if (putSnapRes.status !== 201 && putSnapRes.status !== 204 && putSnapRes.status !== 200) {
+          return fail(transportErrorText(putSnapRes, "Сохранение снапшота"));
+        }
+        snapshotN = nextN;
+        // Удаление подтверждённых батчей (лимит 200 за цикл — остальное на следующий раз).
+        for (const rel of sortBatchPaths(batchRels).slice(0, 200)) {
+          const delRes = await transport.request("DELETE", `${dir}/${rel}`);
+          if (delRes.status === 204 || delRes.status === 200 || delRes.status === 404) compacted += 1;
+        }
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction([STORE.localSettings], "readwrite");
+          const getReq = tx.objectStore(STORE.localSettings).get(local.deviceId);
+          getReq.onsuccess = () => {
+            const cur = getReq.result as LocalDeviceSettings | undefined;
+            if (!cur) return;
+            tx.objectStore(STORE.localSettings).put({
+              ...cur,
+              sync: { ...(cur.sync ?? syncState), acked, snapshotN },
+            });
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+        });
+      }
+    }
+
+    // 6. Итог: lastSyncAt/lastOutcome (T2.6) + дрейф часов (T2.7).
+    const driftMs = detectClockDrift(nowIso, appliedBatchTimes);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE.localSettings], "readwrite");
+      const getReq = tx.objectStore(STORE.localSettings).get(local.deviceId);
+      getReq.onsuccess = () => {
+        const cur = getReq.result as LocalDeviceSettings | undefined;
+        if (!cur) return;
+        const prev = cur.sync ?? syncState;
+        tx.objectStore(STORE.localSettings).put({
+          ...cur,
+          sync: { ...prev, acked, snapshotN, lastSyncAt: nowIso, lastOutcome: { at: nowIso, ok: true, pushed, pulled, compacted, driftMs } },
+        });
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    if (pulled > 0 || compacted > 0) {
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("kaznachei-data-changed"));
+      }
+    }
+    return { status: "ok", pushed, pulled, compacted, driftMs };
+  } catch (e) {
+    return fail(e instanceof Error ? e.message : "Неизвестная ошибка синхронизации");
+  }
+}
+
+/** Краткая сводка указателей других устройств (для экрана «Устройства», T2.6). */
+export async function loadOtherPointers(transport: SyncTransport, familyKey: string, familyId: string, ownDeviceId: string): Promise<SyncPointer[]> {
+  const dir = familyDir(familyId);
+  const out: SyncPointer[] = [];
+  const pointerRels = parsePropfindHrefs(bodyText(await transport.request("PROPFIND", `${dir}/pointers/`, utf8Bytes(""))))
+    .map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p))
+    .filter((n) => /^pointers\/[^/]+\.json$/.test(n));
+  for (const rel of pointerRels) {
+    const devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+    if (devId === ownDeviceId) continue;
+    const getRes = await transport.request("GET", `${dir}/${rel}`);
+    if (getRes.status !== 200) continue;
+    try {
+      const text = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(familyId, rel));
+      out.push(parsePointerFile(rel, text));
+    } catch {
+      // битый/чужой указатель — пропускаем (не блокируем экран)
+    }
+  }
+  return out;
+}
+
+/** Реестр типов для тестов: выгрузка сущности через repo-тип (не используется в рантайме). */
+export type { SyncOutboxItem as SyncOutboxItemType };
+export { padSeq };

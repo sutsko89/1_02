@@ -15,11 +15,13 @@ import { SwipeRow } from "@/components/swipe-row";
 import { QuickInputSheet } from "@/components/quick-input";
 import { AccountDialog, TransactionDialog } from "@/components/dialogs";
 import { confirmRequest, toast } from "@/components/feedback";
-import { Account, Category, EnrichedTx, Tag } from "@/types-ui";
+import { Account, Category, EnrichedTx, Member, Tag } from "@/types-ui";
 import { buildCsv } from "@/domain/csv";
 import { saveOrDownload } from "@/domain/bridge";
+import { filterTxByScope } from "@/domain/sync/scope";
+import { ScopeFilter } from "@/db/schema";
 import { formatMoney } from "@/domain/money";
-import { dayLabel, todayIso } from "@/domain/format";
+import { dayLabel, localIso, todayIso } from "@/domain/format";
 import { totalsByType } from "@/domain/balance";
 import { debounceSearch } from "@/domain/search";
 import {
@@ -28,6 +30,7 @@ import {
   duplicateTransactionToday,
   listAccounts,
   listCategories,
+  listMembers,
   listTags,
   listTemplates,
   listTransactions,
@@ -47,7 +50,7 @@ const PERIOD_LABELS: Record<Period, string> = {
 const UNDO_TOAST_MS = 5000; // T1.6.3: окно отмены 5 секунд
 
 function periodRange(period: Period, customFrom: string, customTo: string): { from: string; to: string } {
-  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const iso = localIso; // v1.6.0: локальный календарный день (UTC-срез во Владивостоке до 10:00 давал «вчера»)
   const now = new Date();
   if (period === "day") {
     const t = iso(now);
@@ -82,6 +85,11 @@ export function OperationsTab(): ReactNode {
   const [typeFilter, setTypeFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
   const [tagFilter, setTagFilter] = useState("");
+  // Этап 2 (T2.4): единый ScopeFilter + фильтр автора операций.
+  const [members, setMembers] = useState<Member[]>([]);
+  const [currentMemberId, setCurrentMemberId] = useState("");
+  const [scope, setScope] = useState<ScopeFilter | "">("");
+  const [authorFilter, setAuthorFilter] = useState<"all" | string>("all");
   const [quickOpen, setQuickOpen] = useState(false);
   const [txOpen, setTxOpen] = useState(false);
   const [txEditing, setTxEditing] = useState<EnrichedTx | null>(null);
@@ -107,16 +115,21 @@ export function OperationsTab(): ReactNode {
       search: search.trim() || undefined,
     });
     setTransactions(txs);
-    const [cats, accs, tagList, fs] = await Promise.all([
+    const [cats, accs, tagList, fs, ms, local] = await Promise.all([
       listCategories({ activeOnly: true }),
       listAccounts(),
       listTags(),
       import("@/db/db").then((m) => m.loadFamilySettings(getDb())),
+      listMembers(),
+      import("@/db/db").then((m) => m.loadLocalSettings(getDb())),
     ]);
     setCategories(cats);
     setAccounts(accs);
     setTags(tagList);
+    setMembers(ms);
+    setCurrentMemberId(local.currentMemberId);
     setBaseCurrency(fs.baseCurrency || "RUB");
+    setScope((prev) => prev || (fs.defaultScopeFilter as ScopeFilter) || "shared_and_mine");
     setBalances(await balancesForAccounts(accs));
   }, [period, customFrom, customTo, typeFilter, categoryFilter, tagFilter, accountFilter, search]);
 
@@ -137,15 +150,23 @@ export function OperationsTab(): ReactNode {
     debouncer.current.push(value);
   }
 
+  // Этап 2 (T2.4): видимые операции = scope-фильтр счетов + фильтр автора.
+  const visibleTxs = useMemo(() => {
+    let out = transactions;
+    if (scope !== "" && scope !== "all_family") out = filterTxByScope(out, accounts, currentMemberId, scope);
+    if (authorFilter !== "all") out = out.filter((t) => t.authorId === authorFilter);
+    return out;
+  }, [transactions, accounts, currentMemberId, scope, authorFilter]);
+
   // Сводка СТРОГО по отфильтрованному набору (T1.6.2).
   const summary = useMemo(() => {
-    const t = totalsByType(transactions);
+    const t = totalsByType(visibleTxs);
     return { income: t.income, expense: t.expense, fees: t.transferFees, balance: t.net };
-  }, [transactions]);
+  }, [visibleTxs]);
 
   const groups = useMemo(() => {
     const byDate = new Map<string, { income: number; expense: number; items: EnrichedTx[] }>();
-    for (const t of transactions) {
+    for (const t of visibleTxs) {
       const g = byDate.get(t.date) ?? { income: 0, expense: 0, items: [] };
       if (t.type === "income") g.income += t.amountMinor;
       else if (t.type === "expense") g.expense += t.amountMinor;
@@ -153,7 +174,7 @@ export function OperationsTab(): ReactNode {
       byDate.set(t.date, g);
     }
     return Array.from(byDate.entries()).sort((a, b) => (a[0] < b[0] ? 1 : -1));
-  }, [transactions]);
+  }, [visibleTxs]);
 
   // Плоский список строк для виртуализации (> 300 записей, T1.6.5).
   const rows = useMemo<Row[]>(() => {
@@ -176,7 +197,7 @@ export function OperationsTab(): ReactNode {
   });
 
   async function exportCsv(): Promise<void> {
-    const csv = buildCsv(transactions);
+    const csv = buildCsv(visibleTxs);
     const filename = `operations_${todayIso()}.csv`;
     const mode = saveOrDownload(filename, csv, "text/csv");
     if (mode === "bridge") toast("Файл сохранён в Downloads", "success");
@@ -230,6 +251,15 @@ export function OperationsTab(): ReactNode {
             {t.type === "transfer" ? `${t.accountName || "—"} → ${t.accountToName || "—"}` : t.categoryName || "—"}
           </p>
           <p className="truncate text-xs text-muted">
+            {members.length > 1 && membersMap.get(t.authorId) && (
+              <span
+                className="mr-1 inline-flex h-4 w-4 translate-y-[2px] items-center justify-center rounded-full text-[9px] font-bold text-white"
+                style={{ backgroundColor: membersMap.get(t.authorId)!.color }}
+                title={membersMap.get(t.authorId)!.name}
+              >
+                {membersMap.get(t.authorId)!.avatarInitial}
+              </span>
+            )}
             {t.date}
             {t.description ? ` · ${t.description}` : ""}
             {t.tagNames.length > 0 ? ` · ${t.tagNames.map((n) => `#${n}`).join(" ")}` : ""}
@@ -266,6 +296,15 @@ export function OperationsTab(): ReactNode {
   const chipOff = `${chipBase} bg-surface-2 text-muted active:bg-surface-3`;
   const chipOn = `${chipBase} bg-emerald-600 text-white`;
 
+  const membersMap = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
+
+  const SCOPE_LABELS: Array<{ value: ScopeFilter; label: string }> = [
+    { value: "shared_and_mine", label: "Общие и мои" },
+    { value: "shared_only", label: "Только общие" },
+    { value: "all_family", label: "Вся семья" },
+    { value: "mine_only", label: "Только мои" },
+  ];
+
   return (
     <div className="mx-auto max-w-md px-4 py-4">
       {/* Счета */}
@@ -300,6 +339,39 @@ export function OperationsTab(): ReactNode {
           + Счёт
         </button>
       </div>
+
+      {/* ScopeFilter (T2.4): единый фильтр видимости счетов */}
+      <div className="no-scrollbar mb-2 flex gap-2 overflow-x-auto pb-1">
+        {SCOPE_LABELS.map((s) => (
+          <button key={s.value} onClick={() => setScope(s.value)} className={scope === s.value ? chipOn : chipOff}>
+            {s.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Фильтр автора (T2.4 п.4): кто платил, в том числе с общего счёта */}
+      {members.length > 1 && (
+        <div className="no-scrollbar mb-3 flex gap-2 overflow-x-auto pb-1">
+          <button onClick={() => setAuthorFilter("all")} className={authorFilter === "all" ? chipOn : chipOff}>
+            Все авторы
+          </button>
+          {members.map((m) => (
+            <button
+              key={m.id}
+              onClick={() => setAuthorFilter(m.id)}
+              className={`flex items-center gap-1.5 ${authorFilter === m.id ? chipOn : chipOff}`}
+            >
+              <span
+                className="flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-bold text-white"
+                style={{ backgroundColor: m.color }}
+              >
+                {m.avatarInitial}
+              </span>
+              {m.name}
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Сводка периода — строго по отфильтрованному набору */}
       <div className="mb-4 grid grid-cols-4 gap-2 rounded-xl bg-surface p-3 shadow-sm">

@@ -13,6 +13,7 @@ import { StatisticsTab } from "./tabs/stats";
 import { BudgetsTab } from "./tabs/budgets";
 import { TemplatesTab } from "./tabs/templates";
 import { SettingsTab } from "./tabs/settings";
+import { SyncIndicator, SyncStatusContext } from "./tabs/sync";
 import { QuickInputSheet } from "./quick-input";
 import {
   ensureMigrated,
@@ -22,7 +23,8 @@ import {
   openDb,
 } from "@/db/db";
 import { applyDueRecurring, collectDueRecurring, setDb, setRepoContext } from "@/db/repo";
-import { todayIso } from "@/domain/format";
+import { SyncStatus, createSyncController, setActiveSyncController } from "@/domain/sync/controller";
+import { localTodayIso, todayIso } from "@/domain/format";
 import { APP_VERSION } from "@/domain/updates";
 import { applyTheme, themeFromStorage, type Theme } from "@/domain/theme";
 
@@ -43,6 +45,7 @@ export function App(): ReactNode {
   const [snapshotAvailable, setSnapshotAvailable] = useState(false);
   const [tab, setTab] = useState<TabKey>("operations");
   const [quickOpen, setQuickOpen] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const themeRef = useRef<Theme>("system");
   const [migrationBanner, setMigrationBanner] = useState(false);
 
@@ -61,6 +64,21 @@ export function App(): ReactNode {
           loadFamilySettings(db),
         ]);
         setRepoContext({ deviceId: local.deviceId, authorId: member.id, baseCurrency: family.baseCurrency });
+        // Этап 2 (T2.3/T2.6): контроллер синка — старт, триггеры, статус для индикатора.
+        const controller = createSyncController(db, (st) => setSyncStatus(st));
+        setActiveSyncController(controller);
+        controller.start();
+        // Смена профиля (T2.4) — перечитываем authorId для контекста репозитория.
+        window.addEventListener("kaznachei-member-changed", () => {
+          void (async () => {
+            try {
+              const fresh = await loadMember(db);
+              setRepoContext({ deviceId: local.deviceId, authorId: fresh.id, baseCurrency: family.baseCurrency });
+            } catch {
+              // профиль мог быть удалён — контекст прежний
+            }
+          })();
+        });
         themeRef.current = local.theme;
         applyTheme(local.theme);
         const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -155,7 +173,7 @@ export function App(): ReactNode {
   }
 
   return (
-    <>
+    <SyncStatusContext.Provider value={{ status: syncStatus }}>
       <div className="flex h-dvh flex-col bg-bg">
         <header className="safe-top flex items-center justify-between border-b border-line bg-surface px-4 py-3">
           <div className="flex items-center gap-2">
@@ -164,6 +182,7 @@ export function App(): ReactNode {
             </div>
             <h1 className="text-lg font-semibold text-main">Казначей</h1>
           </div>
+          <SyncIndicator />
         </header>
 
         {migrationBanner && bannerVisible && snapshotAvailable && (
@@ -178,7 +197,7 @@ export function App(): ReactNode {
                     const { buildSnapshotJson } = await import("@/db/db");
                     const { saveOrDownload } = await import("@/domain/bridge");
                     const json = await buildSnapshotJson(globalThis.__kaznacheiDb!);
-                    const date = new Date().toISOString().slice(0, 10);
+                    const date = localTodayIso(); // v1.6.0: локальная дата в имени файла
                     const mode = saveOrDownload(`kaznachei_v1_snapshot_${date}.json`, json, "application/json");
                     if (mode === "bridge") toast("Снимок v1 сохранён в Downloads", "success");
                   })()
@@ -242,6 +261,6 @@ export function App(): ReactNode {
       <ConfirmHost />
       <ToastHost />
       <span className="hidden">{APP_VERSION}</span>
-    </>
+    </SyncStatusContext.Provider>
   );
 }

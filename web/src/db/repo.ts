@@ -12,6 +12,7 @@ import {
   Account,
   Budget,
   Category,
+  Device,
   FamilySettings,
   LocalDeviceSettings,
   Member,
@@ -28,8 +29,9 @@ import {
   deleteKey,
   getAll,
   getOne,
-  putMany,
   putOne,
+  putManyWithOutbox,
+  putWithOutbox,
 } from "./db";
 import { uuid, recurringTxId } from "./ids";
 import { accountBalance as domainAccountBalance } from "@/domain/balance";
@@ -47,6 +49,11 @@ let ctx: RepoContext | null = null;
 
 export function setRepoContext(value: RepoContext): void {
   ctx = value;
+}
+
+/** Текущий контекст (v1.6.0): для бэкапа/синка; null до установки. */
+export function getRepoContext(): RepoContext | null {
+  return ctx;
 }
 
 function requireCtx(): RepoContext {
@@ -102,15 +109,19 @@ export async function saveAccount(input: Partial<Account> & { id?: string }): Pr
     isArchived: input.isArchived ?? existing?.isArchived ?? false,
     includeInTotal: input.includeInTotal ?? existing?.includeInTotal ?? true,
   } as Account) as Account;
-  await putOne(getDb(), STORE.accounts, stamp(account) as unknown as Account);
-  return account;
+  // Этап 2: сущность + outbox в одной транзакции; один stamp — updatedAt
+  // в outbox совпадает с записанной сущностью.
+  const savedAccount = stamp(account) as unknown as Account;
+  await putWithOutbox(getDb(), STORE.accounts, savedAccount, savedAccount.id, savedAccount.updatedAt);
+  return savedAccount;
 }
 
 /** Мягкое удаление счёта (операции сохраняются, счёт помечается удалённым). */
 export async function deleteAccount(id: string): Promise<void> {
   const existing = await getOne<Account>(getDb(), STORE.accounts, id);
   if (!existing) return;
-  await putOne(getDb(), STORE.accounts, stamp({ ...existing, isArchived: true }, true));
+  const tombstoneAccount = stamp({ ...existing, isArchived: true }, true);
+  await putWithOutbox(getDb(), STORE.accounts, tombstoneAccount, tombstoneAccount.id, tombstoneAccount.updatedAt);
 }
 
 // ---------------------------------------------------------------------------
@@ -140,8 +151,9 @@ export async function saveCategory(input: Partial<Category> & { id?: string }): 
     sortOrder: input.sortOrder ?? existing?.sortOrder ?? 0,
     isArchived: input.isArchived ?? existing?.isArchived ?? false,
   } as Category) as Category;
-  await putOne(getDb(), STORE.categories, stamp(category) as unknown as Category);
-  return category;
+  const savedCategory = stamp(category) as unknown as Category;
+  await putWithOutbox(getDb(), STORE.categories, savedCategory, savedCategory.id, savedCategory.updatedAt);
+  return savedCategory;
 }
 
 /**
@@ -151,7 +163,8 @@ export async function saveCategory(input: Partial<Category> & { id?: string }): 
 export async function archiveCategory(id: string, archived = true): Promise<void> {
   const existing = await getOne<Category>(getDb(), STORE.categories, id);
   if (!existing) return;
-  await putOne(getDb(), STORE.categories, stamp({ ...existing, isArchived: archived }));
+  const archivedCategory = stamp({ ...existing, isArchived: archived });
+  await putWithOutbox(getDb(), STORE.categories, archivedCategory, archivedCategory.id, archivedCategory.updatedAt);
 }
 
 /**
@@ -167,7 +180,8 @@ export async function deleteCategory(id: string): Promise<void> {
   if (txs.some((t) => t.categoryId === id && !t.deletedAt)) {
     throw new Error("Категория с операциями не удаляется — используйте архивацию");
   }
-  await putOne(getDb(), STORE.categories, stamp(existing, true));
+  const tombstoneCategory = stamp(existing, true);
+  await putWithOutbox(getDb(), STORE.categories, tombstoneCategory, tombstoneCategory.id, tombstoneCategory.updatedAt);
 }
 
 // ---------------------------------------------------------------------------
@@ -197,15 +211,17 @@ export async function saveTag(input: Partial<Tag> & { id?: string; name: string 
     name,
     color: input.color ?? existing?.color ?? "#2E7D32",
   } as Tag) as Tag;
-  await putOne(getDb(), STORE.tags, stamp(tag) as unknown as Tag);
-  return tag;
+  const savedTag = stamp(tag) as unknown as Tag;
+  await putWithOutbox(getDb(), STORE.tags, savedTag, savedTag.id, savedTag.updatedAt);
+  return savedTag;
 }
 
 /** Мягкое удаление тега (tombstone); ссылки в операциях остаются (фильтр пуст). */
 export async function deleteTag(id: string): Promise<void> {
   const existing = await getOne<Tag>(getDb(), STORE.tags, id);
   if (!existing) return;
-  await putOne(getDb(), STORE.tags, stamp(existing, true));
+  const tombstoneTag = stamp(existing, true);
+  await putWithOutbox(getDb(), STORE.tags, tombstoneTag, tombstoneTag.id, tombstoneTag.updatedAt);
 }
 
 // ---------------------------------------------------------------------------
@@ -363,8 +379,9 @@ export async function saveTransaction(input: TxInput, existingId?: string): Prom
     receiptId: existing?.receiptId ?? null,
     id: existingId ?? uuid(),
   } as Transaction) as Transaction;
-  await putOne(getDb(), STORE.transactions, stamp(tx) as unknown as Transaction);
-  return tx;
+  const savedTx = stamp(tx) as unknown as Transaction;
+  await putWithOutbox(getDb(), STORE.transactions, savedTx, savedTx.id, savedTx.updatedAt);
+  return savedTx;
 }
 
 export async function saveManyTransactions(items: TxInput[]): Promise<Transaction[]> {
@@ -399,22 +416,25 @@ export async function saveManyTransactions(items: TxInput[]): Promise<Transactio
       } as unknown as Transaction),
     );
   }
-  await putMany(getDb(), STORE.transactions, txs.map((t) => stamp(t) as unknown as Transaction));
-  return txs;
+  const stamped = txs.map((t) => stamp(t) as unknown as Transaction);
+  await putManyWithOutbox(getDb(), STORE.transactions, stamped, (item) => (item as Transaction).updatedAt);
+  return stamped;
 }
 
 /** Мягкое удаление операции (tombstone). */
 export async function deleteTransaction(id: string): Promise<void> {
   const existing = await getOne<Transaction>(getDb(), STORE.transactions, id);
   if (!existing) return;
-  await putOne(getDb(), STORE.transactions, stamp(existing, true));
+  const tombstoneTx = stamp(existing, true);
+  await putWithOutbox(getDb(), STORE.transactions, tombstoneTx, tombstoneTx.id, tombstoneTx.updatedAt);
 }
 
 /** Отмена мягкого удаления (Undo свайпа, T1.6.3). */
 export async function restoreTransaction(id: string): Promise<void> {
   const existing = await getOne<Transaction>(getDb(), STORE.transactions, id);
   if (!existing) return;
-  await putOne(getDb(), STORE.transactions, stamp({ ...existing }, false));
+  const restoredTx = stamp({ ...existing }, false);
+  await putWithOutbox(getDb(), STORE.transactions, restoredTx, restoredTx.id, restoredTx.updatedAt);
 }
 
 /** Дублирование операции на сегодня (свайп вправо, T1.6.3). */
@@ -523,14 +543,16 @@ export async function saveRecurringRule(input: Partial<RecurringRule> & { id?: s
     skippedDates: input.skippedDates ?? existing?.skippedDates ?? [],
     isPaused: input.isPaused ?? existing?.isPaused ?? false,
   } as RecurringRule) as RecurringRule;
-  await putOne(getDb(), STORE.recurringRules, stamp(rule) as unknown as RecurringRule);
-  return rule;
+  const savedRule = stamp(rule) as unknown as RecurringRule;
+  await putWithOutbox(getDb(), STORE.recurringRules, savedRule, savedRule.id, savedRule.updatedAt);
+  return savedRule;
 }
 
 export async function deleteRecurringRule(id: string): Promise<void> {
   const existing = await getOne<RecurringRule>(getDb(), STORE.recurringRules, id);
   if (!existing) return;
-  await putOne(getDb(), STORE.recurringRules, stamp(existing, true));
+  const tombstoneRule = stamp(existing, true);
+  await putWithOutbox(getDb(), STORE.recurringRules, tombstoneRule, tombstoneRule.id, tombstoneRule.updatedAt);
 }
 
 /** Ближайшая будущая дата платежа правила (после today, с учётом skippedDates). */
@@ -741,7 +763,10 @@ export async function upsertBudget(
     // v1.5.1: tombstone вместо жёсткого удаления (подготовка к синку
     // Этапа 2 — удалённый лимит уходит в sync как deletedAt-запись;
     // budgetsForMonth/listTransactions tombstones не показывают).
-    if (existing) await putOne(db, STORE.budgets, stamp(existing, true));
+    if (existing) {
+      const tombstoneBudget = stamp(existing, true);
+      await putWithOutbox(db, STORE.budgets, tombstoneBudget, tombstoneBudget.id, tombstoneBudget.updatedAt);
+    }
     return;
   }
   const budget: Budget = stamp({
@@ -755,7 +780,8 @@ export async function upsertBudget(
     rolloverEnabled: opts.rolloverEnabled ?? existing?.rolloverEnabled ?? false,
     isLocked: false,
   } as Budget) as Budget;
-  await putOne(db, STORE.budgets, stamp(budget) as unknown as Budget);
+  const savedBudget = stamp(budget) as unknown as Budget;
+  await putWithOutbox(db, STORE.budgets, savedBudget, savedBudget.id, savedBudget.updatedAt);
 }
 
 // ---------------------------------------------------------------------------
@@ -766,7 +792,7 @@ export async function saveFamilySettings(patch: Partial<FamilySettings>): Promis
   const { loadFamilySettings } = await import("./db");
   const fs = await loadFamilySettings(getDb());
   const updated = stamp({ ...fs, ...patch, id: "family_settings" as const }) as FamilySettings;
-  await putOne(getDb(), STORE.familySettings, updated);
+  await putWithOutbox(getDb(), STORE.familySettings, updated, updated.id, updated.updatedAt);
   if (patch.baseCurrency) {
     ctx = ctx ? { ...ctx, baseCurrency: patch.baseCurrency } : ctx;
   }
@@ -792,6 +818,58 @@ export async function saveLastUsedAccount(
     ...local,
     lastUsedAccountByType: { ...local.lastUsedAccountByType, [type]: accountId },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Members и Devices (T2.4/T2.6): профили участников и устройства семьи
+// ---------------------------------------------------------------------------
+
+export async function listMembers(): Promise<Member[]> {
+  const all = await getAll<Member>(getDb(), STORE.members);
+  return all.filter((m) => !m.deletedAt).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function saveMember(input: Partial<Member> & { id?: string }): Promise<Member> {
+  const existing = input.id ? await getOne<Member>(getDb(), STORE.members, input.id) : undefined;
+  const member = stamp({
+    ...(existing ?? {}),
+    ...input,
+    id: input.id ?? uuid(),
+    name: (input.name ?? existing?.name ?? "").trim() || "Участник",
+    color: input.color ?? existing?.color ?? "#0EA5E9",
+    avatarInitial: (input.avatarInitial ?? existing?.avatarInitial ?? "?").slice(0, 1).toUpperCase(),
+  } as Member) as Member;
+  await putWithOutbox(getDb(), STORE.members, member, member.id, member.updatedAt);
+  return member;
+}
+
+export async function listDevices(): Promise<Device[]> {
+  const all = await getAll<Device>(getDb(), STORE.devices);
+  return all.filter((d) => !d.deletedAt);
+}
+
+export async function saveDevice(input: Partial<Device> & { id?: string }): Promise<Device> {
+  const existing = input.id ? await getOne<Device>(getDb(), STORE.devices, input.id) : undefined;
+  const device = stamp({
+    ...(existing ?? {}),
+    ...input,
+    id: input.id ?? uuid(),
+    memberId: input.memberId ?? existing?.memberId ?? requireCtx().authorId,
+    label: (input.label ?? existing?.label ?? "Устройство").trim() || "Устройство",
+    platform: input.platform ?? existing?.platform ?? "web",
+    lastSeenAt: input.lastSeenAt ?? existing?.lastSeenAt ?? nowUtc(),
+    isRevoked: input.isRevoked ?? existing?.isRevoked ?? false,
+  } as Device) as Device;
+  await putWithOutbox(getDb(), STORE.devices, device, device.id, device.updatedAt);
+  return device;
+}
+
+/** «Отключить устройство» (T2.6): isRevoked = true, из кворума компактации исключено. */
+export async function revokeDevice(id: string): Promise<void> {
+  const existing = await getOne<Device>(getDb(), STORE.devices, id);
+  if (!existing) return;
+  const revoked = stamp({ ...existing, isRevoked: true }) as Device;
+  await putWithOutbox(getDb(), STORE.devices, revoked, revoked.id, revoked.updatedAt);
 }
 
 // ---------------------------------------------------------------------------

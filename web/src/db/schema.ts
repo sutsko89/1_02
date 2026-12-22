@@ -189,6 +189,44 @@ export interface LocalDeviceSettings {
   /** Служебные поля Этапа 0 (локальные, не синхронизируются). */
   migratedV1: boolean; // миграция v1 → v2 выполнена
   migrationSnapshotAt: string | null; // когда был сделан снимок v1
+  /**
+   * Конфиг синхронизации Этапа 2 (T2.1/T2.2): НЕ-секретные поля. Секреты
+   * (familyKey, пароль приложения Яндекса) на Android — в
+   * EncryptedSharedPreferences (мост secureGet/securePut), в браузере —
+   * в syncSecrets этого же объекта (IndexedDB same-origin, решение v1.6.0).
+   */
+  sync?: LocalSyncState;
+  /**
+   * Секреты синхронизации для БРАУЗЕРА (без нативного моста). На Android
+   * всегда пусто — там EncryptedSharedPreferences (T2.2).
+   */
+  syncSecrets?: { familyKey?: string; webdavCreds?: string };
+}
+
+/** Локальное состояние синхронизации устройства (не синхронизируется). */
+export interface LocalSyncState {
+  enabled: boolean;
+  familyId: string; // имя каталога на Диске: /Kaznachei/<familyId>/
+  webdavLogin: string; // логин Яндекса (не секрет)
+  label: string; // имя семьи (для списка устройств)
+  connectedAt: string; // UTC ISO
+  lastSyncAt: string | null; // UTC ISO последней успешной попытки
+  lastOutcome: SyncOutcome | null;
+  /** deviceId источника → максимальный применённый seq его батчей (T2.1). */
+  acked: Record<string, number>;
+  /** Последний применённый snapshot (компактация). */
+  snapshotN: number;
+}
+
+/** Итог последней попытки синка (для индикатора статуса, T2.6). */
+export interface SyncOutcome {
+  at: string; // UTC ISO
+  ok: boolean;
+  pushed: number;
+  pulled: number;
+  compacted: number;
+  driftMs: number | null; // дрейф часов (null — в пределах порога)
+  error?: string; // текст ошибки при ok === false
 }
 
 export interface SyncOutboxItem {

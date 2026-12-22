@@ -10,6 +10,10 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- API 33+: уведомления о готовности обновления. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- v1.6.0 (T2.5): камера для сканирования QR-кода подключения устройства. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Камера не обязательна: подключение по QR возможно и вставкой кода. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
         android:allowBackup="false"

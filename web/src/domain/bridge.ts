@@ -19,6 +19,22 @@ export interface KaznacheiBridge {
   getAppVersion?(): string;
   /** Синхронизация фона root-контейнера с web-темой (v1.5.0, фикс insets). */
   setContainerBackground?(color: string): void;
+  // --- v1.6.0 (T2.1/T2.2) ---
+
+  /**
+   * Нативный WebDAV-запрос к Яндекс.Диску (CORS неприменим к нативному коду).
+   * path — относительный путь от корня Диска; bodyB64 — base64 тела (PUT).
+   * Allowlist строго https://webdav.yandex.ru/ (отдельный от обновлений);
+   * Authorization нативная сторона берёт сама из EncryptedSharedPreferences.
+   * Возвращает JSON {status, bodyBase64?, error?} или null на старой обёртке.
+   */
+  webdavRequest?(method: string, path: string, bodyB64?: string): string | null;
+  /** Секрет из EncryptedSharedPreferences (ключ семьи, пароль приложения). */
+  secureGet?(key: string): string | null;
+  /** Запись секрета: "ok" или текст ошибки. */
+  securePut?(key: string, value: string): string | null;
+  /** Удаление секрета: "ok" или текст ошибки. */
+  secureDelete?(key: string): string | null;
 }
 
 declare global {

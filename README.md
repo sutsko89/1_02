@@ -60,4 +60,13 @@ KEYSTORE_PASSWORD=... KEY_ALIAS=... KEY_PASSWORD=... \
 - Безопасность APK: `allowBackup=false`, `minSdk 24`/`targetSdk 35`, защита `UpdateCompleteReceiver` (pendingId из SharedPreferences), самообновление с allowlist домена и SHA-256 (`checksums.txt`), санитизация `saveFile`, закрытый файловый доступ WebView, отладка WebView только в debug-сборках.
 - Реконструкция исходников: PWA-код v1.4.0 восстановлен из задеплоенного бандла (согласовано с владельцем, вариант «Из деплоя PWA»).
 
+## Ключевые решения Этапа 2 (v1.6.0) — семейная синхронизация
+
+- **Транспорт: Яндекс.Диск WebDAV (Вариант B, 0 ₽ без VPS)** — immutable-батчи per-device (`batches/<deviceId>/<seq:12>.json`), указатели-acks, компактация при ≥ 40 батчах только после кворума всех активных устройств (`isRevoked` исключён). Нативный мост `KaznacheiBridge.webdavRequest`: allowlist строго `https://webdav.yandex.ru/` (отдельный от обновлений), методы PROPFIND/GET/PUT/DELETE/MKCOL, Authorization нативно из EncryptedSharedPreferences.
+- **E2E AES-256-GCM** (`web/src/domain/sync/crypto.ts`): уникальный iv на вызов, AAD = `kaznachei-sync-v1|familyId|fileName`; ключ семьи 32 байта (base64url); секреты: Android — EncryptedSharedPreferences (secureGet/securePut/secureDelete), браузер — IndexedDB.
+- **SyncEngine** (`web/src/domain/sync/`): сущность+outbox в одной транзакции (putWithOutbox), LWW с tombstone-временем `max(updatedAt, deletedAt)`, триггеры (старт/online/visibilitychange/data-changed debounce 3 c), backoff 5s→15s→60s→5m, дрейф часов (медиана, порог 2 мин), автобэкап перед первым синком.
+- **ScopeFilter** (`web/src/domain/sync/scope.ts`): единый в Операциях/Аналитике/Бюджетах, дефолт `shared_and_mine`; `visibility: "personal"` скрыт у других; фильтр автора + бейджи в ленте.
+- **QR-подключение** (T2.5): код `KAZ1.<base64url payload>` — камера (getUserMedia+jsQR) или вставка; лимит 10 активных устройств; QR скрывается при сворачивании.
+- Синк работает в APK (нативный мост); в браузере — понятная ошибка CORS (ограничение v1.6.0).
+
 Документация схемы данных: `docs/DATA_SCHEMA.md`. История релизов: `RELEASE_NOTES.md`.

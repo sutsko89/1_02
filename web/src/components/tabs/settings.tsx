@@ -14,12 +14,14 @@ import { ReactNode, useCallback, useEffect, useState } from "react";
 import { Select } from "@/components/ui";
 import { AccountDialog } from "@/components/dialogs";
 import { ConfirmHost, confirmRequest, toast } from "@/components/feedback";
+import { SyncSection } from "@/components/tabs/sync";
 import { Account, Category, Tag } from "@/types-ui";
 import { APP_VERSION, RELEASES_URL, UpdateInfo, checkForUpdates, startUpdate } from "@/domain/updates";
 import { applyTheme } from "@/domain/theme";
 import { CURRENCIES, formatMoney } from "@/domain/money";
 import { importCsv } from "@/domain/csv";
 import { buildBackupJson, parseBackup, restoreBackup, type RestoreMode } from "@/domain/backup";
+import { localTodayIso } from "@/domain/format";
 import { saveOrDownload } from "@/domain/bridge";
 import { CATEGORY_COLORS } from "@/domain/category-visuals";
 import {
@@ -28,6 +30,7 @@ import {
   listAccounts,
   listCategories,
   listTags,
+  getRepoContext,
   saveAccount,
   saveCategory,
   saveFamilySettings,
@@ -102,7 +105,7 @@ export function SettingsTab(): ReactNode {
   async function exportJson(): Promise<void> {
     const db = getDb();
     const payload = await buildBackupJson(db, APP_VERSION);
-    const date = new Date().toISOString().slice(0, 10);
+    const date = localTodayIso(); // v1.6.0: локальная дата в имени файла
     const mode = saveOrDownload(`kaznachei_backup_v2_${date}.json`, payload, "application/json");
     setLastBackup(new Date().toLocaleString("ru-RU"));
     toast(mode === "bridge" ? "Бэкап v2 сохранён в Downloads" : "Бэкап v2 скачан", "success");
@@ -120,10 +123,16 @@ export function SettingsTab(): ReactNode {
       // начала восстановления — сбой посреди restore больше не оставит
       // пользователя без копии (раньше файл писался ПОСЛЕ restoreBackup,
       // и прерванное восстановление теряло и старые данные, и копию).
-      const autoDate = new Date().toISOString().slice(0, 10);
+      const autoDate = localTodayIso(); // v1.6.0: локальная дата в имени файла
       const autoBackupJson = await buildBackupJson(db, APP_VERSION);
       saveOrDownload(`kaznachei_autobackup_${autoDate}.json`, autoBackupJson, "application/json");
-      const result = await restoreBackup(db, parsed.payload, mode, autoBackupJson);
+      // v1.6.0: identity текущего устройства — fallback family_settings при
+      // «Заменить всё» получает реальные deviceId/authorId вместо пустых строк.
+      const identity = getRepoContext();
+      const result = await restoreBackup(db, parsed.payload, mode, autoBackupJson, {
+        deviceId: identity?.deviceId ?? "",
+        authorId: identity?.authorId ?? "",
+      });
       toast(
         mode === "replace"
           ? `Заменено записей: ${result.written}. Автобэкап сохранён в Downloads`
@@ -217,7 +226,7 @@ export function SettingsTab(): ReactNode {
 
   async function exportV1Snapshot(): Promise<void> {
     const json = await buildSnapshotJson(getDb());
-    const date = new Date().toISOString().slice(0, 10);
+    const date = localTodayIso(); // v1.6.0: локальная дата в имени файла
     const mode = saveOrDownload(`kaznachei_v1_snapshot_${date}.json`, json, "application/json");
     if (mode === "bridge") toast("Снимок v1 сохранён в Downloads", "success");
   }
@@ -266,6 +275,9 @@ export function SettingsTab(): ReactNode {
           ))}
         </div>
       </section>
+
+      {/* Этап 2: семья и синхронизация (T2.1–T2.6) */}
+      <SyncSection />
 
       <section className={sectionCls}>
         <h2 className="mb-1 text-base font-semibold text-main">📅 Дата зарплаты</h2>

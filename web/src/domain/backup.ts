@@ -297,12 +297,18 @@ function remoteWins(remote: Record<string, unknown>, local: Record<string, unkno
  * сохранил файл в Downloads до начала записи) и возвращается вызывающему.
  * Текущее LocalDeviceSettings не перезаписывается: deviceId устройства и
  * настройки темы/локали сохраняются (identity устройства важнее бэкапа).
+ *
+ * v1.6.0: identity (deviceId/authorId текущего устройства) подставляется в
+ * fallback family_settings, когда в бэкапе «Заменить всё» нет family_settings:
+ * пустые строки ломали SyncableEntity-метаданные (не валидны как FK Member.id /
+ * Device.id при синке Этапа 2). identity передаёт UI из RepoContext.
  */
 export async function restoreBackup(
   db: IDBDatabase,
   payload: BackupPayload,
   mode: RestoreMode,
   prebuiltAutoBackup?: string,
+  identity?: { deviceId: string; authorId: string },
 ): Promise<RestoreResult> {
   const autoBackupJson = prebuiltAutoBackup ?? (await buildBackupJson(db));
   const data = payload.data;
@@ -340,8 +346,10 @@ export async function restoreBackup(
           defaultScopeFilter: "shared_and_mine",
           updatedAt: new Date().toISOString(),
           deletedAt: null,
-          deviceId: "",
-          authorId: "",
+          // v1.6.0: из текущего контекста устройства вместо пустых строк
+          // (пустые deviceId/authorId не валидны при синке Этапа 2).
+          deviceId: identity?.deviceId ?? "",
+          authorId: identity?.authorId ?? "",
         } satisfies FamilySettings);
         written += 1;
       }
