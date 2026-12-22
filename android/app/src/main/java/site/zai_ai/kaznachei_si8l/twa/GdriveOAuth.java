@@ -50,9 +50,17 @@ public final class GdriveOAuth {
         return new String[]{verifier, base64Url(sha256(verifier.getBytes(StandardCharsets.US_ASCII)))};
     }
 
-    /** URL страницы входа Google (открывается в Chrome Custom Tab). */
+    /** URL страницы входа Google (открывается в Chrome Custom Tab) — без state. */
     public static String authUrl(String clientId, String redirectUri, String codeChallenge) {
-        HttpUrl url = HttpUrl.parse("https://accounts.google.com/o/oauth2/v2/auth").newBuilder()
+        return authUrl(clientId, redirectUri, codeChallenge, null);
+    }
+
+    /**
+     * v1.7.1: URL страницы входа с CSRF-параметром state (случайное значение
+     * генерирует вызывающий код и сверяет его в loopback-редиректе).
+     */
+    public static String authUrl(String clientId, String redirectUri, String codeChallenge, String state) {
+        HttpUrl.Builder builder = HttpUrl.parse("https://accounts.google.com/o/oauth2/v2/auth").newBuilder()
                 .addQueryParameter("response_type", "code")
                 .addQueryParameter("client_id", clientId)
                 .addQueryParameter("redirect_uri", redirectUri)
@@ -61,9 +69,19 @@ public final class GdriveOAuth {
                 .addQueryParameter("prompt", "consent")
                 .addQueryParameter("include_granted_scopes", "false")
                 .addQueryParameter("code_challenge", codeChallenge)
-                .addQueryParameter("code_challenge_method", "S256")
-                .build();
-        return url.toString();
+                .addQueryParameter("code_challenge_method", "S256");
+        if (state != null && !state.isEmpty()) {
+            builder.addQueryParameter("state", state);
+        }
+        return builder.build().toString();
+    }
+
+    /** v1.7.1: CSRF-параметр state — 16 случайных байт в base64url (128 бит энтропии). */
+    public static String generateState() {
+        SecureRandom random = new SecureRandom();
+        byte[] bytes = new byte[16];
+        random.nextBytes(bytes);
+        return base64Url(bytes);
     }
 
     /**

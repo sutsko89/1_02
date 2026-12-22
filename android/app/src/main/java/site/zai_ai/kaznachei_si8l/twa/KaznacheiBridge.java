@@ -304,13 +304,7 @@ public class KaznacheiBridge {
             return "{\"status\":0,\"error\":\"Google Диск не подключён — подключите синхронизацию\"}";
         }
         String root = secureGet(KEY_GDRIVE_ROOT); // может быть null — только первый запуск
-        String key = refresh + "|" + (root == null ? "" : root);
-        if (gdriveClient == null || !key.equals(gdriveClientKey)) {
-            gdriveClientKey = key;
-            gdriveClient = new GoogleDriveClient(
-                    BuildConfig.GDRIVE_CLIENT_ID, BuildConfig.GDRIVE_CLIENT_SECRET,
-                    refresh, root, "Kaznachei/" + BuildConfig.VERSION_NAME);
-        }
+        GoogleDriveClient client = gdriveClientFor(refresh, root);
         byte[] body = null;
         if (bodyB64 != null && !bodyB64.isEmpty()) {
             if (bodyB64.length() > (MAX_WEBDAV_BODY_BYTES / 3 + 1) * 4 + 4) {
@@ -322,7 +316,23 @@ public class KaznacheiBridge {
                 return "{\"status\":0,\"error\":\"Некорректное тело запроса\"}";
             }
         }
-        return gdriveClient.request(method, path, body);
+        return client.request(method, path, body);
+    }
+
+    /**
+     * v1.7.1 (ревью v1.7.0): ленивая инициализация gdriveClient — под synchronized:
+     * два потока JavaBridge могут одновременно вызвать gdriveRequest и гоняться
+     * за пересозданием клиента (access-токен и кеш путей терялись бы).
+     */
+    private synchronized GoogleDriveClient gdriveClientFor(String refresh, String root) {
+        String key = refresh + "|" + (root == null ? "" : root);
+        if (gdriveClient == null || !key.equals(gdriveClientKey)) {
+            gdriveClientKey = key;
+            gdriveClient = new GoogleDriveClient(
+                    BuildConfig.GDRIVE_CLIENT_ID, BuildConfig.GDRIVE_CLIENT_SECRET,
+                    refresh, root, "Kaznachei/" + BuildConfig.VERSION_NAME);
+        }
+        return gdriveClient;
     }
 
     /**
@@ -357,6 +367,12 @@ public class KaznacheiBridge {
         if (BuildConfig.GDRIVE_CLIENT_ID == null || BuildConfig.GDRIVE_CLIENT_ID.isEmpty()
                 || BuildConfig.GDRIVE_CLIENT_SECRET == null || BuildConfig.GDRIVE_CLIENT_SECRET.isEmpty()) {
             return "OAuth-клиент Google не настроен в этой сборке (GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET) — см. docs/gdrive-setup.md";
+        }
+        // v1.7.1 (ревью v1.7.0): старая сессия входа отменяется ДО новой —
+        // иначе её loopback-сервер и поток ожидания остаются жить (утечка
+        // порта/потока), а poll() мог бы вернуть результат старой сессии.
+        if (gdriveAuth != null) {
+            gdriveAuth.cancel();
         }
         gdriveAuth = new GoogleDriveAuth();
         return gdriveAuth.start(activity, BuildConfig.GDRIVE_CLIENT_ID, BuildConfig.GDRIVE_CLIENT_SECRET);
