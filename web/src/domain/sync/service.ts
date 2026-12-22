@@ -59,6 +59,10 @@ export const MAX_ACTIVE_DEVICES = 10;
 export const SECRET_FAMILY_KEY = "sync:family_key";
 /** base64("login:пароль приложения") — на Android живёт в EncryptedSharedPreferences. */
 export const SECRET_WEBDAV_CREDS = "sync:webdav_creds";
+/** v1.7.0: долгосрочный refresh_token Google (scope drive.file) — EncryptedSharedPreferences. */
+export const SECRET_GDRIVE_REFRESH_TOKEN = "sync:gdrive_refresh_token";
+/** v1.7.0: fileId папки семьи Kaznachei/<familyId> на Google Диске. */
+export const SECRET_GDRIVE_ROOT_FOLDER_ID = "sync:gdrive_root_folder_id";
 export const MAX_BATCH_CHANGES = 500;
 /** Компактация: не раньше N файлов в batches/ (не считая каталоги). */
 export const COMPACT_AFTER_BATCHES = 40;
@@ -107,10 +111,16 @@ export interface ConnectionPayload {
   v: 1;
   familyId: string;
   familyKey: string;
-  webdavLogin: string;
-  /** Пароль приложения Яндекса («Файлы») — только личная передача по QR. */
-  webdavPassword: string;
+  /** Имя семьи. */
   label: string;
+  /** v1.7.0: транспорт. Отсутствие поля = "webdav" (коды v1.6.x совместимы). */
+  provider?: "webdav" | "gdrive";
+  /** Только webdav: логин и пароль приложения Яндекса (личная передача по QR). */
+  webdavLogin?: string;
+  webdavPassword?: string;
+  /** Только gdrive: fileId папки Kaznachei/<familyId> и refresh_token Google. */
+  rootFolderId?: string;
+  refreshToken?: string;
 }
 
 const CONNECTION_RE = /^KAZ1\.([A-Za-z0-9_-]+)$/;
@@ -121,6 +131,11 @@ export function buildConnectionCode(payload: ConnectionPayload): string {
   const b64 = btoa(unescape(encodeURIComponent(json))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   return `KAZ1.${b64}`;
 }
+
+/** Допустимые символы refresh_token Google (base64url-подобные + «1//…» со слэшами). */
+const GDRIVE_REFRESH_RE = /^[A-Za-z0-9._/-]{16,512}$/;
+/** fileId Google Drive — [A-Za-z0-9_-], 8–128. */
+const GDRIVE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 export function parseConnectionCode(code: string): ConnectionPayload {
   const m = CONNECTION_RE.exec(code.trim());
@@ -137,14 +152,31 @@ export function parseConnectionCode(code: string): ConnectionPayload {
     parsed.v !== 1 ||
     typeof parsed.familyId !== "string" ||
     typeof parsed.familyKey !== "string" ||
-    typeof parsed.webdavLogin !== "string" ||
-    typeof parsed.webdavPassword !== "string" ||
     typeof parsed.label !== "string"
   ) {
     throw new Error("Код подключения неполный — отсканируйте QR с первого устройства");
   }
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(parsed.familyId)) throw new Error("Некорректный familyId в коде");
   if (!/^[A-Za-z0-9_-]{43}$/.test(parsed.familyKey)) throw new Error("Некорректный familyKey в коде");
+  // v1.7.0: валидация по провайдеру. Отсутствие provider = WebDAV (коды v1.6.x).
+  if (parsed.provider === "gdrive") {
+    if (typeof parsed.rootFolderId !== "string" || !GDRIVE_ID_RE.test(parsed.rootFolderId)) {
+      throw new Error("Код не содержит rootFolderId Google Диска — отсканируйте QR с первого устройства");
+    }
+    if (typeof parsed.refreshToken !== "string" || !GDRIVE_REFRESH_RE.test(parsed.refreshToken)) {
+      throw new Error("Код не содержит refreshToken Google — отсканируйте QR с первого устройства");
+    }
+    return parsed as ConnectionPayload;
+  }
+  if (parsed.provider !== undefined && parsed.provider !== "webdav") {
+    throw new Error("Неизвестный провайдер синхронизации в коде — обновите приложение");
+  }
+  if (
+    typeof parsed.webdavLogin !== "string" ||
+    typeof parsed.webdavPassword !== "string"
+  ) {
+    throw new Error("Код подключения неполный — отсканируйте QR с первого устройства");
+  }
   return parsed as ConnectionPayload;
 }
 
@@ -158,6 +190,8 @@ export interface SyncConfig {
   familyId: string;
   webdavLogin: string;
   label: string;
+  /** v1.7.0: транспорт синхронизации (по умолчанию webdav). */
+  provider?: "webdav" | "gdrive";
 }
 
 /** base64("login:password приложения") — формат ключа SECRET_WEBDAV_CREDS. */
@@ -183,9 +217,16 @@ export interface ConnectDeps {
   transport: SyncTransport;
   secrets: SecretStore;
   identity: SyncIdentity;
-  webdavLogin: string;
-  webdavPassword: string;
+  /** webdav: обязательны для connectNewFamily (join берёт их из кода). */
+  webdavLogin?: string;
+  webdavPassword?: string;
   label: string;
+  /** v1.7.0: транспорт (по умолчанию webdav). */
+  provider?: "webdav" | "gdrive";
+  /** v1.7.0: gdrive — refresh_token, полученный по OAuth (записывается в секреты). */
+  gdriveRefreshToken?: string;
+  /** v1.7.0: gdrive — гарантирует папку Kaznachei/<familyId> и возвращает её fileId. */
+  resolveRootFolder?: (familyId: string) => Promise<string>;
   nowIso?: string;
 }
 
@@ -196,6 +237,7 @@ async function saveSyncConfig(db: IDBDatabase, config: SyncConfig, acked: Record
     familyId: config.familyId,
     webdavLogin: config.webdavLogin,
     label: config.label,
+    provider: config.provider ?? "webdav",
     connectedAt: new Date().toISOString(),
     lastSyncAt: null,
     lastOutcome: null,
@@ -225,18 +267,49 @@ export async function ensureDirs(transport: SyncTransport, familyId: string, dev
  * Первичное подключение (первое устройство): создаёт семью — familyId,
  * familyKey, каталоги, пишет секреты и конфиг, ставит ВСЕ локальные
  * сущности в outbox (первичный дамп уйдёт первым же sync).
+ *
+ * v1.7.0: provider="gdrive" — секреты Google (refresh_token + rootFolderId),
+ * код подключения несёт provider/rootFolderId/refreshToken (второе устройство
+ * работает с той же папкой без ввода пароля Google).
  */
 export async function connectNewFamily(deps: ConnectDeps): Promise<{ familyId: string; familyKey: string; connectionCode: string }> {
+  const provider = deps.provider ?? "webdav";
+  if (provider === "gdrive") {
+    if (!deps.gdriveRefreshToken) throw new Error("Нет refresh-токена Google — выполните вход заново");
+    if (!deps.resolveRootFolder) throw new Error("Нативный мост v1.7.0 недоступен — обновите приложение");
+  }
   await probeTransport(deps.transport);
   const familyId = `fam-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const familyKey = generateFamilyKey();
   await ensureDirs(deps.transport, familyId);
+  const config: SyncConfig = { familyId, webdavLogin: deps.webdavLogin ?? "", label: deps.label, provider };
+  if (provider === "gdrive") {
+    // Папка Kaznachei/<familyId> существует (ensureDirs); фиксируем её fileId.
+    const rootFolderId = await deps.resolveRootFolder!(familyId);
+    await deps.secrets.set(SECRET_GDRIVE_REFRESH_TOKEN, deps.gdriveRefreshToken!);
+    await deps.secrets.set(SECRET_GDRIVE_ROOT_FOLDER_ID, rootFolderId);
+    const code = buildConnectionCode({
+      v: 1,
+      familyId,
+      familyKey,
+      label: deps.label,
+      provider: "gdrive",
+      rootFolderId,
+      refreshToken: deps.gdriveRefreshToken!,
+    });
+    await deps.secrets.set(SECRET_FAMILY_KEY, familyKey);
+    await saveSyncConfig(deps.db, config, {}, 0);
+    await enqueueAllForSync(deps.db);
+    return { familyId, familyKey, connectionCode: code };
+  }
+  if (deps.webdavLogin === undefined || deps.webdavPassword === undefined) {
+    throw new Error("Для Яндекс.Диска нужны логин и пароль приложения");
+  }
   await deps.secrets.set(SECRET_FAMILY_KEY, familyKey);
   await deps.secrets.set(SECRET_WEBDAV_CREDS, credsBase64(deps.webdavLogin, deps.webdavPassword));
-  const config: SyncConfig = { familyId, webdavLogin: deps.webdavLogin, label: deps.label };
   await saveSyncConfig(deps.db, config, {}, 0);
   await enqueueAllForSync(deps.db);
-  const connectionCode = buildConnectionCode({
+  const code = buildConnectionCode({
     v: 1,
     familyId,
     familyKey,
@@ -244,15 +317,86 @@ export async function connectNewFamily(deps: ConnectDeps): Promise<{ familyId: s
     webdavPassword: deps.webdavPassword,
     label: deps.label,
   });
-  return { familyId, familyKey, connectionCode };
+  return { familyId, familyKey, connectionCode: code };
+}
+
+/**
+ * v1.7.0 (хвост ревью v1.6.1): лимит MAX_ACTIVE_DEVICES проверяется по ДАННЫМ
+ * ОБЛАКА (указатели devices + Device-сущности снапшота), а не по локальному
+ * пустому STORE.devices: на новом устройстве локальный список пуст, и старая
+ * проверка всегда проходила. Отозванные/удалённые устройства отфильтровываются
+ * по снапшоту, если он читается; иначе считаем ВСЕ указатели активными (fail-closed).
+ * Возвращает число активных ДРУГИХ устройств на облаке.
+ */
+export async function countCloudActiveDevices(
+  transport: SyncTransport,
+  familyKey: string,
+  familyId: string,
+  ownDeviceId: string,
+): Promise<number> {
+  const dir = familyDir(familyId);
+  const listRes = await transport.request("PROPFIND", `${dir}/pointers/`, utf8Bytes(""));
+  if (listRes.status === 404) return 0;
+  if (listRes.status !== 207 && listRes.status !== 200) {
+    throw new Error(transportErrorText(listRes, "Список устройств семьи недоступен"));
+  }
+  const pointerRels = parsePropfindHrefs(bodyText(listRes))
+    .map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p))
+    .filter((n) => /^pointers\/[^/]+\.json$/.test(n));
+  const others = new Set<string>();
+  for (const rel of pointerRels) {
+    const devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+    if (devId !== ownDeviceId) others.add(devId);
+  }
+  if (others.size === 0) return 0;
+  // Фильтр отозванных по Device-сущностям последнего снапшота (best effort).
+  try {
+    const rootRes = await transport.request("PROPFIND", `${dir}/`, utf8Bytes(""));
+    if (rootRes.status === 207 || rootRes.status === 200) {
+      const snapshotNames = parsePropfindHrefs(bodyText(rootRes))
+        .map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p))
+        .filter((n) => parseSnapshotName(n) !== null);
+      const maxSnapshotN = snapshotNames.reduce((acc, n) => Math.max(acc, parseSnapshotName(n) ?? 0), 0);
+      if (maxSnapshotN >= 1) {
+        const snapRel = snapshotPath(maxSnapshotN);
+        const getRes = await transport.request("GET", `${dir}/${snapRel}`);
+        if (getRes.status === 200) {
+          const text = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(familyId, snapRel));
+          const snapshot = parseSnapshotFile(snapRel, text);
+          const devices = (snapshot.entities.devices ?? []) as Array<{ id?: string; isRevoked?: boolean; deletedAt?: string | null }>;
+          for (const d of devices) {
+            if (d.id && (d.isRevoked || d.deletedAt)) others.delete(d.id);
+          }
+        }
+      }
+    }
+  } catch {
+    // не смогли прочитать снапшот — считаем все указатели активными (fail-closed)
+  }
+  return others.size;
 }
 
 /** Подключение по QR/коду (второе и следующие устройства). */
 export async function joinFamily(deps: ConnectDeps, code: string): Promise<void> {
   const payload = parseConnectionCode(code);
-  // v1.6.1 (баг v1.6.0): лимит MAX_ACTIVE_DEVICES проверяем ДО сохранения
-  // секретов и запуска синка (раньше проверка была только на экране выбора
-  // профиля — уже после того, как креды записаны и первый sync отработал).
+  await probeTransport(deps.transport);
+  await ensureDirs(deps.transport, payload.familyId);
+  // v1.7.0 (хвост ревью v1.6.1): лимит устройств — по ДАННЫМ ОБЛАКА
+  // (pointers/ + снапшот), ДО сохранения ключа семьи и первого push.
+  // (Для gdrive refresh-токен/папка уже сохранены UI — они бесполезны без ключа
+  // семьи; ключ и конфиг не пишутся до прохождения лимита.)
+  const cloudActive = await countCloudActiveDevices(
+    deps.transport,
+    payload.familyKey,
+    payload.familyId,
+    deps.identity.deviceId,
+  );
+  if (cloudActive >= MAX_ACTIVE_DEVICES) {
+    throw new Error(
+      `В семье на облаке уже ${cloudActive} активных устройств — лимит ${MAX_ACTIVE_DEVICES}. Отключите неиспользуемое устройство на первом телефоне и попробуйте снова.`,
+    );
+  }
+  // Локальная проверка (per-device guard для уже подключённых устройств).
   const devices = await getAll<{ id?: string; isRevoked?: boolean; deletedAt?: string | null }>(deps.db, STORE.devices);
   const active = devices.filter((d) => !d.deletedAt && !d.isRevoked && d.id !== deps.identity.deviceId).length;
   if (active >= MAX_ACTIVE_DEVICES) {
@@ -260,15 +404,26 @@ export async function joinFamily(deps: ConnectDeps, code: string): Promise<void>
       `В семье уже ${active} активных устройств — лимит ${MAX_ACTIVE_DEVICES}. Отключите неиспользуемое устройство на первом телефоне и попробуйте снова.`,
     );
   }
-  await probeTransport(deps.transport);
-  await ensureDirs(deps.transport, payload.familyId);
   await deps.secrets.set(SECRET_FAMILY_KEY, payload.familyKey);
-  await deps.secrets.set(SECRET_WEBDAV_CREDS, credsBase64(payload.webdavLogin, payload.webdavPassword));
-  await saveSyncConfig(deps.db, { familyId: payload.familyId, webdavLogin: payload.webdavLogin, label: payload.label }, {}, 0);
+  if (payload.provider === "gdrive") {
+    // refresh-токен/папка могли быть сохранены UI до вызова — перезаписываем
+    // значениями из кода (источник истины — QR первого устройства).
+    await deps.secrets.set(SECRET_GDRIVE_REFRESH_TOKEN, payload.refreshToken!);
+    await deps.secrets.set(SECRET_GDRIVE_ROOT_FOLDER_ID, payload.rootFolderId!);
+  } else {
+    await deps.secrets.set(SECRET_WEBDAV_CREDS, credsBase64(payload.webdavLogin ?? "", payload.webdavPassword ?? ""));
+  }
+  const config: SyncConfig = {
+    familyId: payload.familyId,
+    webdavLogin: payload.webdavLogin ?? "",
+    label: payload.label,
+    provider: payload.provider ?? "webdav",
+  };
+  await saveSyncConfig(deps.db, config, {}, 0);
   // Сначала PULL (семья адаптирует локальные данные), затем первичный PUSH.
-  await runSync({ ...deps, config: { familyId: payload.familyId, webdavLogin: payload.webdavLogin, label: payload.label } });
+  await runSync({ ...deps, config });
   await enqueueAllForSync(deps.db);
-  await runSync({ ...deps, config: { familyId: payload.familyId, webdavLogin: payload.webdavLogin, label: payload.label } });
+  await runSync({ ...deps, config });
 }
 
 /**
@@ -285,10 +440,15 @@ export async function resetLocalSyncState(db: IDBDatabase): Promise<void> {
   });
 }
 
-/** Отключение синка на ЭТОМ устройстве: секреты и конфиг стираются, данные остаются. */
+/**
+ * Отключение синка на ЭТОМ устройстве: секреты и конфиг стираются, данные остаются.
+ * v1.7.0: стираются и секреты Google Диска (refresh_token + папка семьи).
+ */
 export async function disconnectSync(db: IDBDatabase, secrets: SecretStore): Promise<void> {
   await secrets.delete(SECRET_FAMILY_KEY);
   await secrets.delete(SECRET_WEBDAV_CREDS);
+  await secrets.delete(SECRET_GDRIVE_REFRESH_TOKEN);
+  await secrets.delete(SECRET_GDRIVE_ROOT_FOLDER_ID);
   const local = await loadLocalSettings(db);
   await putOne(db, STORE.localSettings, {
     ...local,
@@ -366,9 +526,12 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
   // «переведённые часы» устройства); в рантайме всегда Date.now().
   const localNowMs = (): number => (deps.nowIso ? Date.parse(deps.nowIso) : Date.now());
   let lastDate: { serverMs: number; localMs: number } | null = null;
+  // v1.7.0: транспорт Google Диска помечает отозванный refresh-токен (invalid_grant).
+  let transportRevoked = false;
   const transport: SyncTransport = {
     request: async (method, path, body) => {
       const res = await rawTransport.request(method, path, body);
+      if (res.revoked) transportRevoked = true;
       if (typeof res.dateMs === "number" && Number.isFinite(res.dateMs)) {
         lastDate = { serverMs: res.dateMs, localMs: localNowMs() };
       }
@@ -379,7 +542,16 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
   if (!familyKey) return { status: "error", pushed: 0, pulled: 0, compacted: 0, driftMs: null, error: "Нет ключа семьи — переподключите синхронизацию" };
   const dir = familyDir(config.familyId);
 
-  const fail = (error: string): SyncRunResult => ({ status: "error", pushed: 0, pulled: 0, compacted: 0, driftMs: null, error });
+  const fail = (error: string): SyncRunResult => ({
+    // v1.7.0: отозванный Google-доступ (invalid_grant) — тоже "revoked":
+    // планировщик останавливается навсегда, как и при отзыве устройства.
+    status: transportRevoked ? "revoked" : "error",
+    pushed: 0,
+    pulled: 0,
+    compacted: 0,
+    driftMs: null,
+    error,
+  });
 
   try {
     // 0. Устройство отозвано? Sync запрещён (T2.6).
