@@ -45,7 +45,7 @@ import {
   SyncBatch,
   SyncPointer,
 } from "./batches";
-import { detectClockDrift, mergeRemoteChanges, remoteWins } from "./merge";
+import { mergeRemoteChanges, remoteWins } from "./merge";
 import {
   SyncTransport,
   bodyText,
@@ -206,8 +206,12 @@ async function saveSyncConfig(db: IDBDatabase, config: SyncConfig, acked: Record
 }
 
 /** Каталоги семьи на Диске; 405 = уже существует (норма). */
-export async function ensureDirs(transport: SyncTransport, familyId: string): Promise<void> {
-  for (const dir of [DISK_ROOT, familyDir(familyId), `${familyDir(familyId)}/batches`, `${familyDir(familyId)}/pointers`]) {
+export async function ensureDirs(transport: SyncTransport, familyId: string, deviceId?: string): Promise<void> {
+  const dirs = [DISK_ROOT, familyDir(familyId), `${familyDir(familyId)}/batches`, `${familyDir(familyId)}/pointers`];
+  // v1.6.1 (баг v1.6.0): батчи пишутся в batches/<deviceId>/ — без MKCOL
+  // подкаталога устройства PUT ловил 409 Conflict на Яндекс.Диске.
+  if (deviceId) dirs.push(`${familyDir(familyId)}/batches/${encodeURIComponent(deviceId)}`);
+  for (const dir of dirs) {
     const res = await transport.request("MKCOL", dir, utf8Bytes(""));
     if (res.status !== 201 && res.status !== 405) {
       if (res.status === 401 || res.status === 403) throw new Error(transportErrorText(res, "Подключение"));
@@ -246,6 +250,16 @@ export async function connectNewFamily(deps: ConnectDeps): Promise<{ familyId: s
 /** Подключение по QR/коду (второе и следующие устройства). */
 export async function joinFamily(deps: ConnectDeps, code: string): Promise<void> {
   const payload = parseConnectionCode(code);
+  // v1.6.1 (баг v1.6.0): лимит MAX_ACTIVE_DEVICES проверяем ДО сохранения
+  // секретов и запуска синка (раньше проверка была только на экране выбора
+  // профиля — уже после того, как креды записаны и первый sync отработал).
+  const devices = await getAll<{ id?: string; isRevoked?: boolean; deletedAt?: string | null }>(deps.db, STORE.devices);
+  const active = devices.filter((d) => !d.deletedAt && !d.isRevoked && d.id !== deps.identity.deviceId).length;
+  if (active >= MAX_ACTIVE_DEVICES) {
+    throw new Error(
+      `В семье уже ${active} активных устройств — лимит ${MAX_ACTIVE_DEVICES}. Отключите неиспользуемое устройство на первом телефоне и попробуйте снова.`,
+    );
+  }
   await probeTransport(deps.transport);
   await ensureDirs(deps.transport, payload.familyId);
   await deps.secrets.set(SECRET_FAMILY_KEY, payload.familyKey);
@@ -255,6 +269,20 @@ export async function joinFamily(deps: ConnectDeps, code: string): Promise<void>
   await runSync({ ...deps, config: { familyId: payload.familyId, webdavLogin: payload.webdavLogin, label: payload.label } });
   await enqueueAllForSync(deps.db);
   await runSync({ ...deps, config: { familyId: payload.familyId, webdavLogin: payload.webdavLogin, label: payload.label } });
+}
+
+/**
+ * v1.6.1: полный Re-pull — сброс acked и snapshotN у ЛОКАЛЬНОГО состояния
+ * синка (конфиг семьи и секреты не трогаем). Следующий sync перекачает
+ * снапшот и все батчи заново и применит их по LWW.
+ */
+export async function resetLocalSyncState(db: IDBDatabase): Promise<void> {
+  const local = await loadLocalSettings(db);
+  if (!local.sync) return;
+  await putOne(db, STORE.localSettings, {
+    ...local,
+    sync: { ...local.sync, acked: {}, snapshotN: 0, lastSyncAt: null, lastOutcome: null },
+  });
 }
 
 /** Отключение синка на ЭТОМ устройстве: секреты и конфиг стираются, данные остаются. */
@@ -328,8 +356,25 @@ function isSyncable(e: SyncableEntity | undefined): e is SyncableEntity {
  * локальные данные и outbox не теряются (повтор при следующем sync).
  */
 export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
-  const { db, transport, secrets, identity, config } = deps;
+  const { db, secrets, identity, config } = deps;
   const nowIso = deps.nowIso ?? new Date().toISOString();
+  // v1.6.1: дрейф часов считаем по HTTP Date сервера WebDAV (заголовок Date
+  // отдает нативный мост), а не по createdAt офлайн-батчей (раньше батчи,
+  // созданные офлайн месяц назад, давали ложный «дрейф в 30 дней»).
+  const rawTransport = deps.transport;
+  // Локальное время можно подменить в тестах через deps.nowIso (фиксированные
+  // «переведённые часы» устройства); в рантайме всегда Date.now().
+  const localNowMs = (): number => (deps.nowIso ? Date.parse(deps.nowIso) : Date.now());
+  let lastDate: { serverMs: number; localMs: number } | null = null;
+  const transport: SyncTransport = {
+    request: async (method, path, body) => {
+      const res = await rawTransport.request(method, path, body);
+      if (typeof res.dateMs === "number" && Number.isFinite(res.dateMs)) {
+        lastDate = { serverMs: res.dateMs, localMs: localNowMs() };
+      }
+      return res;
+    },
+  };
   const familyKey = await secrets.get(SECRET_FAMILY_KEY);
   if (!familyKey) return { status: "error", pushed: 0, pulled: 0, compacted: 0, driftMs: null, error: "Нет ключа семьи — переподключите синхронизацию" };
   const dir = familyDir(config.familyId);
@@ -342,7 +387,7 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
     if (ownDevice?.isRevoked || ownDevice?.deletedAt) {
       return { status: "revoked", pushed: 0, pulled: 0, compacted: 0, driftMs: null };
     }
-    await ensureDirs(transport, config.familyId);
+    await ensureDirs(transport, config.familyId, identity.deviceId); // v1.6.1: + batches/<deviceId>
 
     // 1. PUSH: outbox → immutable-батч (только успешный PUT удаляет outbox).
     let pushed = 0;
@@ -421,7 +466,6 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       winnersByStore.get(s)!.push(entity);
     };
     const covered: Record<string, number> = {};
-    const appliedBatchTimes: string[] = [];
     let pulled = 0;
 
     // 2b. Снапшоты.
@@ -474,9 +518,13 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
         if (parseBatchName(subRel)) batchRels.push(subRel);
       }
     }
-    const sortedRels = sortBatchPaths(batchRels).slice(0, MAX_PULL_BATCHES);
-    for (const rel of sortedRels) {
-      const info = parseBatchName(rel)!;
+    // v1.6.1 (баг v1.6.0): фильтр СВОИХ / покрытых снапшотом / уже применённых
+    // батчей выполняется ДО slice(0, MAX_PULL_BATCHES), иначе при > 300 батчей
+    // бюджет pull съедали давно применённые файлы, а СВЕЖИЕ не погружались.
+    const pendingRels: string[] = [];
+    for (const rel of batchRels) {
+      const info = parseBatchName(rel);
+      if (!info) continue;
       if (info.deviceId === identity.deviceId) {
         // Свои батчи уже локально применены при записи.
         acked[info.deviceId] = Math.max(acked[info.deviceId] ?? 0, info.seq);
@@ -484,12 +532,16 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       }
       if ((covered[info.deviceId] ?? 0) >= info.seq) continue; // внутри снапшота
       if ((acked[info.deviceId] ?? 0) >= info.seq) continue; // уже применён ранее
+      pendingRels.push(rel);
+    }
+    const sortedRels = sortBatchPaths(pendingRels).slice(0, MAX_PULL_BATCHES);
+    for (const rel of sortedRels) {
+      const info = parseBatchName(rel)!;
       const getRes = await transport.request("GET", `${dir}/${rel}`);
       if (getRes.status !== 200) return fail(transportErrorText(getRes, `Скачивание ${rel}`));
       const batchText = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(config.familyId, rel));
       const batch = parseBatchFile(rel, batchText);
       batchCache.set(rel, batch);
-      appliedBatchTimes.push(batch.createdAt);
       const changes = filterBatchChanges(batch.changes);
       for (const c of changes) {
         const localMap = localByStore.get(c.store as StoreName)!;
@@ -581,16 +633,37 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
         allPointersRead &&
         batchInfos.every((b) =>
           deviceList.every((d) => {
-            const a = d.id === identity.deviceId ? acked[d.id] ?? 0 : others[d.id]?.acked[b.deviceId] ?? 0;
+            // v1.6.1 (баг v1.6.0): у компактящего устройства раньше читали
+            // acked[d.id] (максимум СВОИХ записанных батчей) вместо
+            // acked[b.deviceId] (до какой seq батчей АВТОРА d применил).
+            // Когда батчи писали ОБА устройства — кворум проходил ложно.
+            const a = d.id === identity.deviceId ? acked[b.deviceId] ?? 0 : others[d.id]?.acked[b.deviceId] ?? 0;
             return a >= b.seq;
           }),
         );
+      let prevCovered: Record<string, number> = {};
       if (allAcked) {
         const maxExistingN = Math.max(maxSnapshotN, snapshotN);
         const nextN = maxExistingN + 1;
         const snapRel = snapshotPath(nextN);
         // Слитый итог: по каждому (store,id) — победитель по updatedAt/deviceId.
         const merged = new Map<string, SyncableEntity>();
+        // v1.6.1 (баг v1.6.0): сначала подмешиваем сущности ПРЕДЫДУЩЕГО
+        // snapshot-N. Без цепочки snapshot-(N+1) собирался только из свежих
+        // батчей — после ВТОРОЙ компактации всё, что вошло в snapshot-1, но
+        // не переписывалось батчами позже, исчезало для новых устройств.
+        if (maxExistingN >= 1) {
+          const prevRel = snapshotPath(maxExistingN);
+          const prevRes = await transport.request("GET", `${dir}/${prevRel}`);
+          if (prevRes.status !== 200) return fail(transportErrorText(prevRes, "Скачивание предыдущего снапшота"));
+          const prevText = await decryptFromFamily(familyKey, JSON.parse(bodyText(prevRes)), syncAad(config.familyId, prevRel));
+          const prevSnap = parseSnapshotFile(prevRel, prevText);
+          for (const [store, entities] of Object.entries(prevSnap.entities)) {
+            if (!SYNCED_STORES.includes(store as SyncedStore)) continue;
+            for (const e of entities as SyncableEntity[]) merged.set(`${store}:${e.id}`, e);
+          }
+          prevCovered = { ...prevSnap.covered };
+        }
         for (const rel of batchRels) {
           let batch = batchCache.get(rel);
           if (!batch) {
@@ -611,7 +684,9 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
           const store = key.slice(0, key.lastIndexOf(":"));
           (entities[store] ??= []).push(entity);
         }
-        const coveredAll: Record<string, number> = {};
+        // v1.6.1: covered наследуется от предыдущего снапшота (старые батчи
+        // удалены — их seq всё ещё должны считаться «покрытыми» у новых устройств).
+        const coveredAll: Record<string, number> = { ...prevCovered };
         for (const b of batchInfos) coveredAll[b.deviceId] = Math.max(coveredAll[b.deviceId] ?? 0, b.seq);
         const snapshot = { v: 1 as const, kind: "snapshot" as const, snapshotN: nextN, createdAt: nowIso, covered: coveredAll, entities };
         const envelope = await encryptForFamily(familyKey, JSON.stringify(snapshot), syncAad(config.familyId, snapRel));
@@ -644,7 +719,13 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
     }
 
     // 6. Итог: lastSyncAt/lastOutcome (T2.6) + дрейф часов (T2.7).
-    const driftMs = detectClockDrift(nowIso, appliedBatchTimes);
+    // v1.6.1: дрейф = HTTP Date сервера − локальное время момента ответа.
+    // Порог прежний (120 с): в пределах порога — null (без предупреждения).
+    let driftMs: number | null = null;
+    if (lastDate) {
+      const raw = lastDate.serverMs - lastDate.localMs;
+      driftMs = Math.abs(raw) > 120_000 ? raw : null;
+    }
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction([STORE.localSettings], "readwrite");
       const getReq = tx.objectStore(STORE.localSettings).get(local.deviceId);

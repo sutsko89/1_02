@@ -21,8 +21,8 @@ android {
         applicationId 'site.zai_ai.kaznachei_si8l.twa'
         minSdk 24          // T0.2: совместимость с выпущенным v1.4.0
         targetSdk 35       // T0.2: целевой API 35
-        versionCode 10     // строго +1 к v1.5.1 (versionCode 9)
-        versionName "1.6.0"
+        versionCode 11     // строго +1 к v1.6.0 (versionCode 10)
+        versionName "1.6.1"
     }
 
     signingConfigs {
@@ -72,4 +72,13 @@ dependencies {
     // v1.6.0 (T2.2): EncryptedSharedPreferences — ключ семьи и пароль приложения
     // Яндекса хранятся зашифрованными (Keystore AES-256-GCM).
     implementation 'androidx.security:security-crypto:1.0.0'
+    // v1.6.1 (T2.1): WebDAV-транспорт на OkHttp — HttpURLConnection не умеет
+    // PROPFIND/MKCOL (в v1.6.0 все методы уходили как GET).
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    // v1.6.1: JVM-тесты WebDavClient (реальные HTTP-методы на локальном сервере).
+    testImplementation 'junit:junit:4.13.2'
+    // Настоящий org.json для JVM-тестов (android.jar содержит только заглушки).
+    testImplementation 'org.json:json:20240303'
+    // Локальный HTTP-сервер для проверки РЕАЛЬНЫХ методов (PROPFIND/MKCOL и т.д.).
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
 }

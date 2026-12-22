@@ -7,7 +7,7 @@
  * заливки.
  */
 import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { ConfirmHost, ToastHost, confirmRequest, toast } from "./feedback";
+import { ChoiceHost, ConfirmHost, ToastHost, confirmRequest, toast } from "./feedback";
 import { OperationsTab } from "./tabs/operations";
 import { StatisticsTab } from "./tabs/stats";
 import { BudgetsTab } from "./tabs/budgets";
@@ -259,6 +259,7 @@ export function App(): ReactNode {
       </div>
       <QuickInputSheet open={quickOpen} onClose={() => setQuickOpen(false)} onSaved={reloadAfterQuickSave} />
       <ConfirmHost />
+      <ChoiceHost />
       <ToastHost />
       <span className="hidden">{APP_VERSION}</span>
     </SyncStatusContext.Provider>

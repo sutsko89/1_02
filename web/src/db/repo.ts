@@ -101,8 +101,10 @@ export async function saveAccount(input: Partial<Account> & { id?: string }): Pr
     type: input.type ?? existing?.type ?? "debit",
     currency: input.currency ?? existing?.currency ?? requireCtx().baseCurrency,
     initialBalanceMinor: input.initialBalanceMinor ?? existing?.initialBalanceMinor ?? 0,
-    ownerMemberId: existing?.ownerMemberId ?? requireCtx().authorId,
-    visibility: existing?.visibility ?? "shared",
+    // v1.6.1 (баг v1.6.0): input затирался fallback-ом — visibility="personal"
+    // и ownerMemberId из формы молча превращались в "shared"/старого автора.
+    ownerMemberId: input.ownerMemberId ?? existing?.ownerMemberId ?? requireCtx().authorId,
+    visibility: input.visibility ?? existing?.visibility ?? "shared",
     icon: input.icon ?? existing?.icon ?? "💳",
     color: input.color ?? existing?.color ?? "#2E7D32",
     sortOrder: input.sortOrder ?? existing?.sortOrder ?? 0,

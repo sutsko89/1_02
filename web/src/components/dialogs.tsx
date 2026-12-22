@@ -5,7 +5,8 @@
  * счёт, категория (иконка/цвет из lucide-палитры T1.2 + лимит с rollover T1.5),
  * повторяющаяся операция (T1.4: yearly, interval, daysOfWeek, конец месяца).
  */
-import { ReactNode, useEffect, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
+import { useBackClose } from "@/domain/back-close";
 import { Select } from "./ui";
 import { confirmRequest } from "./feedback";
 import { FREQUENCY_LABELS, validateAccountName, validateCategoryName, validateCurrency, validateDate, todayIso, ACCOUNT_ICONS } from "@/domain/format";
@@ -100,6 +101,10 @@ export function TransactionDialog({
   const [newTagName, setNewTagName] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  // v1.6.1: ручная правка «Суммы зачисления» не затирается авторасчётом,
+  // пока сумма списания (и курс) не изменились.
+  const toAmountTouchedRef = useRef(false);
+  const lastAutoRef = useRef<{ amountMinor: number; rate: number } | null>(null);
 
   const accById = new Map(accounts.map((a) => [a.id, a]));
   const fromAcc = accById.get(accountId);
@@ -110,6 +115,8 @@ export function TransactionDialog({
     if (!open) return;
     setError("");
     setRateMissing(false);
+    toAmountTouchedRef.current = false;
+    lastAutoRef.current = null;
     listAccounts()
       .then((items) => {
         setAccounts(items);
@@ -171,16 +178,29 @@ export function TransactionDialog({
       } catch {
         amountMinor = 0;
       }
-      setToAmount((prev) => {
-        // Не затираем ручную правку, если поле уже заполнено и сумма не менялась.
-        return amountMinor > 0 ? fromMinor(Math.round(amountMinor * rate)).toString() : "";
-      });
+      // v1.6.1 (баг v1.6.0): комментарий обещал «не затирать ручную правку»,
+      // но setToAmount перезаписывал всегда. Теперь: если пользователь правил
+      // поле вручную и сумма списания + курс не изменились — не трогаем.
+      if (
+        toAmountTouchedRef.current &&
+        lastAutoRef.current &&
+        lastAutoRef.current.amountMinor === amountMinor &&
+        lastAutoRef.current.rate === rate
+      ) {
+        return;
+      }
+      toAmountTouchedRef.current = false;
+      lastAutoRef.current = { amountMinor, rate };
+      setToAmount(amountMinor > 0 ? fromMinor(Math.round(amountMinor * rate)).toString() : "");
     })();
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, type, crossCurrency, accountId, accountToId, amount]);
+
+  // v1.6.1: Android Back закрывает открытый диалог до выхода из приложения.
+  useBackClose(open, onClose);
 
   if (!open) return null;
 
@@ -420,7 +440,10 @@ export function TransactionDialog({
                   type="text"
                   inputMode="decimal"
                   value={toAmount}
-                  onChange={(e) => setToAmount(e.target.value)}
+                  onChange={(e) => {
+                    toAmountTouchedRef.current = true;
+                    setToAmount(e.target.value);
+                  }}
                   placeholder="авто по курсу"
                   className={INPUT_CLS}
                 />
@@ -670,6 +693,9 @@ export function AccountDialog({
     }
   }, [open, account]);
 
+  // v1.6.1: Android Back закрывает открытый диалог до выхода из приложения.
+  useBackClose(open, onClose);
+
   if (!open) return null;
 
   async function onSave(): Promise<void> {
@@ -717,7 +743,7 @@ export function AccountDialog({
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center" onClick={onClose}>
       <div
-        className="safe-bottom w-full max-w-md rounded-t-2xl bg-surface p-5 sm:rounded-2xl"
+        className="safe-bottom max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-2xl bg-surface p-5 sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
@@ -879,6 +905,9 @@ export function CategoryDialog({
       setIsActive(true);
     }
   }, [open, category, monthKey]);
+
+  // v1.6.1: Android Back закрывает открытый диалог до выхода из приложения.
+  useBackClose(open, onClose);
 
   if (!open) return null;
 
@@ -1113,6 +1142,9 @@ export function RecurringDialog({
       })
       .catch(() => setCategories([]));
   }, [open, type]);
+
+  // v1.6.1: Android Back закрывает открытый диалог до выхода из приложения.
+  useBackClose(open, onClose);
 
   if (!open) return null;
 

@@ -13,7 +13,7 @@
 import { ReactNode, useCallback, useEffect, useState } from "react";
 import { Select } from "@/components/ui";
 import { AccountDialog } from "@/components/dialogs";
-import { ConfirmHost, confirmRequest, toast } from "@/components/feedback";
+import { ConfirmHost, choiceRequest, confirmRequest, toast } from "@/components/feedback";
 import { SyncSection } from "@/components/tabs/sync";
 import { Account, Category, Tag } from "@/types-ui";
 import { APP_VERSION, RELEASES_URL, UpdateInfo, checkForUpdates, startUpdate } from "@/domain/updates";
@@ -161,18 +161,26 @@ export function SettingsTab(): ReactNode {
       };
       // Формат v2 (с sha256) — через zod-валидацию и режимы восстановления.
       if (parsed.schemaVersion === 2) {
-        if (
-          !(await confirmRequest({
-            title: "Восстановить бэкап v2?",
-            message: "Перед восстановлением будет автоматически сохранён текущий бэкап. Выберите режим.",
-            confirmLabel: "Заменить всё",
-            cancelLabel: "Объединить (LWW)",
-          }))
-        ) {
+        // v1.6.1 (баг v1.6.0): раньше у confirmRequest «Отмена»/Esc/фон
+        // запускали merge — восстановление нельзя было просто отменить.
+        // Теперь три явных действия: Заменить / Объединить / Отмена.
+        const choice = await choiceRequest({
+          title: "Восстановить бэкап v2?",
+          message: "Перед восстановлением будет автоматически сохранён текущий бэкап. Выберите режим.",
+          choices: [
+            { id: "replace", label: "Заменить всё", kind: "primary" },
+            { id: "merge", label: "Объединить (LWW)" },
+          ],
+        });
+        if (choice === "replace") {
+          await doRestore(file, "replace");
+          return;
+        }
+        if (choice === "merge") {
           await doRestore(file, "merge");
           return;
         }
-        await doRestore(file, "replace");
+        toast("Восстановление отменено — данные не менялись", "info", 3000);
         return;
       }
       // Упрощённый v2 из v1.4.1.

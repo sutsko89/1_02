@@ -11,6 +11,7 @@
 import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Select } from "@/components/ui";
+import { useBackClose } from "@/domain/back-close";
 import { SwipeRow } from "@/components/swipe-row";
 import { QuickInputSheet } from "@/components/quick-input";
 import { AccountDialog, TransactionDialog } from "@/components/dialogs";
@@ -94,6 +95,8 @@ export function OperationsTab(): ReactNode {
   const [txOpen, setTxOpen] = useState(false);
   const [txEditing, setTxEditing] = useState<EnrichedTx | null>(null);
   const [templateSheetOpen, setTemplateSheetOpen] = useState(false);
+  // v1.6.1: Android Back закрывает открытую шторку до выхода из приложения.
+  useBackClose(templateSheetOpen, () => setTemplateSheetOpen(false));
   const [templates, setTemplates] = useState<Array<{ id: string; categoryName: string; description: string; amountMinor: number; currency: string; accountId: string; categoryId: string | null; type: "income" | "expense" | "transfer" }>>([]);
   const [accOpen, setAccOpen] = useState(false);
   const [accEditing, setAccEditing] = useState<Account | null>(null);
@@ -586,7 +589,7 @@ export function OperationsTab(): ReactNode {
       {templateSheetOpen && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50" onClick={() => setTemplateSheetOpen(false)}>
           <div
-            className="safe-bottom w-full max-w-md rounded-t-2xl bg-surface p-4"
+            className="safe-bottom max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-2xl bg-surface p-4"
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="mb-3 text-lg font-semibold text-main">Создать по шаблону</h3>

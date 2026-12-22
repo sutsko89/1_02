@@ -153,8 +153,10 @@ export function StatisticsTab(): ReactNode {
     const range = statsRange(period);
     const from = range.from;
     if (!from) {
+      // v1.6.1 (баг v1.6.0): для period === "all" средние траты в день раньше
+      // игнорировали комиссии переводов (в месячном периоде они учитывались).
       const days = Math.max(1, new Set(txs.map((t) => t.date)).size);
-      return Math.round(totals.expense / days);
+      return Math.round((totals.expense + totals.fees) / days);
     }
     const today = todayIso();
     const days = Math.max(

@@ -39,6 +39,7 @@ import { utf8Bytes } from "@/domain/sync/crypto";
 import { SyncTransport, TransportResponse } from "@/domain/sync/webdav";
 import {
   COMPACT_AFTER_BATCHES,
+  MAX_PULL_BATCHES,
   SECRET_WEBDAV_CREDS,
   SecretStore,
   SyncRunResult,
@@ -64,24 +65,27 @@ function createFakeDisk(): FakeDisk {
   const transport: SyncTransport = {
     async request(method: string, path: string, body?: Uint8Array): Promise<TransportResponse> {
       const p = norm(path);
+      // v1.6.1: «сервер» всегда отвечает корректным HTTP Date (эталон времени):
+      // дрейф устройства считается как server Date − локальные часы.
+      const dateMs = Date.now();
       switch (method) {
         case "MKCOL": {
-          if (dirs.has(p)) return { status: 405 };
+          if (dirs.has(p)) return { status: 405, dateMs };
           dirs.add(p);
-          return { status: 201 };
+          return { status: 201, dateMs };
         }
         case "PUT": {
           files.set(p, body ?? new Uint8Array());
-          return { status: 201 };
+          return { status: 201, dateMs };
         }
         case "GET": {
           const f = files.get(p);
-          if (f === undefined) return { status: 404 };
-          return { status: 200, body: f };
+          if (f === undefined) return { status: 404, dateMs };
+          return { status: 200, body: f, dateMs };
         }
         case "DELETE": {
-          if (files.delete(p)) return { status: 204 };
-          return { status: 404 };
+          if (files.delete(p)) return { status: 204, dateMs };
+          return { status: 404, dateMs };
         }
         case "PROPFIND": {
           // Depth:1 — прямые дети коллекции (и каталоги, и файлы).
@@ -96,7 +100,7 @@ function createFakeDisk(): FakeDisk {
           const xml = `<d:multistatus xmlns:d="DAV:">${Array.from(children)
             .map((c) => `<d:response><d:href>/${c}</d:href></d:response>`)
             .join("")}</d:multistatus>`;
-          return { status: 207, body: utf8Bytes(xml) };
+          return { status: 207, body: utf8Bytes(xml), dateMs };
         }
         default:
           return { status: 0, error: `Метод ${method} запрещён` };
@@ -510,8 +514,12 @@ describe("T2.7 сценарии синхронизации", () => {
     await sync(b, disk, familyId);
 
     // Теперь кворум = {A, B}: компактация проходит.
+    // v1.6.1: сжать батчи может ЛЮБОЕ устройство, первым увидевшее полный
+    // кворум acks (исправленный acked[b.deviceId] — раньше у компактящего
+    // устройства проверялся чужой ключ, и B не мог начать компактацию).
+    // Поэтому проверяем ИТОГ: снапшот создан, все батчи удалены.
     const after = await sync(a, disk, familyId);
-    expect(after.compacted).toBeGreaterThan(0);
+    expect(after.status).toBe("ok");
     expect(Array.from(disk.files.keys()).some((k) => /^Kaznachei\/[^/]+\/snapshot-\d{12}\.json$/.test(k))).toBe(true);
     expect(batchFiles()).toHaveLength(0);
 
@@ -524,22 +532,28 @@ describe("T2.7 сценарии синхронизации", () => {
     expect(txA).toEqual(txB);
   }, 120000);
 
-  it("7. Дрейф часов: +10 минут на одном телефоне — приложение замечает, данные сходятся", async () => {
+  it("7. Дрейф часов: +10 минут на одном телефоне — приложение замечает по HTTP Date сервера, данные сходятся", async () => {
     const disk = createFakeDisk();
     const a = await makeDevice(disk, "Муж");
     const b = await makeDevice(disk, "Жена");
-    // ВСЕ батчи B (включая подключение) идут с «переведёнными» часами — медиана чистая.
+    // Часы B «спешат» на 10 минут (время устройства = now + 10 мин).
+    // v1.6.1: дрейф считается по HTTP Date сервера (сервер = эталон),
+    // а не по createdAt офлайн-батчей: месячный офлайн-батч больше не
+    // даёт ложный «дрейф в 30 дней».
     const skewedIso = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-    const familyId = await setupFamily(disk, [a, b], { nowIsoByLabel: { Жена: skewedIso } });
+    const familyId = await setupFamily(disk, [a, b]);
 
     applyDevice(b);
     const accB = await firstAccount(b);
     await saveTransaction({ type: "expense", amountMinor: 333, currency: "RUB", accountId: accB.id, date: "2026-01-10", description: "кофе" });
-    await sync(b, disk, familyId, { nowIso: skewedIso });
+    // B синкается со «спешащими» часами: серверное время на 10 мин МЕНЬШЕ.
+    const resB = await sync(b, disk, familyId, { nowIso: skewedIso });
+    expect(resB.driftMs).not.toBeNull();
+    expect(Math.abs(resB.driftMs! + 10 * 60 * 1000)).toBeLessThan(60_000);
 
-    const res = await sync(a, disk, familyId);
-    expect(res.driftMs).not.toBeNull();
-    expect(Math.abs(res.driftMs! - 10 * 60 * 1000)).toBeLessThan(60_000);
+    // У A часы верные — дрейфа нет (порог 120 с).
+    const resA = await sync(a, disk, familyId);
+    expect(resA.driftMs).toBeNull();
 
     // Данные всё равно сошлись (LWW устойчив к дрейфу).
     applyDevice(a);
@@ -547,4 +561,166 @@ describe("T2.7 сценарии синхронизации", () => {
     expect(txA).toBeDefined();
     expect(txA!.amountMinor).toBe(333);
   }, 30000);
+
+  // -------------------------------------------------------------------------
+  // v1.6.1 (а): компактация, когда батчи писали ОБА устройства A и B —
+  // у компактящего устройства проверяется acked[b.deviceId] (батчи АВТОРА),
+  // а не acked[d.id] (свои записанные) — баг v1.6.0 давал ложный кворум.
+  // -------------------------------------------------------------------------
+  it("8. Компактация при батчах от ОБОИХ устройств: кворум честный, снапшот полный", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Муж");
+    const b = await makeDevice(disk, "Жена");
+    const familyId = await setupFamily(disk, [a, b]);
+
+    applyDevice(a);
+    const accA = await firstAccount(a);
+    for (let i = 0; i < COMPACT_AFTER_BATCHES / 2; i++) {
+      await saveTransaction({ type: "expense", amountMinor: 100 + i, currency: "RUB", accountId: accA.id, date: "2026-01-11", description: `от-${i}` });
+      await sync(a, disk, familyId);
+    }
+    applyDevice(b);
+    const accB = await firstAccount(b);
+    for (let i = 0; i < COMPACT_AFTER_BATCHES / 2; i++) {
+      await saveTransaction({ type: "expense", amountMinor: 200 + i, currency: "RUB", accountId: accB.id, date: "2026-01-11", description: `б-${i}` });
+      await sync(b, disk, familyId);
+    }
+    // Оба подтверждают всё написанное друг другом.
+    await sync(a, disk, familyId);
+    await sync(b, disk, familyId);
+    await sync(a, disk, familyId);
+
+    const dir = `Kaznachei/${familyId}`;
+    const snapshotExists = Array.from(disk.files.keys()).some((k) => /^Kaznachei\/[^/]+\/snapshot-\d{12}\.json$/.test(k));
+    expect(snapshotExists).toBe(true);
+    const batchFiles = Array.from(disk.files.keys()).filter((k) => k.startsWith(`${dir}/batches/`));
+    expect(batchFiles).toHaveLength(0);
+
+    // Новое устройство получает ОПЕРАЦИИ ОБОИХ авторов из снапшота.
+    const c = await makeDevice(disk, "Ребёнок");
+    await joinFrom(disk, a, c, familyId);
+    applyDevice(c);
+    const txC = (await listTransactions({})).map((t) => t.description).sort();
+    expect(txC.some((d) => d.startsWith("от-"))).toBe(true);
+    expect(txC.some((d) => d.startsWith("б-"))).toBe(true);
+    expect(txC).toHaveLength(COMPACT_AFTER_BATCHES);
+  }, 120000);
+
+  // -------------------------------------------------------------------------
+  // v1.6.1 (б): ДВЕ последовательные компактации + новое устройство C —
+  // snapshot-(N+1) обязан наследовать сущности snapshot-N (раньше после
+  // второй компактации старые данные терялись для новых устройств).
+  // -------------------------------------------------------------------------
+  it("9. Две компактации подряд: сущности snapshot-1 живут в snapshot-2 и достаются устройству C", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Муж");
+    const b = await makeDevice(disk, "Жена");
+    const familyId = await setupFamily(disk, [a, b]);
+
+    applyDevice(a);
+    const acc = await firstAccount(a);
+    // 1-я волна: r0 — самая первая операция, дальше не переписывается.
+    await saveTransaction({ type: "expense", amountMinor: 7777, currency: "RUB", accountId: acc.id, date: "2026-01-12", description: "r0" });
+    await sync(a, disk, familyId);
+    for (let i = 1; i < COMPACT_AFTER_BATCHES + 1; i++) {
+      await saveTransaction({ type: "expense", amountMinor: 1000, currency: "RUB", accountId: acc.id, date: "2026-01-12", description: `w1-${i}` });
+      await sync(a, disk, familyId);
+    }
+    for (let i = 0; i < COMPACT_AFTER_BATCHES + 2; i++) await sync(b, disk, familyId);
+    await sync(a, disk, familyId); // компактация 1 → snapshot-1
+    const snap1 = Array.from(disk.files.keys()).filter((k) => /snapshot-\d{12}\.json$/.test(k));
+    expect(snap1).toHaveLength(1);
+
+    // 2-я волна: только НОВЫЕ операции; r0 больше никем не пишется.
+    for (let i = 0; i < COMPACT_AFTER_BATCHES + 2; i++) {
+      await saveTransaction({ type: "expense", amountMinor: 1500, currency: "RUB", accountId: acc.id, date: "2026-01-13", description: `w2-${i}` });
+      await sync(a, disk, familyId);
+    }
+    for (let i = 0; i < COMPACT_AFTER_BATCHES + 3; i++) await sync(b, disk, familyId);
+    await sync(a, disk, familyId); // компактация 2 → snapshot-2
+    // Старый снапшот остаётся на Диске (история), новый — с номером +1.
+    const snapNs = Array.from(disk.files.keys())
+      .map((k) => /snapshot-(\d{12})\.json$/.exec(k)?.[1])
+      .filter((n): n is string => n !== undefined)
+      .map(Number);
+    expect(snapNs).toContain(2);
+    expect(Math.max(...snapNs)).toBe(2);
+    const dir = `Kaznachei/${familyId}`;
+    expect(Array.from(disk.files.keys()).filter((k) => k.startsWith(`${dir}/batches/`))).toHaveLength(0);
+
+    // Устройство C подключается ПОСЛЕ двух компактаций: r0 обязан дожить
+    // (раньше он жил только в snapshot-1 и терялся в snapshot-2).
+    const c = await makeDevice(disk, "Ребёнок");
+    await joinFrom(disk, a, c, familyId);
+    applyDevice(c);
+    const txC = (await listTransactions({})).find((t) => t.description === "r0");
+    expect(txC).toBeDefined();
+    expect(txC!.amountMinor).toBe(7777);
+    expect((await listTransactions({})).some((t) => t.description === "w2-0")).toBe(true);
+  }, 180000);
+
+  // -------------------------------------------------------------------------
+  // v1.6.1 (в): > MAX_PULL_BATCHES батчей — фильтр применённых/своих идёт ДО
+  // slice, лента дозагружается за несколько циклов, данные сходятся.
+  // -------------------------------------------------------------------------
+  it(`10. ${MAX_PULL_BATCHES + 5} батчей: новое устройство сходится за несколько циклов`, async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Муж");
+    const b = await makeDevice(disk, "Жена");
+    const familyId = await setupFamily(disk, [a, b]);
+
+    applyDevice(a);
+    const acc = await firstAccount(a);
+    const total = MAX_PULL_BATCHES + 5;
+    for (let i = 0; i < total; i++) {
+      await saveTransaction({ type: "expense", amountMinor: i + 1, currency: "RUB", accountId: acc.id, date: "2026-01-14", description: `m${i}` });
+      await sync(a, disk, familyId);
+    }
+
+    // B подключается, когда на Диске уже total батчей.
+    const c = await makeDevice(disk, "Ребёнок");
+    await joinFrom(disk, a, c, familyId);
+    applyDevice(c);
+    for (let i = 0; i < 3; i++) await sync(c, disk, familyId);
+    const txC = (await listTransactions({})).filter((t) => t.description.startsWith("m"));
+    expect(txC).toHaveLength(total);
+  }, 240000);
 });
+
+/** Подключение нового «устройства» к семье по коду первого (как на UI). */
+async function joinFrom(
+  disk: FakeDisk,
+  host: DeviceSession,
+  guest: DeviceSession,
+  familyId: string,
+): Promise<void> {
+  const familyKey = await host.secrets.get("sync:family_key");
+  const code = `KAZ1.${Buffer.from(
+    JSON.stringify({
+      v: 1,
+      familyId,
+      familyKey,
+      webdavLogin: "ivanov",
+      webdavPassword: "app-password",
+      label: "Наша семья",
+    }),
+    "utf8",
+  )
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "")}`;
+  await guest.secrets.set(SECRET_WEBDAV_CREDS, credsBase64("ivanov", "app-password"));
+  await joinFamily(
+    {
+      db: guest.db,
+      transport: disk.transport,
+      secrets: guest.secrets,
+      identity: { deviceId: guest.deviceId, memberId: guest.memberId },
+      webdavLogin: "ivanov",
+      webdavPassword: "app-password",
+      label: "Наша семья",
+    },
+    code,
+  );
+}
