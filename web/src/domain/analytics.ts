@@ -90,6 +90,20 @@ export function analyticsRange(
     const from = shiftMonths(today, -2).slice(0, 8) + "01";
     return { from, to: today, prevFrom: shiftMonths(from, -3), prevTo: addDays(from, -1), period: null };
   }
+  if (period === "custom") {
+    // Даты «Своего» периода ещё не выбраны — нейтральный дефолт: текущий
+    // расчётный месяц (а не 12 месяцев, как раньше).
+    const bp = getBudgetPeriod(today, budgetPeriodStartDay);
+    const prevKeyMonth = (() => {
+      const y = Number(bp.monthKey.slice(0, 4));
+      const m = Number(bp.monthKey.slice(5, 7)) - 1;
+      const py = m === 0 ? y - 1 : y;
+      const pm = m === 0 ? 11 : m - 1;
+      return `${py}-${String(pm + 1).padStart(2, "0")}`;
+    })();
+    const prev = periodFromMonthKey(prevKeyMonth, budgetPeriodStartDay);
+    return { from: bp.from, to: bp.to, prevFrom: prev.from, prevTo: prev.to, period: bp };
+  }
   // year: 12 календарных месяцев
   const from = shiftMonths(today, -11).slice(0, 8) + "01";
   return { from, to: today, prevFrom: shiftMonths(from, -12), prevTo: addDays(from, -1), period: null };
@@ -98,6 +112,7 @@ export function analyticsRange(
 export interface AnalyticsTx extends TxLike {
   date: string;
   debtId?: string | null;
+  tagIds?: string[];
 }
 
 /** Сумма операции в ТЕКУЩЕЙ базовой валюте; null — курса нет (пропуск). */

@@ -1007,7 +1007,7 @@ export async function saveDebt(
       createdAt: nowUtc(),
       receiptId: null,
       id: uuid(),
-    } as Transaction) as Transaction;
+    } as unknown as Transaction);
     tx = stamp(openTx) as unknown as Transaction;
     entries.push({ store: STORE.transactions, item: tx, entityId: tx.id, updatedAt: tx.updatedAt });
   }
@@ -1102,7 +1102,7 @@ export async function saveDebtPayment(input: DebtPaymentInput): Promise<{ paymen
       createdAt: nowUtc(),
       receiptId: null,
       id: uuid(),
-    } as Transaction) as Transaction;
+    } as unknown as Transaction);
     payment.linkedTxId = tx.id;
     entries.push({ store: STORE.transactions, item: tx, entityId: tx.id, updatedAt: tx.updatedAt });
   }
@@ -1199,7 +1199,7 @@ export async function saveAutoRates(rates: Array<{ from: string; to: string; rat
 export async function updateAutoRates(): Promise<RateFetchResult> {
   const { getBridge } = await import("@/domain/bridge");
   const baseCurrency = requireCtx().baseCurrency;
-  return refreshAutoRatesFromCbr(baseCurrency, (rates) => saveAutoRates(rates), getBridge());
+  return refreshAutoRatesFromCbr(baseCurrency, (rates) => saveAutoRates(rates).then(() => undefined), getBridge());
 }
 
 /**

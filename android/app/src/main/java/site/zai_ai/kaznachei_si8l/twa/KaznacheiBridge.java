@@ -67,6 +67,14 @@ public class KaznacheiBridge {
     /** v1.5.1: лимит размера текста для fetchText (checksums.txt) — 1 МБ. */
     private static final long MAX_FETCH_BYTES = 1024L * 1024;
 
+    /**
+     * v1.8.0 (T3.6.1): ОТДЕЛЬНЫЙ allowlist авто-курсов ЦБ РФ для fetchText —
+     * НЕ смешивается с ALLOWED_UPDATE_PREFIX обновлений, WebDAV и Google Диском.
+     * cbr-xml-daily.ru отдаёт CORS-заголовки, поэтому используется как fallback,
+     * когда window.fetch из WebView блокируется.
+     */
+    public static final String CBR_RATES_PREFIX = "https://www.cbr-xml-daily.ru/";
+
     // ------------------------------------------------------------------
     // v1.6.0: WebDAV Транспорт (T2.1) и защищённое хранилище (T2.2)
     // ------------------------------------------------------------------
@@ -191,7 +199,12 @@ public class KaznacheiBridge {
      */
     @JavascriptInterface
     public String fetchText(String url) {
-        if (url == null || !url.startsWith("https://") || !url.startsWith(ALLOWED_UPDATE_PREFIX)) {
+        if (url == null || !url.startsWith("https://")) return null;
+        // v1.8.0 (T3.6.1): два РАЗДЕЛЬНЫХ allowlist — checksums.txt релизов
+        // (github.com) и авто-курсы ЦБ РФ (cbr-xml-daily.ru). Прочие домены
+        // по-прежнему запрещены.
+        boolean allowed = url.startsWith(ALLOWED_UPDATE_PREFIX) || url.startsWith(CBR_RATES_PREFIX);
+        if (!allowed) {
             return null;
         }
         HttpURLConnection connection = null;

@@ -14,6 +14,7 @@ import { CATEGORY_COLORS, CATEGORY_ICONS, categoryIcon } from "@/domain/category
 import { pickRate } from "@/domain/rates";
 import { evaluateExpression } from "@/domain/calc";
 import { CURRENCIES, toMinor, fromMinor } from "@/domain/money";
+import { haptic } from "@/domain/preferences";
 import { isoWeekday } from "@/domain/recurrence";
 import { Account, Category, RecurringRule, Tag, Template } from "@/db/schema";
 import {
@@ -334,6 +335,7 @@ export function TransactionDialog({
           transaction?.id,
         );
       }
+      haptic();
       onSaved();
       onClose();
     } catch (e) {
@@ -731,6 +733,7 @@ export function AccountDialog({
         currency: account?.currency,
         visibility,
       });
+      haptic();
       onSaved();
       onClose();
     } catch (e) {
@@ -948,6 +951,7 @@ export function CategoryDialog({
         isArchived: !isActive,
       });
       await upsertBudget(saved.id, monthKey, limitMinor, { rolloverEnabled: rollover });
+      haptic();
       onSaved();
       onClose();
     } catch (e) {
@@ -1221,6 +1225,7 @@ export function RecurringDialog({
         // повторное сохранение не сбрасывает историю применения
         lastAppliedDate: recurring?.lastAppliedDate ?? null,
       });
+      haptic();
       onSaved();
       onClose();
     } catch (e) {

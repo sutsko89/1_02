@@ -25,6 +25,7 @@ export interface CalendarFactTx {
   exchangeRateToBase: number;
   deletedAt: string | null;
   debtId?: string | null;
+  toAccountId?: string | null;
   description?: string;
   categoryId?: string | null;
 }

@@ -21,7 +21,7 @@ import { buildCsv } from "@/domain/csv";
 import { saveOrDownload } from "@/domain/bridge";
 import { filterTxByScope } from "@/domain/sync/scope";
 import { ScopeFilter } from "@/db/schema";
-import { formatMoney } from "@/domain/money";
+import { fmtMoney, haptic } from "@/domain/preferences";
 import { dayLabel, localIso, todayIso } from "@/domain/format";
 import { totalsByType } from "@/domain/balance";
 import { debounceSearch } from "@/domain/search";
@@ -71,7 +71,25 @@ function periodRange(period: Period, customFrom: string, customTo: string): { fr
 
 type Row = { kind: "header"; date: string; income: number; expense: number } | { kind: "tx"; tx: EnrichedTx };
 
-export function OperationsTab(): ReactNode {
+export interface OperationsPreset {
+  dateFrom?: string;
+  dateTo?: string;
+  type?: "income" | "expense" | "transfer";
+  categoryId?: string;
+  /** Долги/возвраты (операции с debtId !== null) — из «Аналитики» (T3.3). */
+  debtOnly?: boolean;
+  nonce: number;
+}
+
+export function OperationsTab({
+  preset,
+  hideAmounts = false,
+}: {
+  /** Drill-down из «Аналитики» (T3.3.2): предвыставленные фильтры. */
+  preset?: OperationsPreset | null;
+  /** Маскировка сумм выполняется глобально в fmtMoney (preferences.ts). */
+  hideAmounts?: boolean;
+} = {}): ReactNode {
   const [transactions, setTransactions] = useState<EnrichedTx[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
@@ -147,6 +165,20 @@ export function OperationsTab(): ReactNode {
     return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
   }, [load]);
 
+  // Drill-down (T3.3.2): предвыставленные фильтры периода/типа/категории.
+  const presetNonce = preset?.nonce;
+  useEffect(() => {
+    if (!preset) return;
+    if (preset.dateFrom || preset.dateTo) {
+      setPeriod("custom");
+      setCustomFrom(preset.dateFrom ?? "");
+      setCustomTo(preset.dateTo ?? "");
+    }
+    if (preset.type) setTypeFilter(preset.type);
+    if (preset.categoryId) setCategoryFilter(preset.categoryId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetNonce]);
+
   // Дебаунс поиска 150 мс (T1.6.4).
   function onSearchChange(value: string): void {
     setSearchInput(value);
@@ -158,8 +190,9 @@ export function OperationsTab(): ReactNode {
     let out = transactions;
     if (scope !== "" && scope !== "all_family") out = filterTxByScope(out, accounts, currentMemberId, scope);
     if (authorFilter !== "all") out = out.filter((t) => t.authorId === authorFilter);
+    if (preset?.debtOnly) out = out.filter((t) => t.debtId != null);
     return out;
-  }, [transactions, accounts, currentMemberId, scope, authorFilter]);
+  }, [transactions, accounts, currentMemberId, scope, authorFilter, preset?.debtOnly]);
 
   // Сводка СТРОГО по отфильтрованному набору (T1.6.2).
   const summary = useMemo(() => {
@@ -209,6 +242,7 @@ export function OperationsTab(): ReactNode {
   function swipeDelete(tx: EnrichedTx): void {
     void (async () => {
       await deleteTransaction(tx.id);
+      haptic();
       await load();
       // T1.6.3: тост с «Отменить» — 1 тап полностью восстанавливает запись.
       toast("Операция удалена", "info", UNDO_TOAST_MS, () => {
@@ -224,6 +258,7 @@ export function OperationsTab(): ReactNode {
   function swipeDuplicate(tx: EnrichedTx): void {
     void (async () => {
       await duplicateTransactionToday(tx.id);
+      haptic();
       await load();
       toast("Скопировано на сегодня", "success");
     })();
@@ -268,7 +303,7 @@ export function OperationsTab(): ReactNode {
             {t.tagNames.length > 0 ? ` · ${t.tagNames.map((n) => `#${n}`).join(" ")}` : ""}
           </p>
           {t.type === "transfer" && t.feeMinor > 0 && (
-            <p className="text-xs text-amber-600 dark:text-amber-400">комиссия {formatMoney(t.feeMinor, t.currency)}</p>
+            <p className="text-xs text-amber-600 dark:text-amber-400">комиссия {fmtMoney(t.feeMinor, t.currency)}</p>
           )}
         </div>
         <div className="text-right">
@@ -279,7 +314,7 @@ export function OperationsTab(): ReactNode {
             style={{ fontVariantNumeric: "tabular-nums" }}
           >
             {t.type === "income" ? "+" : t.type === "expense" ? "−" : ""}
-            {formatMoney(t.amountMinor, t.currency)}
+            {fmtMoney(t.amountMinor, t.currency)}
           </p>
           <button
             onClick={(e) => {
@@ -327,7 +362,7 @@ export function OperationsTab(): ReactNode {
           >
             <span>{a.icon}</span>
             <span>
-              {a.name} · {formatMoney(balances.get(a.id) ?? 0, a.currency)}
+              {a.name} · {fmtMoney(balances.get(a.id) ?? 0, a.currency)}
             </span>
           </button>
         ))}
@@ -380,20 +415,20 @@ export function OperationsTab(): ReactNode {
       <div className="mb-4 grid grid-cols-4 gap-2 rounded-xl bg-surface p-3 shadow-sm">
         <div>
           <p className="text-xs text-muted">Доходы</p>
-          <p className="text-sm font-semibold text-emerald-600 tabular-nums">{formatMoney(summary.income, baseCurrency)}</p>
+          <p className="text-sm font-semibold text-emerald-600 tabular-nums">{fmtMoney(summary.income, baseCurrency)}</p>
         </div>
         <div>
           <p className="text-xs text-muted">Расходы</p>
-          <p className="text-sm font-semibold text-red-500 tabular-nums">{formatMoney(summary.expense, baseCurrency)}</p>
+          <p className="text-sm font-semibold text-red-500 tabular-nums">{fmtMoney(summary.expense, baseCurrency)}</p>
         </div>
         <div>
           <p className="text-xs text-muted">Комиссии</p>
-          <p className="text-sm font-semibold text-amber-600 tabular-nums">{formatMoney(summary.fees, baseCurrency)}</p>
+          <p className="text-sm font-semibold text-amber-600 tabular-nums">{fmtMoney(summary.fees, baseCurrency)}</p>
         </div>
         <div>
           <p className="text-xs text-muted">Баланс</p>
           <p className={`text-sm font-semibold tabular-nums ${summary.balance >= 0 ? "text-main" : "text-red-600"}`}>
-            {formatMoney(summary.balance, baseCurrency)}
+            {fmtMoney(summary.balance, baseCurrency)}
           </p>
         </div>
       </div>
@@ -534,9 +569,9 @@ export function OperationsTab(): ReactNode {
                     <div className="flex items-center justify-between bg-bg px-1 py-1.5">
                       <p className="text-xs font-semibold text-muted">{dayLabel(row.date)}</p>
                       <p className="text-xs text-faint tabular-nums">
-                        {row.income > 0 && <span className="text-emerald-600">+{formatMoney(row.income, baseCurrency)}</span>}
+                        {row.income > 0 && <span className="text-emerald-600">+{fmtMoney(row.income, baseCurrency)}</span>}
                         {row.income > 0 && row.expense > 0 && " · "}
-                        {row.expense > 0 && <span className="text-red-500">−{formatMoney(row.expense, baseCurrency)}</span>}
+                        {row.expense > 0 && <span className="text-red-500">−{fmtMoney(row.expense, baseCurrency)}</span>}
                       </p>
                     </div>
                   ) : (
@@ -563,10 +598,10 @@ export function OperationsTab(): ReactNode {
                 <p className="text-xs font-semibold text-muted">{dayLabel(date)}</p>
                 <p className="text-xs text-faint tabular-nums">
                   {group.income > 0 && (
-                    <span className="text-emerald-600">+{formatMoney(group.income, baseCurrency)}</span>
+                    <span className="text-emerald-600">+{fmtMoney(group.income, baseCurrency)}</span>
                   )}
                   {group.income > 0 && group.expense > 0 && " · "}
-                  {group.expense > 0 && <span className="text-red-500">−{formatMoney(group.expense, baseCurrency)}</span>}
+                  {group.expense > 0 && <span className="text-red-500">−{fmtMoney(group.expense, baseCurrency)}</span>}
                 </p>
               </div>
               <div className="space-y-2">
@@ -631,7 +666,7 @@ export function OperationsTab(): ReactNode {
                       <p className="text-sm font-medium text-main">{t.categoryName || "—"}</p>
                       <p className="text-xs text-muted">{t.description || ""}</p>
                     </div>
-                    <p className="text-sm font-semibold text-main">{formatMoney(t.amountMinor, t.currency)}</p>
+                    <p className="text-sm font-semibold text-main">{fmtMoney(t.amountMinor, t.currency)}</p>
                   </button>
                 ))}
               </div>
