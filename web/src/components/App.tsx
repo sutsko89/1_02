@@ -2,19 +2,24 @@
 
 /**
  * Корневой компонент приложения: инициализация БД и миграции v1→v2, тема,
- * вкладки, FAB быстрого ввода (T1.3), проверка обновлений.
- * T1.4.4: при > 100 накопленных автоплатежей — подтверждение вместо молчаливой
- * заливки.
+ * навигация (v1.8.0, T3.1): 4 вкладки внизу («Обзор» | «Операции» |
+ * «Аналитика» | «Бюджеты») + иконка «Настройки» в шапке рядом с компактным
+ * SyncIndicator. FAB «+» — на 4 основных вкладках (на «Настройках» скрыт,
+ * v1.7.2). T3.7: системный «Назад» — шторки/диалоги → возврат на «Обзор» →
+ * выход; слева sidebar на >= 1024px; тактильный отклик и «Скрыть суммы» —
+ * через preferences.ts. Drill-down из «Аналитики» в «Операции» (T3.3.2).
  */
 import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ChoiceHost, ConfirmHost, ToastHost, confirmRequest, toast } from "./feedback";
-import { OperationsTab } from "./tabs/operations";
-import { StatisticsTab } from "./tabs/stats";
+import { OperationsTab, type OperationsPreset } from "./tabs/operations";
+import { AnalyticsTab, type AnalyticsDrillFilter } from "./tabs/stats";
 import { BudgetsTab } from "./tabs/budgets";
-import { TemplatesTab } from "./tabs/templates";
+import { OverviewTab } from "./tabs/overview";
 import { SettingsTab } from "./tabs/settings";
 import { SyncIndicator, SyncStatusContext } from "./tabs/sync";
 import { QuickInputSheet } from "./quick-input";
+import { consumeTopHistoryEntry } from "@/domain/back-close";
+import { setHapticsEnabled, setHideAmounts, haptic } from "@/domain/preferences";
 import {
   ensureMigrated,
   loadFamilySettings,
@@ -29,23 +34,28 @@ import { APP_VERSION } from "@/domain/updates";
 import { applyTheme, themeFromStorage, type Theme } from "@/domain/theme";
 
 const TABS = [
+  { key: "overview", label: "Обзор", icon: "🏠" },
   { key: "operations", label: "Операции", icon: "💰" },
-  { key: "stats", label: "Статистика", icon: "📈" },
+  { key: "analytics", label: "Аналитика", icon: "📈" },
   { key: "budgets", label: "Бюджеты", icon: "📊" },
-  { key: "templates", label: "Шаблоны", icon: "🔄" },
-  { key: "settings", label: "Настройки", icon: "⚙️" },
 ] as const;
 
-type TabKey = (typeof TABS)[number]["key"];
+type TabKey = (typeof TABS)[number]["key"] | "settings";
+
+/** Сколько записей истории «вкладка» занесено (v1.8.0 — максимум одна). */
+let tabHistoryEntry = false;
+let tabHistorySeq = 0;
 
 export function App(): ReactNode {
   const [ready, setReady] = useState(false);
   const [recurringCreated, setRecurringCreated] = useState(0);
   const [bannerVisible, setBannerVisible] = useState(false);
   const [snapshotAvailable, setSnapshotAvailable] = useState(false);
-  const [tab, setTab] = useState<TabKey>("operations");
+  const [tab, setTab] = useState<TabKey>("overview");
   const [quickOpen, setQuickOpen] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [hideAmounts, setHideAmountsState] = useState(false);
+  const [opsPreset, setOpsPreset] = useState<OperationsPreset | null>(null);
   const themeRef = useRef<Theme>("system");
   const [migrationBanner, setMigrationBanner] = useState(false);
 
@@ -64,6 +74,10 @@ export function App(): ReactNode {
           loadFamilySettings(db),
         ]);
         setRepoContext({ deviceId: local.deviceId, authorId: member.id, baseCurrency: family.baseCurrency });
+        // T3.7: рантайм-зеркала настроек отображения.
+        setHapticsEnabled(local.hapticsEnabled !== false);
+        setHideAmounts(local.hideAmounts);
+        setHideAmountsState(local.hideAmounts);
         // Этап 2 (T2.3/T2.6): контроллер синка — старт, триггеры, статус для индикатора.
         const controller = createSyncController(db, (st) => setSyncStatus(st));
         setActiveSyncController(controller);
@@ -131,9 +145,62 @@ export function App(): ReactNode {
     }
   }, []);
 
+  // T3.7.3: системный «Назад» — шторки/диалоги (back-close) → вкладка →
+  // «Обзор» → выход. Для не-«Обзор» вкладок держим ОДНУ history-запись;
+  // popstate на базовой записи возвращает на «Обзор».
+  useEffect(() => {
+    if (!ready || typeof window === "undefined") return;
+    if (tab !== "overview" && !tabHistoryEntry) {
+      tabHistoryEntry = true;
+      window.history.pushState({ kaznacheiTab: `kaznacheiTab:${++tabHistorySeq}` }, "");
+    }
+    const onPop = (e: PopStateEvent) => {
+      const st = e.state as { kaznacheiTab?: string; kaznacheiSheet?: string } | null;
+      // Сработает только при возврате на БАЗОВУЮ запись (без наших токенов):
+      // возврат с записи шторки обрабатывает back-close, с записи вкладки —
+      // здесь (шторки уже закрыты).
+      if (!st?.kaznacheiTab && !st?.kaznacheiSheet) {
+        tabHistoryEntry = false;
+        setTab((prev) => (prev === "overview" ? prev : "overview"));
+      }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [ready, tab]);
+
+  /** Переход по вкладкам: с не-«Обзор» съедаем свою history-запись. */
+  const switchTab = useCallback((next: TabKey) => {
+    if (next === tab) return;
+    if (next === "overview" && tabHistoryEntry) {
+      consumeTopHistoryEntry(); // popstate вернёт на «Обзор» (уже цель)
+      return;
+    }
+    setTab(next);
+  }, [tab]);
+
+  /** Drill-down из «Аналитики» (T3.3.2): «Операции» с предфильтрами. */
+  const drillToOperations = useCallback((filter: AnalyticsDrillFilter) => {
+    setOpsPreset({ ...filter, nonce: filter.nonce || Date.now() });
+    switchTab("operations");
+  }, [switchTab]);
+
+  /** «Скрыть суммы» (T3.1.1): LocalDeviceSettings + рантайм-зеркало. */
+  const toggleHideAmounts = useCallback(() => {
+    void (async () => {
+      const next = !hideAmounts;
+      setHideAmountsState(next);
+      setHideAmounts(next);
+      try {
+        const { saveLocalSettings } = await import("@/db/repo");
+        await saveLocalSettings({ hideAmounts: next });
+      } catch {
+        // настройка не критична для данных
+      }
+      haptic();
+    })();
+  }, [hideAmounts]);
+
   const reloadAfterQuickSave = useCallback(() => {
-    // Быстрый ввод влияет на ленту/статистику/бюджеты — текущая вкладка
-    // перезагружается через свои effect-ы при mount; для ленты — событие.
     window.dispatchEvent(new CustomEvent("kaznachei-data-changed"));
   }, []);
 
@@ -172,21 +239,57 @@ export function App(): ReactNode {
     );
   }
 
+  const showFAB = tab !== "settings";
+
   return (
     <SyncStatusContext.Provider value={{ status: syncStatus }}>
-      <div className="flex h-dvh flex-col bg-bg">
-        <header className="safe-top flex items-center justify-between border-b border-line bg-surface px-4 py-3">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 text-sm font-bold text-white">
+      {/* Desktop sidebar >= 1024px (T3.7.5) */}
+      <aside className="safe-top fixed inset-y-0 left-0 z-30 hidden w-56 flex-col border-r border-line bg-surface lg:flex">
+        <div className="flex items-center gap-2 px-4 py-4">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 text-sm font-bold text-white">К</div>
+          <h1 className="text-lg font-semibold text-main">Казначей</h1>
+        </div>
+        <nav className="flex-1 space-y-1 px-2">
+          {[...TABS, { key: "settings" as const, label: "Настройки", icon: "⚙️" }].map((t) => (
+            <button
+              key={t.key}
+              onClick={() => switchTab(t.key as TabKey)}
+              className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
+                tab === t.key ? "bg-emerald-600 text-white" : "text-muted active:bg-surface-2"
+              }`}
+            >
+              <span className="text-lg leading-none">{t.icon}</span>
+              <span>{t.label}</span>
+            </button>
+          ))}
+        </nav>
+        <p className="px-4 pb-4 text-[10px] text-faint">{APP_VERSION}</p>
+      </aside>
+
+      <div className="flex h-dvh flex-col bg-bg lg:ml-56">
+        <header className="safe-top flex items-center justify-between gap-2 border-b border-line bg-surface px-4 py-3 lg:px-6">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-sm font-bold text-white lg:hidden">
               К
             </div>
-            <h1 className="text-lg font-semibold text-main">Казначей</h1>
+            {/* На 360px слово скрыто — SyncIndicator + ⚙️ гарантированно не обрезаются (v1.7.2 + T3.1) */}
+            <h1 className="hidden text-lg font-semibold text-main sm:block">Казначей</h1>
           </div>
-          <SyncIndicator />
+          <div className="flex shrink-0 items-center gap-1.5">
+            <SyncIndicator />
+            <button
+              onClick={() => switchTab("settings")}
+              className="flex h-9 w-9 items-center justify-center rounded-full text-lg active:bg-surface-2"
+              aria-label="Настройки"
+              title="Настройки"
+            >
+              ⚙️
+            </button>
+          </div>
         </header>
 
         {migrationBanner && bannerVisible && snapshotAvailable && (
-          <div className="mx-4 mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-950/40">
+          <div className="mx-4 mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-950/40 lg:mx-6">
             <p className="text-xs text-emerald-800 dark:text-emerald-300">
               🔄 Схема данных обновлена до v2. Скачайте снимок старых данных (v1) на всякий случай.
             </p>
@@ -214,7 +317,7 @@ export function App(): ReactNode {
         )}
 
         {bannerVisible && recurringCreated > 0 && !migrationBanner && (
-          <div className="mx-4 mt-3 flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-950/40">
+          <div className="mx-4 mt-3 flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-950/40 lg:mx-6">
             <p className="text-xs text-emerald-800 dark:text-emerald-300">
               🔄 По повторяющимся операциям создано записей: {recurringCreated}
             </p>
@@ -224,33 +327,36 @@ export function App(): ReactNode {
           </div>
         )}
 
-        <main className="no-scrollbar flex-1 overflow-y-auto pb-24">
-          {tab === "operations" && <OperationsTab />}
-          {tab === "stats" && <StatisticsTab />}
+        <main className="no-scrollbar flex-1 overflow-y-auto pb-24 lg:pb-6">
+          {tab === "overview" && (
+            <OverviewTab hideAmounts={hideAmounts} onToggleHideAmounts={toggleHideAmounts} onNavigate={() => switchTab("operations")} />
+          )}
+          {tab === "operations" && <OperationsTab preset={opsPreset} hideAmounts={hideAmounts} />}
+          {tab === "analytics" && <AnalyticsTab onDrill={drillToOperations} />}
           {tab === "budgets" && <BudgetsTab />}
-          {tab === "templates" && <TemplatesTab />}
           {tab === "settings" && <SettingsTab />}
         </main>
 
-        {/* FAB быстрого ввода (T1.3): ввод траты за 2 тапа.
-            v1.7.2 (живое тестирование): на вкладке «Настройки» FAB скрыт —
-            перекрывал текст «Дата зарплаты» внизу страницы. */}
-        {tab !== "settings" && (
+        {/* FAB быстрого ввода (T1.3): ввод траты за 2 тапа. На «Настройках» скрыт
+            (v1.7.2); на ПК — справа внизу контента. */}
+        {showFAB && (
           <button
-            onClick={() => setQuickOpen(true)}
-            className="fixed bottom-24 z-20 flex h-14 w-14 items-center justify-center rounded-full bg-emerald-600 text-3xl font-light text-white shadow-lg active:bg-emerald-700"
-            style={{ left: "50%", transform: "translateX(-50%)" }}
+            onClick={() => {
+              haptic();
+              setQuickOpen(true);
+            }}
+            className="fixed bottom-24 left-1/2 z-20 flex h-14 w-14 -translate-x-1/2 items-center justify-center rounded-full bg-emerald-600 text-3xl font-light text-white shadow-lg transition active:bg-emerald-700 lg:bottom-8 lg:left-auto lg:right-8 lg:translate-x-0"
             aria-label="Быстрый ввод операции"
           >
             +
           </button>
         )}
 
-        <nav className="safe-bottom fixed inset-x-0 bottom-0 z-10 flex border-t border-line bg-surface">
+        <nav className="safe-bottom fixed inset-x-0 bottom-0 z-10 flex border-t border-line bg-surface lg:hidden">
           {TABS.map((t) => (
             <button
               key={t.key}
-              onClick={() => setTab(t.key)}
+              onClick={() => switchTab(t.key)}
               className={`flex flex-1 flex-col items-center gap-1 py-2.5 text-[11px] font-medium transition ${
                 tab === t.key ? "text-emerald-600" : "text-muted"
               }`}
@@ -265,7 +371,7 @@ export function App(): ReactNode {
       <ConfirmHost />
       <ChoiceHost />
       <ToastHost />
-      <span className="hidden">{APP_VERSION}</span>
+      <span className="hidden lg:hidden">{APP_VERSION}</span>
     </SyncStatusContext.Provider>
   );
 }

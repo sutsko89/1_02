@@ -1,16 +1,18 @@
 "use client";
 
 /**
- * Вкладка «Бюджеты» (v1.5, T1.5): расчётный месяц от дня зарплаты
+ * Вкладка «Бюджеты» (v1.5, T1.5 + v1.8.0 T3.4/T3.5): подвкладки «Лимиты» /
+ * «Цели» / «Долги». Лимиты: расчётный месяц от дня зарплаты
  * (FamilySettings.budgetPeriodStartDay), общий бюджет __total__ (с комиссиями
  * переводов), лимиты категорий с прогрессом 80/100% и перерасходом, rollover,
- * закрытые прошлые периоды (isLocked — read-only).
+ * закрытые прошлые периоды (isLocked — read-only). Цели — GoalsSection (T3.4),
+ * долги — DebtsSection (T3.5).
  */
 import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { AccountDialog, CategoryDialog } from "@/components/dialogs";
 import { confirmRequest, toast } from "@/components/feedback";
 import { Account, Budget, Category, EnrichedTx } from "@/types-ui";
-import { formatMoney } from "@/domain/money";
+import { fmtMoney } from "@/domain/preferences";
 import { todayIso } from "@/domain/format";
 import { TOTAL_BUDGET_CATEGORY_ID, budgetTier, effectiveLimit, getBudgetPeriod, isPeriodLocked, periodFromMonthKey, spentForBudget } from "@/domain/budgets";
 import { TRANSFER_FEE_CATEGORY_ID } from "@/domain/balance";
@@ -18,6 +20,8 @@ import { categoryIcon } from "@/domain/category-visuals";
 import { filterTxByScope } from "@/domain/sync/scope";
 import { ScopeFilter } from "@/db/schema";
 import { deleteCategory, listAccounts, listCategories, listTransactions, upsertBudget } from "@/db/repo";
+import { GoalsSection } from "./goals-tab";
+import { DebtsSection } from "./debts-tab";
 import { getAll, loadFamilySettings, loadLocalSettings, STORE } from "@/db/db";
 
 const MONTH_KEYS_BACK = 12;
@@ -30,7 +34,37 @@ function monthKeyShift(monthKey: string, delta: number): string {
   return `${ny}-${String(nm + 1).padStart(2, "0")}`;
 }
 
+type BudgetsSubTab = "limits" | "goals" | "debts";
+
 export function BudgetsTab(): ReactNode {
+  const [subTab, setSubTab] = useState<BudgetsSubTab>("limits");
+  return (
+    <div className="mx-auto max-w-md px-4 py-4 lg:max-w-5xl">
+      <div className="mb-3 grid grid-cols-3 gap-2 rounded-xl bg-surface p-1 shadow-sm">
+        {(
+          [
+            { key: "limits", label: "Лимиты" },
+            { key: "goals", label: "Цели" },
+            { key: "debts", label: "Долги" },
+          ] as Array<{ key: BudgetsSubTab; label: string }>
+        ).map((t) => (
+          <button
+            key={t.key}
+            onClick={() => setSubTab(t.key)}
+            className={`rounded-lg py-2 text-sm font-medium transition ${subTab === t.key ? "bg-emerald-600 text-white" : "text-muted active:bg-surface-2"}`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+      {subTab === "limits" && <LimitsSection />}
+      {subTab === "goals" && <GoalsSection />}
+      {subTab === "debts" && <DebtsSection />}
+    </div>
+  );
+}
+
+function LimitsSection(): ReactNode {
   const [monthKey, setMonthKey] = useState(todayIso().slice(0, 7));
   const [startDay, setStartDay] = useState(1);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -159,7 +193,7 @@ export function BudgetsTab(): ReactNode {
   }
 
   return (
-    <div className="mx-auto max-w-md px-4 py-4">
+    <div>
       {/* Выбор расчётного периода (месяц-НАЧАЛО периода) */}
       <div className="mb-3 flex items-center gap-2">
         <button
@@ -220,11 +254,11 @@ export function BudgetsTab(): ReactNode {
               <div>
                 <div className="mb-1 flex justify-between text-xs">
                   <span className="text-main">
-                    Потрачено {formatMoney(totalSpent, totalBudget.currency)}
-                    {feesSpent > 0 && ` (из них комиссии ${formatMoney(feesSpent, totalBudget.currency)})`}
+                    Потрачено {fmtMoney(totalSpent, totalBudget.currency)}
+                    {feesSpent > 0 && ` (из них комиссии ${fmtMoney(feesSpent, totalBudget.currency)})`}
                   </span>
                   <span className={tier.tier === "over" ? "font-semibold text-red-600" : "text-muted"}>
-                    из {formatMoney(totalBudget.amountMinor, totalBudget.currency)}
+                    из {fmtMoney(totalBudget.amountMinor, totalBudget.currency)}
                   </span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-surface-2">
@@ -235,7 +269,7 @@ export function BudgetsTab(): ReactNode {
                 </div>
                 <p className={`mt-1 text-xs ${tier.tier === "over" ? "font-semibold text-red-600" : "text-muted"}`}>
                   {tier.percent.toFixed(0)}%
-                  {tier.tier === "over" && ` · перерасход ${formatMoney(tier.overspend, totalBudget.currency)}`}
+                  {tier.tier === "over" && ` · перерасход ${fmtMoney(tier.overspend, totalBudget.currency)}`}
                 </p>
               </div>
             );
@@ -374,11 +408,11 @@ export function BudgetsTab(): ReactNode {
                 <div>
                   <div className="mb-1 flex justify-between text-xs">
                     <span className="text-main">
-                      Потрачено {formatMoney(spent, budget!.currency)}
+                      Потрачено {fmtMoney(spent, budget!.currency)}
                       {s && s.skipped > 0 ? ` (${s.skipped} без курса)` : ""}
                     </span>
                     <span className={tier.tier === "over" ? "font-semibold text-red-600" : "text-muted"}>
-                      из {formatMoney(limit, budget!.currency)}
+                      из {fmtMoney(limit, budget!.currency)}
                       {budget!.rolloverEnabled ? " (с переносом)" : ""}
                     </span>
                   </div>
@@ -390,7 +424,7 @@ export function BudgetsTab(): ReactNode {
                   </div>
                   <p className={`mt-1 text-xs ${tier.tier === "over" ? "font-semibold text-red-600" : "text-muted"}`}>
                     {tier.percent.toFixed(0)}%
-                    {tier.tier === "over" && ` · перерасход ${formatMoney(tier.overspend, budget!.currency)}`}
+                    {tier.tier === "over" && ` · перерасход ${fmtMoney(tier.overspend, budget!.currency)}`}
                     {tier.tier === "warn" && " · 80% лимита"}
                   </p>
                 </div>

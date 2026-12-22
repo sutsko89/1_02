@@ -15,6 +15,7 @@ import { categoryIcon } from "@/domain/category-visuals";
 import { evaluateExpression } from "@/domain/calc";
 import { suggestCategory } from "@/domain/suggest";
 import { toMinor, fromMinor, formatMoney } from "@/domain/money";
+import { haptic, fmtMoney } from "@/domain/preferences";
 import { dayLabel, localIso, todayIso } from "@/domain/format";
 import { pickRate } from "@/domain/rates";
 import { Account, Category, Tag, Transaction } from "@/db/schema";
@@ -270,7 +271,8 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
       await saveLastUsedAccount(type, accountId); // T1.3.2
       onSaved();
       onClose();
-      toast(`Сохранено: ${formatMoney(amountMinor, currency)}`, "success");
+      haptic();
+      toast(`Сохранено: ${fmtMoney(amountMinor, currency)}`, "success");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Не удалось сохранить");
     } finally {

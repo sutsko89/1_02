@@ -15,10 +15,16 @@ import { Select } from "@/components/ui";
 import { AccountDialog } from "@/components/dialogs";
 import { ConfirmHost, choiceRequest, confirmRequest, toast } from "@/components/feedback";
 import { SyncSection } from "@/components/tabs/sync";
+import { TemplatesTab } from "@/components/tabs/templates";
+import { pickRate, toRateLike } from "@/domain/rates";
+import { budgetsForMonth, currentBudgetMonthKey, listExchangeRates, saveManualRate, resetRateToAuto, updateAutoRates, recalcCurrentPeriodBudgets } from "@/db/repo";
+import { exchangeRateId } from "@/db/ids";
+import { haptic, isHapticsEnabled, isHideAmounts } from "@/domain/preferences";
 import { Account, Category, Tag } from "@/types-ui";
 import { APP_VERSION, RELEASES_URL, UpdateInfo, checkForUpdates, startUpdate } from "@/domain/updates";
 import { applyTheme } from "@/domain/theme";
-import { CURRENCIES, formatMoney } from "@/domain/money";
+import { CURRENCIES } from "@/domain/money";
+import { fmtMoney, setHapticsEnabled, setHideAmounts } from "@/domain/preferences";
 import { importCsv } from "@/domain/csv";
 import { buildBackupJson, parseBackup, restoreBackup, type RestoreMode } from "@/domain/backup";
 import { localTodayIso } from "@/domain/format";
@@ -79,6 +85,18 @@ export function SettingsTab(): ReactNode {
     result: null,
     checkedAt: null,
   });
+  // T3.7: тактильный отклик и «Скрыть суммы» (LocalDeviceSettings).
+  const [hapticsOn, setHapticsOn] = useState(true);
+  const [hideOn, setHideOn] = useState(false);
+  // T3.1: «Шаблоны и регулярные» доступны из Настроек (вкладка templates.tsx
+  // сохранена, потеряна только нижняя вкладка).
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  // T3.6: курсы валют.
+  const [rates, setRates] = useState<Awaited<ReturnType<typeof listExchangeRates>>>([]);
+  const [ratesUpdating, setRatesUpdating] = useState(false);
+  const [manualFrom, setManualFrom] = useState("USD");
+  const [manualTo, setManualTo] = useState("RUB");
+  const [manualRate, setManualRate] = useState("");
 
   const load = useCallback(async () => {
     const [accs, fs, local, tagList, cats] = await Promise.all([
@@ -96,6 +114,10 @@ export function SettingsTab(): ReactNode {
     setTags(tagList);
     setArchivedCategories(cats.filter((c) => c.isArchived));
     setLastBackup(null);
+    // T3.7/T3.6: зеркала настроек + актуальные курсы
+    setHapticsOn(isHapticsEnabled());
+    setHideOn(isHideAmounts());
+    listExchangeRates().then(setRates).catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -255,6 +277,49 @@ export function SettingsTab(): ReactNode {
     });
   }
 
+  /**
+   * Смена базовой валюты (T3.6.3): история НЕ переписывается; лимиты
+   * ТЕКУЩЕГО периода — по явному выбору «Оставить / Пересчитать».
+   */
+  async function changeBaseCurrency(next: string): Promise<void> {
+    if (next === baseCurrency) return;
+    const old = baseCurrency;
+    const ok = await confirmRequest({
+      title: `Сменить базовую валюту на ${next}?`,
+      message: "Старые операции сохранят свои курсы. Отчёты периодов с другой базовой валютой будут пересчитаны по текущему курсу.",
+      confirmLabel: "Сменить",
+    });
+    if (!ok) return;
+    let recalc = false;
+    try {
+      const monthKey = await currentBudgetMonthKey();
+      const currentBudgets = await budgetsForMonth(monthKey);
+      if (currentBudgets.some((b) => b.currency === old)) {
+        const rate = pickRate((await listExchangeRates()).map(toRateLike), old, next) ?? 1;
+        const choice = await choiceRequest({
+          title: "Лимиты текущего периода",
+          message: `Обнаружены бюджеты периода в ${old}. Пересчитать их в ${next} по курсу ${rate}?`,
+          choices: [
+            { id: "recalc", label: `Пересчитать по курсу ${rate}`, kind: "primary" },
+            { id: "keep", label: `Оставить в ${old}` },
+          ],
+        });
+        recalc = choice === "recalc";
+      }
+      await saveFamilySettings({ baseCurrency: next });
+      setBaseCurrency(next);
+      if (recalc) {
+        const rate = pickRate((await listExchangeRates()).map(toRateLike), old, next) ?? 1;
+        const n = await recalcCurrentPeriodBudgets(old, next, rate);
+        toast(`Базовая валюта: ${next}. Лимиты текущего периода пересчитаны (${n})`, "success", 4500);
+      } else {
+        toast(`Базовая валюта: ${next}`, "success");
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось сменить валюту", "error", 4500);
+    }
+  }
+
   const sectionCls = "rounded-xl bg-surface p-4 shadow-sm";
   const inputCls =
     "w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none";
@@ -281,6 +346,180 @@ export function SettingsTab(): ReactNode {
               {o.label}
             </button>
           ))}
+        </div>
+        {/* T3.7.1/T3.7.2: «Скрыть суммы» и тактильный отклик */}
+        <label className="mt-3 flex items-center justify-between text-sm text-main">
+          <span>
+            Скрывать суммы
+            <span className="block text-xs text-muted">маскирует все цифры приложения («•••»)</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={hideOn}
+            onChange={(e) =>
+              void (async () => {
+                setHideOn(e.target.checked);
+                setHideAmounts(e.target.checked);
+                await saveLocalSettings({ hideAmounts: e.target.checked });
+              })()
+            }
+            className="h-5 w-5 accent-emerald-600"
+          />
+        </label>
+        <label className="mt-3 flex items-center justify-between text-sm text-main">
+          <span>
+            Тактильный отклик
+            <span className="block text-xs text-muted">вибрация 10 мс при сохранении и удалении</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={hapticsOn}
+            onChange={(e) =>
+              void (async () => {
+                setHapticsOn(e.target.checked);
+                setHapticsEnabled(e.target.checked);
+                await saveLocalSettings({ hapticsEnabled: e.target.checked });
+                if (e.target.checked) haptic();
+              })()
+            }
+            className="h-5 w-5 accent-emerald-600"
+          />
+        </label>
+      </section>
+
+      {/* T3.1: «Шаблоны и регулярные» — прежняя вкладка templates.tsx */}
+      <section className={sectionCls}>
+        <button
+          onClick={() => setTemplatesOpen((v) => !v)}
+          className="flex w-full items-center justify-between text-left"
+        >
+          <span>
+            <span className="text-base font-semibold text-main">🔄 Шаблоны и регулярные</span>
+            <span className="block text-xs text-muted">быстрые операции и автоплатежи (пауза, пропуск, применить)</span>
+          </span>
+          <span className="text-muted">{templatesOpen ? "▾" : "▸"}</span>
+        </button>
+        {templatesOpen && (
+          <div className="mt-3 border-t border-line pt-3">
+            <TemplatesTab />
+          </div>
+        )}
+      </section>
+
+      {/* T3.6: курсы валют — авто ЦБ РФ + ручные (синхронизируемые) */}
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">💱 Курсы валют</h2>
+        <p className="mb-3 text-xs text-muted">
+          Авто-курсы ЦБ РФ — локальный кэш устройства (не синхронизируются). Ручные курсы синхронизируются между устройствами семьи и имеют приоритет до сброса в «Авто».
+        </p>
+        <button
+          onClick={() =>
+            void (async () => {
+              setRatesUpdating(true);
+              try {
+                const result = await updateAutoRates();
+                if (result.ok) {
+                  toast(`Курсы ЦБ РФ обновлены (${result.via === "bridge" ? "через мост" : "сеть"})`, "success");
+                  setRates(await listExchangeRates());
+                } else {
+                  toast(result.error ?? "Курсы недоступны", "error", 4500);
+                }
+              } finally {
+                setRatesUpdating(false);
+              }
+            })()
+          }
+          disabled={ratesUpdating}
+          className="mb-3 w-full rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white active:bg-emerald-700 disabled:opacity-60"
+        >
+          {ratesUpdating ? "Обновление…" : "Обновить курсы ЦБ РФ"}
+        </button>
+        <div className="mb-3 space-y-1.5">
+          {rates.filter((r) => !r.deletedAt && r.fromCurrency !== r.toCurrency).length === 0 ? (
+            <p className="py-2 text-center text-xs text-faint">Курсов нет — обновите авто-курсы или задайте ручной</p>
+          ) : (
+            rates
+              .filter((r) => !r.deletedAt && r.fromCurrency !== r.toCurrency)
+              .sort((a, b) => a.id.localeCompare(b.id))
+              .map((r) => {
+                const hasManual = rates.some((m) => m.id === exchangeRateId(r.fromCurrency, r.toCurrency) && m.source === "manual" && !m.deletedAt);
+                return (
+                  <div key={r.id} className="flex items-center justify-between rounded-lg bg-surface-2 px-3 py-2 text-sm">
+                    <div className="min-w-0">
+                      <p className="tabular-nums text-main">
+                        1 {r.fromCurrency} = <span className="font-semibold">{r.rate}</span> {r.toCurrency}
+                      </p>
+                      <p className="text-[11px] text-muted">
+                        обновлено {new Date(r.updatedAt).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          r.source === "manual"
+                            ? "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                            : "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                        }`}
+                      >
+                        {r.source === "manual" ? "ручной" : "авто"}
+                      </span>
+                      {hasManual && (
+                        <button
+                          onClick={() =>
+                            void (async () => {
+                              try {
+                                await resetRateToAuto(r.fromCurrency, r.toCurrency);
+                                toast(`Курс ${r.fromCurrency}/${r.toCurrency} переведён в авто`, "success");
+                                setRates(await listExchangeRates());
+                              } catch (e) {
+                                toast(e instanceof Error ? e.message : "Не удалось сбросить", "error");
+                              }
+                            })()
+                          }
+                          className="rounded bg-surface px-2 py-1 text-[11px] font-medium text-main active:bg-surface-2"
+                          title="Удалить ручной курс и обновить авто-курсы"
+                        >
+                          Авто
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+          )}
+        </div>
+        {/* Ручной курс */}
+        <div className="rounded-lg border border-line-strong p-3">
+          <p className="mb-2 text-xs font-medium text-main">Задать ручной курс</p>
+          <div className="flex items-center gap-2">
+            <input value={manualFrom} onChange={(e) => setManualFrom(e.target.value.toUpperCase())} maxLength={3} className="w-16 rounded-lg border border-line-strong bg-surface px-2 py-2 text-center text-sm tabular-nums uppercase text-main focus:border-emerald-500 focus:outline-none" placeholder="USD" />
+            <span className="text-muted">→</span>
+            <input value={manualTo} onChange={(e) => setManualTo(e.target.value.toUpperCase())} maxLength={3} className="w-16 rounded-lg border border-line-strong bg-surface px-2 py-2 text-center text-sm tabular-nums uppercase text-main focus:border-emerald-500 focus:outline-none" placeholder="RUB" />
+            <input value={manualRate} onChange={(e) => setManualRate(e.target.value)} inputMode="decimal" className="min-w-0 flex-1 rounded-lg border border-line-strong bg-surface px-2 py-2 text-sm tabular-nums text-main focus:border-emerald-500 focus:outline-none" placeholder="курс, напр. 92.5" />
+          </div>
+          <button
+            onClick={() =>
+              void (async () => {
+                const rateNum = Number(manualRate.replace(",", "."));
+                if (!Number.isFinite(rateNum) || rateNum <= 0) {
+                  toast("Курс должен быть положительным числом", "error");
+                  return;
+                }
+                try {
+                  await saveManualRate(manualFrom, manualTo, rateNum);
+                  haptic();
+                  toast(`Ручной курс ${manualFrom}/${manualTo} сохранён и уходит в синхронизацию`, "success");
+                  setManualRate("");
+                  setRates(await listExchangeRates());
+                } catch (e) {
+                  toast(e instanceof Error ? e.message : "Не удалось сохранить курс", "error");
+                }
+              })()
+            }
+            className="mt-2 w-full rounded-lg bg-surface-2 py-2 text-sm font-medium text-main active:bg-surface-3"
+          >
+            Сохранить ручной курс
+          </button>
         </div>
       </section>
 
@@ -332,7 +571,7 @@ export function SettingsTab(): ReactNode {
                   {a.name}
                   {!a.isArchived ? "" : <span className="text-xs text-faint"> · неактивен</span>}
                 </p>
-                <p className="text-xs text-muted">{formatMoney(balances.get(a.id) ?? 0, a.currency)}</p>
+                <p className="text-xs text-muted">{fmtMoney(balances.get(a.id) ?? 0, a.currency)}</p>
               </div>
               <button
                 onClick={() => {
@@ -438,14 +677,12 @@ export function SettingsTab(): ReactNode {
         <p className="mb-3 text-xs text-muted">Используется для отображения сумм по умолчанию</p>
         <Select
           value={baseCurrency}
-          onChange={(v) =>
-            void (async () => {
-              setBaseCurrency(v);
-              await saveFamilySettings({ baseCurrency: v });
-            })()
-          }
+          onChange={(v) => void changeBaseCurrency(v)}
           options={CURRENCIES.map((c) => ({ value: c.code, label: `${c.code} · ${c.symbol}`, hint: c.label }))}
         />
+        <p className="mt-2 text-xs text-faint">
+          История операций не переписывается: старые операции сохраняют свой курс, отчёты прошлых периодов пересчитываются по текущему курсу (T3.6.3).
+        </p>
       </section>
 
       <section className={sectionCls}>

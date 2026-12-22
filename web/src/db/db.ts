@@ -142,6 +142,34 @@ export async function putManyWithOutbox(
   notifyDataChanged();
 }
 
+/**
+ * Этап 3 (T3.5): атомарная запись СУЩНОСТЕЙ ИЗ РАЗНЫХ store в ОДНОЙ
+ * IndexedDB-транзакции, каждая — с указателем в sync_outbox.
+ * Нужна для операций над долгами: DebtPayment + связанная Transaction
+ * (+ авто-закрытие Debt.isClosed) либо пишутся вместе, либо не пишутся
+ * вовсе — частичное состояние («платёж есть, операции нет») недопустимо.
+ */
+export interface MultiStoreEntry {
+  store: StoreName;
+  item: { id?: unknown };
+  entityId: string;
+  updatedAt: string;
+}
+
+export async function putMultiWithOutbox(db: IDBDatabase, entries: readonly MultiStoreEntry[]): Promise<void> {
+  if (entries.length === 0) return;
+  const stores = new Set<StoreName>(entries.map((e) => e.store));
+  stores.add(STORE.syncOutbox);
+  const tx = db.transaction([...stores], "readwrite");
+  const outbox = tx.objectStore(STORE.syncOutbox);
+  for (const entry of entries) {
+    tx.objectStore(entry.store).put(entry.item);
+    outbox.put({ entityType: entry.store, entityId: entry.entityId, updatedAt: entry.updatedAt });
+  }
+  await txDone(tx);
+  notifyDataChanged();
+}
+
 /** Все элементы outbox в порядке seq (старые первыми). */
 export async function outboxEntries(db: IDBDatabase): Promise<SyncOutboxItem[]> {
   const items = await getAll<SyncOutboxItem>(db, STORE.syncOutbox);
