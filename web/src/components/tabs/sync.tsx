@@ -15,6 +15,8 @@ import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { createContext, useContext } from "react";
 import { confirmRequest, toast } from "@/components/feedback";
 import { Device, Member } from "@/db/schema";
+import { getBridge } from "@/domain/bridge";
+import { createGdriveBridgeTransport, SyncTransport } from "@/domain/sync/webdav";
 import {
   DATA_CHANGED_EVENT,
   SyncPhase,
@@ -28,6 +30,8 @@ import {
   ConnectDeps,
   MAX_ACTIVE_DEVICES,
   SECRET_FAMILY_KEY,
+  SECRET_GDRIVE_REFRESH_TOKEN,
+  SECRET_GDRIVE_ROOT_FOLDER_ID,
   SECRET_WEBDAV_CREDS,
   buildConnectionCode,
   connectNewFamily,
@@ -143,15 +147,17 @@ export function SyncIndicator(): ReactNode {
         Повторить
       </button>
     ) : null;
-  // v1.6.1: раньше <button> был вложен в <button> (невалидный HTML) —
-  // теперь статус и «Повторить» — соседние кнопки в общем контейнере.
+  // v1.7.0 (хвост ревью v1.6.1): в driftWarning передаётся status.outcome,
+  // а не весь status — иначе driftMs «прячется» и предупреждение о дрейфе
+  // часов в попапе индикатора никогда не показывается.
+  const drift = driftWarning(status.outcome);
   return (
     <span className="flex items-center gap-1">
       <button
         onClick={() =>
           void confirmRequest({
             title: "Синхронизация",
-            message: `${text}${status.error ? `\n\nПричина: ${status.error}` : ""}${driftWarning(status) ? `\n\n${driftWarning(status)}` : ""}`,
+            message: `${text}${status.error ? `\n\nПричина: ${status.error}` : ""}${drift ? `\n\n${drift}` : ""}`,
           })
         }
         className="flex items-center gap-1.5 rounded-full bg-surface-2 px-2 py-1 text-[11px] text-muted"
@@ -236,10 +242,64 @@ function QrImage({ code }: { code: string }): ReactNode {
 }
 
 // ---------------------------------------------------------------------------
+// v1.7.0: OAuth Google (Custom Tab + PKCE + loopback) — опрос из JS
+// ---------------------------------------------------------------------------
+
+interface GdriveAuthOk {
+  state: "ok";
+  refreshToken: string;
+}
+interface GdriveAuthFail {
+  state: "error";
+  error: string;
+}
+type GdriveAuthResult = GdriveAuthOk | GdriveAuthFail;
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Опрос результата входа Google (нативный код не блокирует мост): до 3 минут,
+ * шаг 1.5 с. Отмену и «нет сети» возвращает нативная сторона как error.
+ */
+async function pollGdriveAuth(): Promise<GdriveAuthResult> {
+  const bridge = getBridge() as unknown as { gdriveAuthPoll?(): string } | null;
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    await sleep(1500);
+    if (!bridge || typeof bridge.gdriveAuthPoll !== "function") {
+      return { state: "error", error: "Нативный мост недоступен — обновите приложение" };
+    }
+    try {
+      const parsed = JSON.parse(bridge.gdriveAuthPoll()) as { state?: string; refreshToken?: string; error?: string };
+      if (parsed.state === "ok" && parsed.refreshToken) return { state: "ok", refreshToken: parsed.refreshToken };
+      if (parsed.state === "error") return { state: "error", error: parsed.error ?? "Вход не завершён" };
+    } catch {
+      // некорректный ответ моста — попробуем ещё раз на следующем тике
+    }
+  }
+  return { state: "error", error: "Время ожидания входа в Google истекло" };
+}
+
+/** Гарантирует папку Kaznachei/<familyId> и возвращает её fileId (мост gdriveResolve). */
+async function resolveRootViaBridge(familyId: string): Promise<string> {
+  const bridge = getBridge();
+  if (!bridge || typeof bridge.gdriveResolve !== "function") {
+    throw new Error("Нативный мост v1.7.0 недоступен — обновите приложение");
+  }
+  const raw = bridge.gdriveResolve(`Kaznachei/${familyId}`);
+  if (!raw) throw new Error("Мост gdriveResolve недоступен — обновите приложение");
+  const parsed = JSON.parse(raw) as { status?: number; rootFolderId?: string; error?: string };
+  if (parsed.status !== 200 || !parsed.rootFolderId) {
+    throw new Error(parsed.error ?? "Не удалось создать папку Kaznachei на Google Диске");
+  }
+  return parsed.rootFolderId;
+}
+
+// ---------------------------------------------------------------------------
 // Главная секция
 // ---------------------------------------------------------------------------
 
-type View = "loading" | "intro" | "create" | "join" | "scan" | "member-select" | "home" | "qr" | "members";
+type View = "loading" | "intro" | "create" | "create-gdrive" | "join" | "scan" | "member-select" | "home" | "qr" | "members";
 
 export function SyncSection(): ReactNode {
   const [view, setView] = useState<View>("loading");
@@ -280,7 +340,7 @@ export function SyncSection(): ReactNode {
     setDevices(ds);
     const enabled = local.sync?.enabled === true;
     setView((prev) => {
-      if (prev === "member-select" || prev === "qr" || prev === "members") return prev;
+      if (prev === "member-select" || prev === "qr" || prev === "members" || prev === "create-gdrive") return prev;
       return enabled ? "home" : "intro";
     });
   }, []);
@@ -304,7 +364,7 @@ export function SyncSection(): ReactNode {
     window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
   }
 
-  // --- Создание семейной группы (первое устройство) ---
+  // --- Создание семейной группы (первое устройство) — Яндекс.Диск (доп. вариант) ---
   async function doCreate(): Promise<void> {
     if (!login.trim() || !password.trim()) {
       toast("Введите логин Яндекса и пароль приложения", "error");
@@ -327,15 +387,64 @@ export function SyncSection(): ReactNode {
         webdavLogin: login.trim(),
         webdavPassword: password,
         label: familyLabel.trim() || "Наша семья",
+        provider: "webdav",
       };
       await autoBackupBeforeFirstSync(db);
       const result = await connectNewFamily(deps);
       await refreshAll();
+      // v1.7.0 (хвост): планировщик мог быть остановлен при предыдущем
+      // disconnect/revoked — возобновляем при новом подключении.
+      getActiveSyncController()?.resume();
       setQrCode(result.connectionCode);
       setView("qr");
       toast("Семейная группа создана! Покажите QR второму телефону", "success", 5000);
     } catch (e) {
       toast(e instanceof Error ? e.message : "Не удалось подключить Диск", "error", 6000);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // --- v1.7.0: создание семьи на Google Диске (основной вариант) ---
+  async function doCreateGdrive(): Promise<void> {
+    const bridge = getBridge();
+    if (!bridge || typeof bridge.gdriveAuthStart !== "function") {
+      toast("Нужна новая версия приложения (v1.7.0) — обновите APK", "error", 6000);
+      return;
+    }
+    setBusy("Открываем вход в Google…");
+    try {
+      const startRes = bridge.gdriveAuthStart();
+      if (startRes !== "ok") throw new Error(startRes ?? "Не удалось запустить вход в Google");
+      const auth = await pollGdriveAuth();
+      if (auth.state !== "ok") throw new Error(auth.error);
+      setBusy("Создаём семейную группу на Google Диске…");
+      const db = getDb();
+      const secrets = createBestSecretStore(db);
+      const transport = createGdriveBridgeTransport();
+      if (!transport) throw new Error("Нативный Google-мост недоступен — обновите приложение до v1.7.0");
+      const local = await loadLocalSettings(db);
+      const deps: ConnectDeps = {
+        db,
+        transport,
+        secrets,
+        identity: { deviceId: local.deviceId, memberId: local.currentMemberId },
+        provider: "gdrive",
+        gdriveRefreshToken: auth.refreshToken,
+        resolveRootFolder: resolveRootViaBridge,
+        label: familyLabel.trim() || "Наша семья",
+      };
+      await autoBackupBeforeFirstSync(db);
+      const result = await connectNewFamily(deps);
+      await refreshAll();
+      getActiveSyncController()?.resume();
+      setQrCode(result.connectionCode);
+      setView("qr");
+      toast("Семейная группа создана на Google Диске! Покажите QR второму телефону", "success", 5000);
+    } catch (e) {
+      const bridgeNow = getBridge();
+      if (bridgeNow && typeof bridgeNow.gdriveAuthCancel === "function") bridgeNow.gdriveAuthCancel();
+      toast(e instanceof Error ? e.message : "Не удалось подключить Google Диск", "error", 6000);
     } finally {
       setBusy(null);
     }
@@ -348,21 +457,44 @@ export function SyncSection(): ReactNode {
       const payload = parseConnectionCode(rawCode);
       const db = getDb();
       const secrets = createBestSecretStore(db);
-      await secrets.set(SECRET_WEBDAV_CREDS, credsBase64(payload.webdavLogin, payload.webdavPassword));
-      const transport = await createBestTransport(db, secrets);
-      if (!transport) throw new Error("Нативный WebDAV-мост недоступен — обновите приложение до v1.6.0");
+      let transport: SyncTransport | null;
+      let deps: ConnectDeps;
       const local = await loadLocalSettings(db);
-      const deps: ConnectDeps = {
-        db,
-        transport,
-        secrets,
-        identity: { deviceId: local.deviceId, memberId: local.currentMemberId },
-        webdavLogin: payload.webdavLogin,
-        webdavPassword: payload.webdavPassword,
-        label: payload.label,
-      };
+      const identity = { deviceId: local.deviceId, memberId: local.currentMemberId };
+      if (payload.provider === "gdrive") {
+        // Секреты Google ДО транспорта: мост читает их из защищённого хранилища.
+        await secrets.set(SECRET_GDRIVE_REFRESH_TOKEN, payload.refreshToken!);
+        await secrets.set(SECRET_GDRIVE_ROOT_FOLDER_ID, payload.rootFolderId!);
+        transport = createGdriveBridgeTransport();
+        if (!transport) throw new Error("Нативный Google-мост недоступен — обновите приложение до v1.7.0");
+        deps = {
+          db,
+          transport,
+          secrets,
+          identity,
+          provider: "gdrive",
+          label: payload.label,
+        };
+      } else {
+        await secrets.set(SECRET_WEBDAV_CREDS, credsBase64(payload.webdavLogin!, payload.webdavPassword!));
+        transport = await createBestTransport(db, secrets);
+        if (!transport) throw new Error("Нативный WebDAV-мост недоступен — обновите приложение до v1.6.0");
+        deps = {
+          db,
+          transport,
+          secrets,
+          identity,
+          webdavLogin: payload.webdavLogin!,
+          webdavPassword: payload.webdavPassword!,
+          label: payload.label,
+          provider: "webdav",
+        };
+      }
       await autoBackupBeforeFirstSync(db);
       await joinFamily(deps, rawCode);
+      // v1.7.0 (хвост ревью v1.6.1): планировщик мог быть остановлен при
+      // disconnect/revoked — новое подключение возобновляет его (без перезапуска).
+      getActiveSyncController()?.resume();
       setPendingCode(rawCode);
       const ms = await listMembers();
       setMembers(ms);
@@ -420,9 +552,35 @@ export function SyncSection(): ReactNode {
       const db = getDb();
       const secrets = createBestSecretStore(db);
       const familyKey = await secrets.get(SECRET_FAMILY_KEY);
-      const creds = await secrets.get(SECRET_WEBDAV_CREDS);
       const local = await loadLocalSettings(db);
-      if (!familyKey || !creds || !local.sync) {
+      if (!familyKey || !local.sync) {
+        toast("Секреты подключения не найдены — переподключите синхронизацию", "error", 6000);
+        return;
+      }
+      if (local.sync.provider === "gdrive") {
+        // v1.7.0: QR для Google Диска — fileId папки семьи + refresh_token
+        // (второе устройство работает с той же папкой без пароля Google).
+        const refreshToken = await secrets.get(SECRET_GDRIVE_REFRESH_TOKEN);
+        const rootFolderId = await secrets.get(SECRET_GDRIVE_ROOT_FOLDER_ID);
+        if (!refreshToken || !rootFolderId) {
+          toast("Секреты Google Диска не найдены — переподключите синхронизацию", "error", 6000);
+          return;
+        }
+        const code = buildConnectionCode({
+          v: 1,
+          familyId: local.sync.familyId,
+          familyKey,
+          label: local.sync.label,
+          provider: "gdrive",
+          rootFolderId,
+          refreshToken,
+        });
+        setQrCode(code);
+        setView("qr");
+        return;
+      }
+      const creds = await secrets.get(SECRET_WEBDAV_CREDS);
+      if (!creds) {
         toast("Секреты подключения не найдены — переподключите синхронизацию", "error", 6000);
         return;
       }
@@ -527,19 +685,51 @@ export function SyncSection(): ReactNode {
         <h2 className="mb-1 text-base font-semibold text-main">👨‍👩‍👧 Семья и синхронизация</h2>
         <p className="mb-3 text-xs text-muted">
           Один бюджет на всю семью: операции мужа и жены сходятся на всех телефонах автоматически. Данные передаются
-          зашифрованными (ключ только у вас), через ваш Яндекс.Диск — без серверов и подписок.
+          зашифрованными (ключ только у вас), через ваш облачный диск — без серверов и подписок.
         </p>
         <div className="space-y-2">
-          <button onClick={() => setView("create")} className={primaryBtn}>
-            Создать семейную группу
+          <button onClick={() => setView("create-gdrive")} className={primaryBtn}>
+            Подключить Google Диск (бесплатно)
           </button>
           <button onClick={() => setView("join")} className="w-full rounded-lg bg-surface-2 py-2.5 text-sm font-semibold text-main active:bg-surface-3">
             Подключиться по QR-коду
           </button>
+          <button onClick={() => setView("create")} className="w-full rounded-lg py-1.5 text-xs text-muted underline">
+            Другой вариант: Яндекс.Диск (нужен Яндекс 360)
+          </button>
         </div>
         <p className="mt-3 text-[11px] text-faint">
-          Нужен Яндекс-аккаунт и ~1 минута: приложение попросит создать «пароль приложения» — покажем, где его взять.
+          Google Диск — бесплатно: нужен только Google-аккаунт и ~1 минута (вход в браузере). Данные семьи лежат в
+          папке «Казначей» на вашем Диске в зашифрованном виде.
         </p>
+      </section>
+    );
+  }
+
+  // --- v1.7.0: создание семьи на Google Диске (основной вариант) ---
+  if (view === "create-gdrive") {
+    return (
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">🔑 Подключаем ваш Google Диск</h2>
+        <p className="mb-3 text-xs text-muted">
+          Шаг 1 из 1: войдите в Google в открывшемся окне браузера и разрешите доступ только к файлам «Казначея».
+          Данные семьи будут храниться в папке Kaznachei на вашем Диске в зашифрованном виде — Google видит только
+          шифротекст.
+        </p>
+        <div className="mb-3 space-y-1.5 rounded-lg bg-surface-2 p-3 text-xs text-muted">
+          <p>• Доступ выдаётся только к файлам, созданным приложением (scope drive.file) — остальные файлы Диска видны не будут.</p>
+          <p>• Вход — через Chrome Custom Tab с PKCE; refresh-токен хранится в защищённом хранилище телефона.</p>
+          <p>• Отозвать доступ можно в любой момент: myaccount.google.com/permissions.</p>
+        </div>
+        <div className="space-y-2">
+          <input className={inputCls} value={familyLabel} onChange={(e) => setFamilyLabel(e.target.value)} placeholder="Название семьи" />
+          <button onClick={() => void doCreateGdrive()} disabled={busy !== null} className={primaryBtn}>
+            {busy ?? "Подключить Google Диск"}
+          </button>
+          <button onClick={() => setView("intro")} className="w-full rounded-lg bg-surface-2 py-2 text-sm text-muted active:bg-surface-3">
+            Назад
+          </button>
+        </div>
       </section>
     );
   }
@@ -549,8 +739,8 @@ export function SyncSection(): ReactNode {
       <section className={sectionCls}>
         <h2 className="mb-1 text-base font-semibold text-main">🔑 Подключаем ваш Яндекс.Диск</h2>
         <p className="mb-3 text-xs text-muted">
-          Шаг 1 из 1: введите логин Яндекса и «пароль приложения». Данные семьи будут храниться на вашем Диске в
-          зашифрованном виде — Яндекс видит только шифротекст.
+          Дополнительный вариант для владельцев Яндекс 360 или своего WebDAV-сервера: введите логин Яндекса и «пароль
+          приложения». Данные семьи будут храниться на вашем Диске в зашифрованном виде — Яндекс видит только шифротекст.
         </p>
         <button onClick={() => setShowTutorial((s) => !s)} className="mb-3 w-full rounded-lg bg-surface-2 py-2 text-xs font-medium text-muted active:bg-surface-3">
           {showTutorial ? "Скрыть инструкцию" : "Как получить пароль приложения? (~1 минута)"}
@@ -569,7 +759,7 @@ export function SyncSection(): ReactNode {
           <input className={inputCls} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Пароль приложения (24 символа)" type="password" autoCapitalize="none" />
           <input className={inputCls} value={familyLabel} onChange={(e) => setFamilyLabel(e.target.value)} placeholder="Название семьи" />
           <button onClick={() => void doCreate()} disabled={busy !== null} className={primaryBtn}>
-            {busy ?? "Создать семейную группу"}
+            {busy ?? "Создать семейную группу на Яндекс.Диске"}
           </button>
           <button onClick={() => setView("intro")} className="w-full rounded-lg bg-surface-2 py-2 text-sm text-muted active:bg-surface-3">
             Назад
@@ -655,6 +845,14 @@ export function SyncSection(): ReactNode {
   // QR-код подключения (первое устройство) — скрыть при сворачивании
   // -------------------------------------------------------------------------
   if (view === "qr" && qrCode) {
+    // v1.7.0: текст предупреждения зависит от провайдера (QR для Google Диска
+    // несёт доступ к папке «Казначей», отозвать — в myaccount.google.com/permissions).
+    let qrProvider: "webdav" | "gdrive" = "webdav";
+    try {
+      qrProvider = parseConnectionCode(qrCode).provider ?? "webdav";
+    } catch {
+      // не должен случиться (код строим сами)
+    }
     return (
       <section className={sectionCls}>
         <h2 className="mb-1 text-base font-semibold text-main">📲 Подключить второе устройство</h2>
@@ -663,8 +861,14 @@ export function SyncSection(): ReactNode {
           или вставьте текст.
         </p>
         <div className="mb-2 rounded-lg bg-amber-500/10 p-3 text-[11px] text-amber-600">
-          ⚠️ Код содержит доступ к вашему Диску. Показывайте его только членам семьи при личной встрече — не
-          пересылайте в открытых чатах. Код скрывается, если свернуть приложение.
+          {qrProvider === "gdrive" ? (
+            <>⚠️ Код содержит доступ к папке «Казначей» на вашем Google Диске (только к ней). Показывайте его только
+            членам семьи при личной встрече — не пересылайте в открытых чатах. Отозвать доступ можно в
+            myaccount.google.com/permissions. Код скрывается, если свернуть приложение.</>
+          ) : (
+            <>⚠️ Код содержит доступ к вашему Диску. Показывайте его только членам семьи при личной встрече — не
+            пересылайте в открытых чатах. Код скрывается, если свернуть приложение.</>
+          )}
         </div>
         <QrImage code={qrCode} />
         <textarea className={`${inputCls} mt-2 min-h-[64px] text-[11px]`} value={qrCode} readOnly onFocus={(e) => e.target.select()} />
