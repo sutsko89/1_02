@@ -92,6 +92,94 @@ export function ConfirmHost(): ReactNode {
   );
 }
 
+// ----------------------- Выбор из нескольких вариантов -----------------------
+
+export interface ChoiceOption {
+  id: string;
+  label: string;
+  /** primary — зелёная, danger — красная, иначе нейтральная. */
+  kind?: "primary" | "danger" | "neutral";
+}
+
+type ChoiceListener = (
+  state: (ConfirmOptions & { choices: ChoiceOption[]; resolve: (v: string | null) => void }) | null,
+) => void;
+
+let choicePending: (ConfirmOptions & { choices: ChoiceOption[]; resolve: (v: string | null) => void }) | null = null;
+const choiceListeners = new Set<ChoiceListener>();
+
+function emitChoice(): void {
+  for (const l of choiceListeners) l(choicePending);
+}
+
+function resolveChoice(value: string | null): void {
+  const p = choicePending;
+  choicePending = null;
+  emitChoice();
+  p?.resolve(value);
+}
+
+/**
+ * v1.6.1: диалог с 2–3 явными кнопками-действиями. Esc/фон/вне кнопок → null
+ * (ничего не делает). В отличие от confirmRequest, «Отмена» здесь отдельная
+ * кнопка, а не синоним второго действия.
+ */
+export function choiceRequest(opts: ConfirmOptions & { choices: ChoiceOption[] }): Promise<string | null> {
+  if (choicePending) {
+    const prev = choicePending;
+    choicePending = null;
+    emitChoice();
+    prev.resolve(null);
+  }
+  return new Promise((resolve) => {
+    choicePending = { ...opts, resolve };
+    emitChoice();
+  });
+}
+
+export function ChoiceHost(): ReactNode {
+  const [state, setState] = useState<(ConfirmOptions & { choices: ChoiceOption[]; resolve: (v: string | null) => void }) | null>(null);
+  useEffect(() => {
+    const listener: ChoiceListener = (s) => setState(s);
+    choiceListeners.add(listener);
+    return () => {
+      choiceListeners.delete(listener);
+    };
+  }, []);
+  useEffect(() => {
+    if (!state) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") resolveChoice(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [state]);
+  if (!state) return null;
+  const btnCls = (kind: ChoiceOption["kind"]): string => {
+    if (kind === "primary") return "flex-1 rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white active:bg-emerald-700";
+    if (kind === "danger") return "flex-1 rounded-lg bg-red-600 py-2.5 text-sm font-semibold text-white active:bg-red-700";
+    return "flex-1 rounded-lg bg-surface-2 py-2.5 text-sm font-medium text-main active:bg-surface-3";
+  };
+  return (
+    <div className="anim-fade fixed inset-0 z-[70] flex items-center justify-center bg-black/50 px-6" onClick={() => resolveChoice(null)}>
+      <div className="anim-pop w-full max-w-xs rounded-2xl bg-surface p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <h3 className="text-base font-semibold text-main">{state.title}</h3>
+        {state.message && <p className="mt-1.5 text-sm leading-snug text-muted">{state.message}</p>}
+        <div className="mt-4 flex flex-col gap-2">
+          {state.choices.map((c) => (
+            <button key={c.id} onClick={() => resolveChoice(c.id)} className={btnCls(c.kind)}>
+              {c.label}
+            </button>
+          ))}
+          <button onClick={() => resolveChoice(null)} className="mt-1 rounded-lg py-1 text-sm text-muted underline">
+            Отмена
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ----------------------------- Тосты -----------------------------
 
 export type ToastKind = "info" | "success" | "error";

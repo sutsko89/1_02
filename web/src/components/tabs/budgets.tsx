@@ -92,7 +92,13 @@ export function BudgetsTab(): ReactNode {
     if (isPeriodLocked(prevKey, currentPeriodMonthKey)) {
       const prevBudgets = (await import("@/db/repo")).budgetsForMonth(prevKey);
       const prevRange = periodFromMonthKey(prevKey, day);
-      const prevTxs = await listTransactions({ dateFrom: prevRange.from, dateTo: prevRange.to });
+      const prevRawTxs = await listTransactions({ dateFrom: prevRange.from, dateTo: prevRange.to });
+      // v1.6.1 (баг v1.6.0): rollover считал остаток прошлого периода по ВСЕМ
+      // операциям — при ScopeFilter «только мои» в перенос попадали чужие траты.
+      const prevTxs =
+        budgetScope !== "all_family"
+          ? filterTxByScope(prevRawTxs as EnrichedTx[], accs, local.currentMemberId, budgetScope)
+          : (prevRawTxs as EnrichedTx[]);
       for (const b of await prevBudgets) {
         if (b.categoryId === TOTAL_BUDGET_CATEGORY_ID) continue;
         const spent = spentForBudget(prevTxs as EnrichedTx[], b, rates).spent;
