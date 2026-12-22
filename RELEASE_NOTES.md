@@ -20,7 +20,7 @@
 
 ### Тесты
 
-Всего web/: 187 (+2: точный порядок вызовов `connectNewFamily` для provider "gdrive"; падение probe не создаёт папку и не пишет rootFolderId). Android: 31 JVM-тест (+2: PATCH-update/POST-create по записанным запросам MockWebServer; state в authUrl). Итого 218.
+Всего web/: 187 (+2: точный порядок вызовов `connectNewFamily` для provider "gdrive"; падение probe не создаёт папку и не пишет rootFolderId). Android: 36 JVM-тестов (+2: PATCH-update/POST-create по записанным запросам MockWebServer; state в authUrl). Итого 223.
 
 ## v1.7.0
 
