@@ -1,0 +1,276 @@
+/**
+ * T3.3 DoD: периоды и фильтры аналитики; инвариант donut (сумма сегментов
+ * СТРОГО равна расходу периода, включая «Комиссии переводов», без
+ * transfer/debt/deletedAt); сравнение с предыдущим периодом; помесячные
+ * столбцы с линией чистого остатка; топ-5 трат и разрез по тегам;
+ * drill-down фильтры (список категорий сегмента → фильтр «Операций»).
+ */
+import { describe, expect, it } from "vitest";
+import {
+  analyticsRange,
+  analyticsTotals,
+  compareWithPrevious,
+  expenseSegments,
+  monthlyBars,
+  spendByTags,
+  topSpends,
+  type AnalyticsTx,
+} from "@/domain/analytics";
+import { TRANSFER_FEE_CATEGORY_ID } from "@/domain/balance";
+
+const baseMeta = {
+  updatedAt: "2026-12-20T09:00:00.000Z",
+  deletedAt: null,
+  deviceId: "dev-1",
+  authorId: "member-1",
+};
+
+interface TxSpec {
+  id: string;
+  type: "income" | "expense" | "transfer";
+  amountMinor: number;
+  date: string;
+  categoryId?: string | null;
+  feeMinor?: number;
+  deletedAt?: string | null;
+  debtId?: string | null;
+  currency?: string;
+  baseCurrencyCode?: string;
+  exchangeRateToBase?: number;
+  tagIds?: string[];
+  accountId?: string;
+  toAccountId?: string | null;
+}
+
+const tx = (s: TxSpec) =>
+  ({
+    ...baseMeta,
+    id: s.id,
+    type: s.type,
+    amountMinor: s.amountMinor,
+    currency: s.currency ?? "RUB",
+    baseCurrencyCode: s.baseCurrencyCode ?? "RUB",
+    exchangeRateToBase: s.exchangeRateToBase ?? 1,
+    accountId: s.accountId ?? "a",
+    toAccountId: s.toAccountId ?? null,
+    toAmountMinor: null,
+    feeMinor: s.feeMinor ?? 0,
+    categoryId: s.categoryId === undefined ? "cat-1" : s.categoryId,
+    date: s.date,
+    description: "",
+    tagIds: s.tagIds ?? [],
+    recurringRuleId: null,
+    debtId: s.debtId ?? null,
+    debtAction: null,
+    importBatchId: null,
+    createdAt: "2026-12-20T09:00:00.000Z",
+    receiptId: null,
+    deletedAt: s.deletedAt ?? null,
+  }) as unknown as AnalyticsTx;
+
+const CAT_LABELS = new Map([
+  ["cat-1", "Продукты"],
+  ["cat-2", "Транспорт"],
+  ["cat-3", "Квартира"],
+]);
+
+const T = "2026-12-20";
+
+describe("analyticsRange (T3.3.1)", () => {
+  it("неделя: последние 7 дней с корректным предыдущим периодом", () => {
+    const r = analyticsRange("week", T, 1);
+    expect(r.from).toBe("2026-12-14");
+    expect(r.to).toBe("2026-12-20");
+    expect(r.prevFrom).toBe("2026-12-07");
+    expect(r.prevTo).toBe("2026-12-13");
+  });
+
+  it("расчётный месяц: границы периода от зарплаты + предыдущий расчётный период", () => {
+    const r = analyticsRange("budgetMonth", "2026-12-05", 10);
+    expect(r.from).toBe("2026-11-10");
+    expect(r.to).toBe("2026-12-09");
+    expect(r.prevFrom).toBe("2026-10-10");
+    expect(r.prevTo).toBe("2026-11-09");
+    expect(r.period?.monthKey).toBe("2026-11");
+  });
+
+  it("квартал и год", () => {
+    const q = analyticsRange("quarter", T, 1);
+    expect(q.from).toBe("2026-10-01");
+    expect(q.to).toBe(T);
+    const y = analyticsRange("year", T, 1);
+    expect(y.from).toBe("2026-01-01");
+  });
+
+  it("произвольный: предыдущий период той же длины", () => {
+    const r = analyticsRange("custom", T, 1, { from: "2026-12-01", to: "2026-12-10" });
+    expect(r.prevTo).toBe("2026-11-30");
+    expect(r.prevFrom).toBe("2026-11-21");
+  });
+});
+
+describe("инвариант donut (T3.3.6)", () => {
+  const txs = [
+    tx({ id: "1", type: "expense", amountMinor: 40000, date: "2026-12-03", categoryId: "cat-1" }),
+    tx({ id: "2", type: "expense", amountMinor: 15000, date: "2026-12-04", categoryId: "cat-2" }),
+    tx({ id: "3", type: "expense", amountMinor: 9999, date: "2026-12-05", categoryId: null }), // без категории
+    tx({ id: "4", type: "expense", amountMinor: 5000, date: "2026-12-06", deletedAt: "2026-12-07T00:00:00Z" }),
+    tx({ id: "5", type: "expense", amountMinor: 7000, date: "2026-12-07", debtId: "d1" }), // долг — вне donut
+    tx({ id: "6", type: "transfer", amountMinor: 30000, date: "2026-12-08", feeMinor: 300, categoryId: null, toAccountId: "b" }), // только комиссия
+    tx({ id: "7", type: "income", amountMinor: 80000, date: "2026-12-01" }),
+  ];
+
+  it("сумма сегментов === расходу (обычные расходы + комиссии), долги и переводы исключены", () => {
+    const { segments, total, skipped } = expenseSegments(txs, "RUB", [], CAT_LABELS);
+    expect(skipped).toBe(0);
+    const sum = segments.reduce((acc, s) => acc + s.amountMinor, 0);
+    expect(sum).toBe(total);
+    expect(total).toBe(40000 + 15000 + 9999 + 300); // + комиссия перевода
+    const totals = analyticsTotals(txs, "RUB", []);
+    expect(totals.expenseTotal).toBe(total); // инвариант с totals
+    expect(totals.debtOutflow).toBe(7000);
+    expect(totals.income).toBe(80000);
+    const feeSegment = segments.find((s) => s.key === TRANSFER_FEE_CATEGORY_ID);
+    expect(feeSegment).toMatchObject({ amountMinor: 300, isSystem: true });
+  });
+
+  it("комиссии переводов в donut только при feeMinor > 0", () => {
+    const noFees = expenseSegments(
+      [tx({ id: "1", type: "transfer", amountMinor: 10000, date: "2026-12-01", toAccountId: "b" })],
+      "RUB",
+      [],
+    );
+    expect(noFees.segments).toHaveLength(0);
+    expect(noFees.total).toBe(0);
+  });
+
+  it("операции без курса пропускаются И в total, И в сегментах (инвариант сохраняется)", () => {
+    const usd = tx({ id: "u1", type: "expense", amountMinor: 10000, date: "2026-12-01", currency: "USD", baseCurrencyCode: "USD" });
+    const withRate = expenseSegments([usd], "RUB", [{ fromCurrency: "USD", toCurrency: "RUB", rate: 90, source: "auto" }]);
+    expect(withRate.total).toBe(900000);
+    expect(withRate.skipped).toBe(0);
+    const noRate = expenseSegments([usd], "RUB", []);
+    expect(noRate.total).toBe(0);
+    expect(noRate.skipped).toBe(1);
+    const totals = analyticsTotals([usd], "RUB", []);
+    expect(totals.expenseTotal).toBe(0);
+    expect(totals.skippedWithoutRate).toBe(1);
+  });
+
+  it("исторические операции с другой базовой валютой пересчитываются по текущему курсу (T3.6.3)", () => {
+    const old = tx({ id: "o1", type: "expense", amountMinor: 10000, date: "2025-06-01", currency: "USD", baseCurrencyCode: "USD", exchangeRateToBase: 80 });
+    // currentBase = RUB, tx.baseCurrencyCode = USD → курс USD→RUB на СЕЙЧАС
+    const r = expenseSegments([old], "RUB", [{ fromCurrency: "USD", toCurrency: "RUB", rate: 100, source: "manual" }]);
+    expect(r.total).toBe(1000000);
+  });
+});
+
+describe("сравнение с предыдущим периодом (T3.3.3)", () => {
+  it("+X% / −Y% по категориям; новая категория — percent null", () => {
+    const current = [
+      tx({ id: "1", type: "expense", amountMinor: 20000, date: "2026-12-03", categoryId: "cat-1" }),
+      tx({ id: "2", type: "expense", amountMinor: 5000, date: "2026-12-04", categoryId: "cat-2" }),
+    ];
+    const previous = [tx({ id: "3", type: "expense", amountMinor: 10000, date: "2026-11-03", categoryId: "cat-1" })];
+    const rows = compareWithPrevious(current, previous, "RUB", [], CAT_LABELS);
+    const food = rows.find((r) => r.key === "cat-1")!;
+    expect(food.percent).toBeCloseTo(100, 5); // +100%
+    const transport = rows.find((r) => r.key === "cat-2")!;
+    expect(transport.previous).toBe(0);
+    expect(transport.percent).toBeNull();
+  });
+
+  it("снижение расходов — отрицательный процент", () => {
+    const rows = compareWithPrevious(
+      [tx({ id: "1", type: "expense", amountMinor: 4000, date: "2026-12-03", categoryId: "cat-1" })],
+      [tx({ id: "2", type: "expense", amountMinor: 8000, date: "2026-11-03", categoryId: "cat-1" })],
+      "RUB",
+      [],
+      CAT_LABELS,
+    );
+    expect(rows[0].percent).toBeCloseTo(-50, 5);
+  });
+});
+
+describe("помесячные столбцы + линия чистого остатка (T3.3.4)", () => {
+  it("6 месяцев: доходы, расходы (с комиссиями) и net по месяцам", () => {
+    const bars = monthlyBars(
+      [
+        tx({ id: "1", type: "income", amountMinor: 100000, date: "2026-11-05" }),
+        tx({ id: "2", type: "expense", amountMinor: 40000, date: "2026-11-10" }),
+        tx({ id: "3", type: "transfer", amountMinor: 10000, date: "2026-11-11", feeMinor: 100, toAccountId: "b" }),
+        tx({ id: "4", type: "expense", amountMinor: 20000, date: "2026-10-10" }),
+      ],
+      6,
+      T,
+      "RUB",
+      [],
+      (key) => key,
+    );
+    expect(bars).toHaveLength(6);
+    expect(bars[bars.length - 1].key).toBe("2026-12");
+    const nov = bars.find((b) => b.key === "2026-11")!;
+    expect(nov.income).toBe(100000);
+    expect(nov.expense).toBe(40100); // расход + комиссия
+    expect(nov.net).toBe(100000 - 40100);
+    const dec = bars.find((b) => b.key === "2026-12")!;
+    expect(dec.income).toBe(0);
+    expect(dec.expense).toBe(0);
+    expect(dec.net).toBe(0);
+  });
+
+  it("12 месяцев и мультивалютная конвертация", () => {
+    const bars = monthlyBars(
+      [tx({ id: "1", type: "expense", amountMinor: 1000, date: "2026-01-15", currency: "USD", baseCurrencyCode: "USD" })],
+      12,
+      T,
+      "RUB",
+      [{ fromCurrency: "USD", toCurrency: "RUB", rate: 90, source: "auto" }],
+      (key) => key,
+    );
+    expect(bars).toHaveLength(12);
+    expect(bars[0].key).toBe("2026-01");
+    expect(bars[0].expense).toBe(90000);
+  });
+});
+
+describe("топ-5 трат и теги (T3.3.5)", () => {
+  const txs = [
+    tx({ id: "big1", type: "expense", amountMinor: 600000, date: "2026-12-01", categoryId: "cat-3", tagIds: ["t-home"] }),
+    tx({ id: "big2", type: "expense", amountMinor: 250000, date: "2026-12-02", categoryId: "cat-1", tagIds: ["t-home", "t-food"] }),
+    tx({ id: "big3", type: "expense", amountMinor: 120000, date: "2026-12-03", categoryId: "cat-2", tagIds: ["t-car"] }),
+    tx({ id: "big4", type: "expense", amountMinor: 90000, date: "2026-12-04", categoryId: "cat-1" }),
+    tx({ id: "big5", type: "expense", amountMinor: 80000, date: "2026-12-05", categoryId: "cat-1" }),
+    tx({ id: "big6", type: "expense", amountMinor: 70000, date: "2026-12-06", categoryId: "cat-2" }),
+    tx({ id: "debt", type: "expense", amountMinor: 9900000, date: "2026-12-07", debtId: "d1" }),
+    tx({ id: "deleted", type: "expense", amountMinor: 9900000, date: "2026-12-08", deletedAt: "x" }),
+  ];
+
+  it("топ-5: только обычные расходы, по убыванию, долги/удалённые исключены", () => {
+    const rows = topSpends(txs, "RUB", [], CAT_LABELS, 5);
+    expect(rows.map((r) => r.txId)).toEqual(["big1", "big2", "big3", "big4", "big5"]);
+    expect(rows[0].label).toBe("Квартира");
+  });
+
+  it("разрез по тегам: сумма по всем тегам операции", () => {
+    const slices = spendByTags(txs, "RUB", [], new Map([["t-home", "Дом"], ["t-food", "Еда"], ["t-car", "Машина"]]));
+    const home = slices.find((s) => s.tagId === "t-home")!;
+    expect(home.amountMinor).toBe(600000 + 250000);
+    const food = slices.find((s) => s.tagId === "t-food")!;
+    expect(food.amountMinor).toBe(250000);
+  });
+});
+
+describe("drill-down фильтры (T3.3.2)", () => {
+  it("сегмент несёт ключ категории/системный fee — его можно превратить в фильтр операций", () => {
+    const txs = [
+      tx({ id: "1", type: "expense", amountMinor: 10000, date: "2026-12-03", categoryId: "cat-1" }),
+      tx({ id: "2", type: "transfer", amountMinor: 5000, date: "2026-12-04", feeMinor: 250, toAccountId: "b" }),
+    ];
+    const { segments } = expenseSegments(txs, "RUB", [], CAT_LABELS);
+    const cat = segments.find((s) => s.key === "cat-1")!;
+    expect(cat.label).toBe("Продукты"); // tap → Операции { type: "expense", categoryId: "cat-1", dateFrom/dateTo }
+    const fee = segments.find((s) => s.key === TRANSFER_FEE_CATEGORY_ID)!;
+    expect(fee.isSystem).toBe(true); // tap → Операции { type: "transfer" } (комиссии живут на переводах)
+  });
+});

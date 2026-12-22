@@ -69,3 +69,15 @@ export function useBackClose(open: boolean, onClose: () => void): void {
     };
   }, [open]);
 }
+
+/**
+ * Этап 3 (T3.7): «съесть» верхнюю запись истории программно (без срабатывания
+ * обработчиков popstate). Используется, когда пользователь КНОПКОЙ уходит
+ * с вкладки, для которой App занёс свою history-запись возврата на «Обзор»
+ * (T3.7.3: системный «Назад» — шторки → вкладки → «Обзор» → выход).
+ */
+export function consumeTopHistoryEntry(): void {
+  if (typeof window === "undefined") return;
+  consuming += 1;
+  window.history.back();
+}

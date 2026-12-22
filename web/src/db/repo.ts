@@ -12,31 +12,38 @@ import {
   Account,
   Budget,
   Category,
+  Debt,
+  DebtPayment,
   Device,
+  ExchangeRate,
   FamilySettings,
+  Goal,
   LocalDeviceSettings,
   Member,
   RecurringRule,
   Tag,
   Template,
   Transaction,
-  ExchangeRate,
 } from "./schema";
 import {
   STORE,
   StoreName,
+  MultiStoreEntry,
   clearStore,
   deleteKey,
   getAll,
   getOne,
+  putMany,
   putOne,
   putManyWithOutbox,
   putWithOutbox,
+  putMultiWithOutbox,
 } from "./db";
-import { uuid, recurringTxId } from "./ids";
+import { uuid, recurringTxId, exchangeRateId } from "./ids";
 import { accountBalance as domainAccountBalance } from "@/domain/balance";
 import { localTodayIso } from "@/domain/format";
-import { pickRate, toRateLike } from "@/domain/rates";
+import { pickRate, toRateLike, refreshAutoRatesFromCbr, RateFetchResult } from "@/domain/rates";
+import { debtActionFor, debtRemaining, debtTxType, isDebtClosed } from "@/domain/debts";
 import { matchesSearch } from "@/domain/search";
 
 export interface RepoContext {
@@ -872,6 +879,346 @@ export async function revokeDevice(id: string): Promise<void> {
   if (!existing) return;
   const revoked = stamp({ ...existing, isRevoked: true }) as Device;
   await putWithOutbox(getDb(), STORE.devices, revoked, revoked.id, revoked.updatedAt);
+}
+
+// ---------------------------------------------------------------------------
+// Goals (T3.4): финансовые цели (копилки). Все мутации — в sync_outbox.
+// ---------------------------------------------------------------------------
+
+export async function listGoals(): Promise<Goal[]> {
+  const items = await getAll<Goal>(getDb(), STORE.goals);
+  return items.filter((g) => !g.deletedAt);
+}
+
+export async function saveGoal(input: Partial<Goal> & { id?: string }): Promise<Goal> {
+  const existing = input.id ? await getOne<Goal>(getDb(), STORE.goals, input.id) : undefined;
+  const goal = stamp({
+    ...(existing ?? {}),
+    ...input,
+    id: input.id ?? uuid(),
+    name: (input.name ?? existing?.name ?? "").trim() || "Цель",
+    targetMinor: input.targetMinor ?? existing?.targetMinor ?? 0,
+    currency: input.currency ?? existing?.currency ?? requireCtx().baseCurrency,
+    linkedAccountId: input.linkedAccountId ?? existing?.linkedAccountId ?? "",
+    // Явная передача targetDate: null очищает дату (как endDate у правил).
+    targetDate: input.targetDate !== undefined ? input.targetDate : (existing?.targetDate ?? null),
+    icon: input.icon ?? existing?.icon ?? "🎯",
+    color: input.color ?? existing?.color ?? "#2E7D32",
+    isCompleted: input.isCompleted ?? existing?.isCompleted ?? false,
+  } as Goal) as Goal;
+  const savedGoal = stamp(goal) as unknown as Goal;
+  await putWithOutbox(getDb(), STORE.goals, savedGoal, savedGoal.id, savedGoal.updatedAt);
+  return savedGoal;
+}
+
+/** Мягкое удаление цели (tombstone); счёт и операции не затрагиваются. */
+export async function deleteGoal(id: string): Promise<void> {
+  const existing = await getOne<Goal>(getDb(), STORE.goals, id);
+  if (!existing) return;
+  const tombstoneGoal = stamp(existing, true);
+  await putWithOutbox(getDb(), STORE.goals, tombstoneGoal, tombstoneGoal.id, tombstoneGoal.updatedAt);
+}
+
+// ---------------------------------------------------------------------------
+// Debts (T3.5): долги и займы. Движения — DebtPayment (+ Transaction при
+// привязке к счёту) АТОМАРНО: одна IndexedDB-транзакция на [debts,
+// debt_payments, transactions, sync_outbox].
+// ---------------------------------------------------------------------------
+
+export async function listDebts(): Promise<Debt[]> {
+  const items = await getAll<Debt>(getDb(), STORE.debts);
+  return items.filter((d) => !d.deletedAt);
+}
+
+export async function listDebtPayments(debtId?: string): Promise<DebtPayment[]> {
+  const items = await getAll<DebtPayment>(getDb(), STORE.debtPayments);
+  const active = items.filter((p) => !p.deletedAt);
+  return debtId ? active.filter((p) => p.debtId === debtId) : active;
+}
+
+export interface DebtInput {
+  direction: Debt["direction"];
+  counterparty: string;
+  principalMinor: number;
+  currency: string;
+  accountId: string | null;
+  dueDate?: string | null;
+  description?: string;
+}
+
+function debtEntity(existing: Debt | undefined, input: Partial<DebtInput> & { id?: string }): Debt {
+  return stamp({
+    ...(existing ?? {}),
+    ...input,
+    id: input.id ?? existing?.id ?? uuid(),
+    direction: input.direction ?? existing?.direction ?? "i_owe",
+    counterparty: (input.counterparty ?? existing?.counterparty ?? "").trim() || "Контрагент",
+    principalMinor: input.principalMinor ?? existing?.principalMinor ?? 0,
+    currency: input.currency ?? existing?.currency ?? requireCtx().baseCurrency,
+    accountId: input.accountId !== undefined ? input.accountId : (existing?.accountId ?? null),
+    dueDate: input.dueDate !== undefined ? input.dueDate : (existing?.dueDate ?? null),
+    description: input.description ?? existing?.description ?? "",
+    isClosed: existing?.isClosed ?? false,
+  } as Debt) as Debt;
+}
+
+/**
+ * Создание/правка долга. Опционально — стартовая Transaction (debtAction
+ * "open") для долгов, привязанных к счёту (устные/наличные долгов
+ * ТРАНЗАКЦИЮ НЕ СОЗДАЮТ — Transaction.accountId всегда string!).
+ * Долг + операция + outbox — в одной транзакции.
+ */
+export async function saveDebt(
+  input: Partial<DebtInput> & { id?: string },
+  opts: { createOpenTx?: boolean } = {},
+): Promise<{ debt: Debt; tx: Transaction | null }> {
+  const existing = input.id ? await getOne<Debt>(getDb(), STORE.debts, input.id) : undefined;
+  const debt = debtEntity(existing, input);
+  let tx: Transaction | null = null;
+  const entries: MultiStoreEntry[] = [];
+  const wantOpenTx = (opts.createOpenTx ?? false) && debt.accountId !== null && !existing;
+  if (wantOpenTx && debt.accountId) {
+    const account = await getOne<Account>(getDb(), STORE.accounts, debt.accountId);
+    if (!account) throw new Error("Счёт долга не найден");
+    const amountMinor = await convertCurrency(debt.principalMinor, debt.currency, account.currency);
+    if (amountMinor === null) {
+      throw new Error(`Нет курса ${debt.currency} → ${account.currency}: задайте его в Настройках → Валюты`);
+    }
+    const baseCurrencyCode = requireCtx().baseCurrency;
+    const exchangeRateToBase = await resolveExchangeRate(account.currency, baseCurrencyCode);
+    const openTx: Transaction = stamp({
+      type: debt.direction === "i_owe" ? "income" : "expense",
+      amountMinor,
+      currency: account.currency,
+      baseCurrencyCode,
+      exchangeRateToBase,
+      accountId: account.id,
+      toAccountId: null,
+      toAmountMinor: null,
+      feeMinor: 0,
+      categoryId: null,
+      date: localTodayIso(),
+      description: `Долг: ${debt.counterparty}${debt.description ? ` — ${debt.description}` : ""}`,
+      tagIds: [],
+      recurringRuleId: null,
+      debtId: debt.id,
+      debtAction: "open",
+      importBatchId: null,
+      createdAt: nowUtc(),
+      receiptId: null,
+      id: uuid(),
+    } as Transaction) as Transaction;
+    tx = stamp(openTx) as unknown as Transaction;
+    entries.push({ store: STORE.transactions, item: tx, entityId: tx.id, updatedAt: tx.updatedAt });
+  }
+  const savedDebt = stamp(debt) as unknown as Debt;
+  entries.push({ store: STORE.debts, item: savedDebt, entityId: savedDebt.id, updatedAt: savedDebt.updatedAt });
+  await putMultiWithOutbox(getDb(), entries);
+  return { debt: savedDebt, tx };
+}
+
+/** Мягкое удаление долга (tombstone); платежи и операции сохраняются. */
+export async function deleteDebt(id: string): Promise<void> {
+  const existing = await getOne<Debt>(getDb(), STORE.debts, id);
+  if (!existing) return;
+  const tombstoneDebt = stamp(existing, true);
+  await putWithOutbox(getDb(), STORE.debts, tombstoneDebt, tombstoneDebt.id, tombstoneDebt.updatedAt);
+}
+
+/** Сумма в целевой валюте счёта; null — курса нет. */
+async function convertCurrency(amountMinor: number, from: string, to: string): Promise<number | null> {
+  if (from === to) return amountMinor;
+  const rates = await getAll<ExchangeRate>(getDb(), STORE.exchangeRates);
+  const rate = pickRate(rates.map(toRateLike), from, to);
+  if (rate === null || !Number.isFinite(rate) || rate <= 0) return null;
+  return Math.round(amountMinor * rate);
+}
+
+export interface DebtPaymentInput {
+  debtId: string;
+  kind: DebtPayment["kind"];
+  amountMinor: number;
+  date: string;
+  note?: string;
+}
+
+/**
+ * Движение по долгу (T3.5): погашение (repayment) или увеличение (increase).
+ *  - долг со счётом (accountId !== null): DebtPayment + связанная Transaction
+ *    (debtAction "repayment"|"adjustment", linkedTxId = tx.id) + авто-закрытие
+ *    Debt.isClosed — ВСЁ в одной транзакции IndexedDB с outbox-указателями;
+ *  - устный долг (accountId === null): только DebtPayment (linkedTxId = null).
+ */
+export async function saveDebtPayment(input: DebtPaymentInput): Promise<{ payment: DebtPayment; debt: Debt; tx: Transaction | null }> {
+  const debt = await getOne<Debt>(getDb(), STORE.debts, input.debtId);
+  if (!debt || debt.deletedAt) throw new Error("Долг не найден");
+  if (!Number.isInteger(input.amountMinor) || input.amountMinor <= 0) {
+    throw new Error("Сумма должна быть положительным целым числом");
+  }
+  const payments = await listDebtPayments(debt.id);
+  const payment = stamp({
+    id: uuid(),
+    debtId: debt.id,
+    kind: input.kind,
+    amountMinor: input.amountMinor,
+    date: input.date,
+    note: input.note ?? "",
+    linkedTxId: null,
+  } as DebtPayment) as DebtPayment;
+
+  const entries: MultiStoreEntry[] = [];
+  let tx: Transaction | null = null;
+
+  if (debt.accountId !== null) {
+    const account = await getOne<Account>(getDb(), STORE.accounts, debt.accountId);
+    if (!account) throw new Error("Счёт долга не найден");
+    const amountMinor = await convertCurrency(input.amountMinor, debt.currency, account.currency);
+    if (amountMinor === null) {
+      throw new Error(`Нет курса ${debt.currency} → ${account.currency}: задайте его в Настройках → Валюты`);
+    }
+    const baseCurrencyCode = requireCtx().baseCurrency;
+    const exchangeRateToBase = await resolveExchangeRate(account.currency, baseCurrencyCode);
+    tx = stamp({
+      type: debtTxType(debt.direction, input.kind),
+      amountMinor,
+      currency: account.currency,
+      baseCurrencyCode,
+      exchangeRateToBase,
+      accountId: account.id,
+      toAccountId: null,
+      toAmountMinor: null,
+      feeMinor: 0,
+      categoryId: null,
+      date: input.date,
+      description:
+        input.kind === "repayment"
+          ? `${debt.direction === "i_owe" ? "Возврат долга" : "Возврат мне"}: ${debt.counterparty}${input.note ? ` — ${input.note}` : ""}`
+          : `${debt.direction === "i_owe" ? "Долг увеличен" : "Одолжено"}: ${debt.counterparty}${input.note ? ` — ${input.note}` : ""}`,
+      tagIds: [],
+      recurringRuleId: null,
+      debtId: debt.id,
+      debtAction: debtActionFor(input.kind),
+      importBatchId: null,
+      createdAt: nowUtc(),
+      receiptId: null,
+      id: uuid(),
+    } as Transaction) as Transaction;
+    payment.linkedTxId = tx.id;
+    entries.push({ store: STORE.transactions, item: tx, entityId: tx.id, updatedAt: tx.updatedAt });
+  }
+
+  const remaining = debtRemaining(debt, [...payments, payment]);
+  const updatedDebt = stamp({ ...debt, isClosed: isDebtClosed(remaining) }) as Debt;
+  const savedPayment = stamp(payment) as unknown as DebtPayment;
+  entries.push({ store: STORE.debtPayments, item: savedPayment, entityId: savedPayment.id, updatedAt: savedPayment.updatedAt });
+  entries.push({ store: STORE.debts, item: updatedDebt, entityId: updatedDebt.id, updatedAt: updatedDebt.updatedAt });
+  await putMultiWithOutbox(getDb(), entries);
+  return { payment: savedPayment, debt: updatedDebt, tx };
+}
+
+// ---------------------------------------------------------------------------
+// ExchangeRates (T3.6): ручные курсы синхронизируются (source: "manual"),
+// авто-курсы — локальный кэш устройства (source: "auto", БЕЗ outbox).
+// ---------------------------------------------------------------------------
+
+export async function listExchangeRates(): Promise<ExchangeRate[]> {
+  return getAll<ExchangeRate>(getDb(), STORE.exchangeRates);
+}
+
+/** Ручной курс: детерминированный id "rate:FROM_TO", source "manual", в sync. */
+export async function saveManualRate(from: string, to: string, rate: number): Promise<ExchangeRate> {
+  const FROM = from.toUpperCase();
+  const TO = to.toUpperCase();
+  if (FROM === TO) throw new Error("Одинаковые валюты — курс 1, настройка не требуется");
+  if (!Number.isFinite(rate) || rate <= 0) throw new Error("Курс должен быть положительным числом");
+  const existing = await getOne<ExchangeRate>(getDb(), STORE.exchangeRates, exchangeRateId(FROM, TO));
+  const saved = stamp({
+    ...(existing ?? {}),
+    id: exchangeRateId(FROM, TO),
+    fromCurrency: FROM,
+    toCurrency: TO,
+    rate,
+    source: "manual",
+  } as ExchangeRate) as ExchangeRate;
+  await putWithOutbox(getDb(), STORE.exchangeRates, saved, saved.id, saved.updatedAt);
+  return saved;
+}
+
+/**
+ * «Сбросить в авто» (T3.6.2): tombstone ручного курса (уходит в sync — на
+ * других устройствах ручной курс тоже снимется) + авто-курсы обновляются
+ * локально (без sync). Приоритет manual > auto действует, пока запись manual
+ * существует и не удалена.
+ */
+export async function resetRateToAuto(from: string, to: string): Promise<void> {
+  const id = exchangeRateId(from.toUpperCase(), to.toUpperCase());
+  const existing = await getOne<ExchangeRate>(getDb(), STORE.exchangeRates, id);
+  if (existing && existing.source === "manual" && !existing.deletedAt) {
+    const tombstoneRate = stamp(existing, true);
+    await putWithOutbox(getDb(), STORE.exchangeRates, tombstoneRate, tombstoneRate.id, tombstoneRate.updatedAt);
+  }
+  await updateAutoRates();
+}
+
+/**
+ * Сохранение АВТО-курсов: ЛОКАЛЬНЫЙ КЭШ — putMany БЕЗ sync_outbox
+ * (фильтр isSyncableEntity всё равно пропускает только manual, но и в outbox
+ * авто-курсы попадать не должны — ТЗ T3.6.1). Ручные курсы не перезаписываются:
+ * manual имеет приоритет над auto до сброса в «Авто».
+ */
+export async function saveAutoRates(rates: Array<{ from: string; to: string; rate: number }>): Promise<number> {
+  const all = await getAll<ExchangeRate>(getDb(), STORE.exchangeRates);
+  const manualIds = new Set(all.filter((r) => r.source === "manual" && !r.deletedAt).map((r) => r.id));
+  const now = nowUtc();
+  const items: ExchangeRate[] = [];
+  for (const r of rates) {
+    const id = exchangeRateId(r.from.toUpperCase(), r.to.toUpperCase());
+    if (manualIds.has(id)) continue; // manual приоритетнее auto
+    if (!Number.isFinite(r.rate) || r.rate <= 0) continue;
+    const existing = all.find((x) => x.id === id);
+    items.push(
+      stamp({
+        ...(existing ?? {}),
+        id,
+        fromCurrency: r.from.toUpperCase(),
+        toCurrency: r.to.toUpperCase(),
+        rate: r.rate,
+        source: "auto",
+        deletedAt: null,
+        updatedAt: now,
+        deviceId: requireCtx().deviceId,
+        authorId: requireCtx().authorId,
+      } as ExchangeRate) as ExchangeRate,
+    );
+  }
+  if (items.length > 0) await putMany(getDb(), STORE.exchangeRates, items);
+  return items.length;
+}
+
+/** Автообновление курсов ЦБ РФ (fetch → при CORS нативный мост с allowlist). */
+export async function updateAutoRates(): Promise<RateFetchResult> {
+  const { getBridge } = await import("@/domain/bridge");
+  const baseCurrency = requireCtx().baseCurrency;
+  return refreshAutoRatesFromCbr(baseCurrency, (rates) => saveAutoRates(rates), getBridge());
+}
+
+/**
+ * Пересчёт лимитов ТЕКУЩЕГО периода при смене базовой валюты (T3.6.3):
+ * amountMinor конвертируется по курсу, currency = новая база. Прошлые
+ * закрытые периоды (isLocked) и другие monthKey НЕ затрагиваются.
+ */
+export async function recalcCurrentPeriodBudgets(oldCurrency: string, newCurrency: string, rate: number): Promise<number> {
+  const monthKey = await currentBudgetMonthKey();
+  const budgets = await budgetsForMonth(monthKey);
+  let count = 0;
+  for (const b of budgets) {
+    const converted = Math.round(b.amountMinor * rate);
+    if (converted <= 0) continue;
+    const saved = stamp({ ...b, amountMinor: converted, currency: newCurrency, periodStartDay: b.periodStartDay }) as Budget;
+    await putWithOutbox(getDb(), STORE.budgets, saved, saved.id, saved.updatedAt);
+    count++;
+  }
+  return count;
 }
 
 // ---------------------------------------------------------------------------
