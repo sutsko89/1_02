@@ -35,6 +35,27 @@ export interface KaznacheiBridge {
   securePut?(key: string, value: string): string | null;
   /** Удаление секрета: "ok" или текст ошибки. */
   secureDelete?(key: string): string | null;
+
+  // --- v1.7.0: Google Диск (основной транспорт) ---
+
+  /**
+   * Нативный запрос к Google Диску (Drive REST v3) — виртуальные WebDAV-методы.
+   * Авторизация нативная: refresh_token из EncryptedSharedPreferences →
+   * access-токен в памяти; JS токен не видит. Возвращает JSON
+   * {status, bodyBase64?, date?, error?, revoked?} или null на старой обёртке.
+   */
+  gdriveRequest?(method: string, path: string, bodyB64?: string): string | null;
+  /**
+   * Первое подключение: гарантирует папку Kaznachei/<familyId> и возвращает
+   * JSON {status: 200, rootFolderId} — сохраняется в sync:gdrive_root_folder_id.
+   */
+  gdriveResolve?(path: string): string | null;
+  /** OAuth-вход Google (Chrome Custom Tab + PKCE + loopback 127.0.0.1): "ok" или текст ошибки. */
+  gdriveAuthStart?(): string | null;
+  /** Опрос результата входа: {"state":"pending"|"ok","refreshToken"?|"error"}. */
+  gdriveAuthPoll?(): string | null;
+  /** Отмена ожидания входа: "ok". */
+  gdriveAuthCancel?(): string | null;
 }
 
 declare global {

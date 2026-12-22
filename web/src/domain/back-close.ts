@@ -1,10 +1,18 @@
 /**
- * Обработка системной кнопки «Назад» (Android) для шторок и диалогов (v1.6.1).
+ * Обработка системной кнопки «Назад» (Android) для шторок и диалогов (v1.6.1,
+ * переработано в v1.7.0 — хвост ревью v1.6.1).
  *
  * WebView: pushState добавляет запись истории — нативный onBackPressed видит
  * canGoBack() и делает webView.goBack(), а popstate закрывает ВЕРХНЮЮ шторку
  * стека (не все сразу). Программное закрытие (✕/Сохранить) само съедает
  * pushState-запись; popstate от такого history.back() игнорируется.
+ *
+ * v1.7.0: КАЖДАЯ открытая шторка получает СОБСТВЕННУЮ запись истории
+ * (уникальный токен kaznacheiSheet:<n> в state) вместо одного общего флага:
+ * раньше вложенные шторки (например, диалог поверх QuickInputSheet) делили
+ * одну запись — программное закрытие внутренней съедало запись внешней, и
+ * Back закрывал обе/выходил из приложения. Порядок работает для любой
+ * вложенности: system Back закрывает верхнюю, программное — свою запись.
  */
 import { useEffect, useRef } from "react";
 
@@ -14,6 +22,7 @@ const stack: Closer[] = [];
 let installed = false;
 /** Сколько popstate ожидаем от программных history.back() — их игнорируем. */
 let consuming = 0;
+let tokenSeq = 0;
 
 function install(): void {
   if (installed || typeof window === "undefined") return;
@@ -32,8 +41,9 @@ function install(): void {
 }
 
 /**
- * Пока `open` — шторка зарегистрирована в стеке «закрыть по Back».
- * Возвращает nothing; при закрытии очищает запись истории.
+ * Пока `open` — шторка зарегистрирована в стеке «закрыть по Back» со своей
+ * записью истории. Возвращает nothing; при закрытии очищает запись истории
+ * только если она ещё ПРИНАДЛЕЖИТ этой шторке (её токен в history.state).
  */
 export function useBackClose(open: boolean, onClose: () => void): void {
   const onCloseRef = useRef(onClose);
@@ -41,16 +51,18 @@ export function useBackClose(open: boolean, onClose: () => void): void {
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
     install();
-    if (!window.history.state?.kaznacheiSheet) {
-      window.history.pushState({ kaznacheiSheet: true }, "");
-    }
+    // Собственная запись истории этой шторки (вложенные шторки — свой уровень).
+    const token = `kaznacheiSheet:${++tokenSeq}`;
+    window.history.pushState({ kaznacheiSheet: token }, "");
     const closer = () => onCloseRef.current();
     stack.push(closer);
     return () => {
       const i = stack.lastIndexOf(closer);
       if (i >= 0) stack.splice(i, 1);
-      // Программное закрытие: съедаем свою pushState-запись (если она ещё наша).
-      if (window.history.state?.kaznacheiSheet) {
+      // Программное закрытие: съедаем СВОЮ запись (если она ещё верхняя).
+      // После system Back сверху токен в state принадлежит внешней шторке —
+      // тогда сюда уже не идём (наша запись съедена системой).
+      if ((window.history.state as { kaznacheiSheet?: string } | null)?.kaznacheiSheet === token) {
         consuming += 1;
         window.history.back();
       }

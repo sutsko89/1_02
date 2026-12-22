@@ -49,6 +49,7 @@ jobs:
           npm run typecheck
           npm test
           npm run build
+          npm run check:css
 
       - name: Копирование экспорта в android assets
         run: |
@@ -64,6 +65,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: "8.9"
+
+      # v1.7.0 (хвост ревью v1.6.1): JVM-тесты гоняются и в релизном пайплайне.
+      - name: JVM-тесты (testDebugUnitTest)
+        working-directory: android
+        run: gradle :app:testDebugUnitTest --no-daemon
 
       # Keystore разворачивается во $RUNNER_TEMP (вне репозитория). Пароли/алиас
       # НЕ записываются в $GITHUB_ENV — передаются напрямую через env: шага Gradle.
@@ -89,6 +95,11 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          # v1.7.0: OAuth-клиент Google (drive.file) — только через GitHub Secrets,
+          # в git не коммитятся (см. docs/gdrive-setup.md). Пустые значения дают
+          # сборку с честным сообщением «OAuth-клиент не настроен» в приложении.
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
         run: gradle :app:assembleRelease --no-daemon
 
       # apksigner проверяет схемы v2/v3 (keytool -printcert -jarfile видит только v1 JAR).

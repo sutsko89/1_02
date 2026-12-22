@@ -207,8 +207,10 @@ export interface LocalDeviceSettings {
 export interface LocalSyncState {
   enabled: boolean;
   familyId: string; // имя каталога на Диске: /Kaznachei/<familyId>/
-  webdavLogin: string; // логин Яндекса (не секрет)
+  webdavLogin: string; // логин Яндекса (не секрет); для gdrive — пустая строка
   label: string; // имя семьи (для списка устройств)
+  /** v1.7.0: транспорт синхронизации. Отсутствие поля = webdav (совместимость с v1.6.x). */
+  provider?: "webdav" | "gdrive";
   connectedAt: string; // UTC ISO
   lastSyncAt: string | null; // UTC ISO последней успешной попытки
   lastOutcome: SyncOutcome | null;

@@ -35,14 +35,18 @@ import {
   setRepoContext,
 } from "@/db/repo";
 import { Account, Transaction } from "@/db/schema";
-import { utf8Bytes } from "@/domain/sync/crypto";
+import { encryptForFamily, syncAad, utf8Bytes } from "@/domain/sync/crypto";
+import { pointerPath } from "@/domain/sync/batches";
 import { SyncTransport, TransportResponse } from "@/domain/sync/webdav";
 import {
   COMPACT_AFTER_BATCHES,
+  MAX_ACTIVE_DEVICES,
   MAX_PULL_BATCHES,
+  SECRET_FAMILY_KEY,
   SECRET_WEBDAV_CREDS,
   SecretStore,
   SyncRunResult,
+  buildConnectionCode,
   connectNewFamily,
   credsBase64,
   joinFamily,
@@ -724,3 +728,168 @@ async function joinFrom(
     code,
   );
 }
+
+// ---------------------------------------------------------------------------
+// v1.7.0 (хвост ревью v1.6.1): лимит MAX_ACTIVE_DEVICES — по ДАННЫМ ОБЛАКА
+// (pointers/ + снапшот), ДО сохранения ключа семьи и первого push
+// ---------------------------------------------------------------------------
+
+/** Пишет «призрачный» указатель устройства на диск (зашифрованный familyKey). */
+async function putGhostPointer(
+  disk: FakeDisk,
+  familyId: string,
+  familyKey: string,
+  deviceId: string,
+): Promise<void> {
+  const pointer = {
+    v: 1 as const,
+    kind: "pointer" as const,
+    deviceId,
+    lastSeenAt: new Date().toISOString(),
+    acked: {},
+    snapshotN: 0,
+  };
+  const rel = pointerPath(deviceId);
+  const envelope = await encryptForFamily(familyKey, JSON.stringify(pointer), syncAad(familyId, rel));
+  disk.files.set(`Kaznachei/${familyId}/${rel}`, utf8Bytes(JSON.stringify(envelope)));
+}
+
+describe("v1.7.0 joinFamily: облачный лимит устройств", () => {
+  it("10 указателей на облаке блокируют 11-е устройство ДО записи ключа семьи", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "A");
+    applyDevice(a);
+    await a.secrets.set(SECRET_WEBDAV_CREDS, credsBase64("ivanov", "app-password"));
+    const { familyId, familyKey } = await connectNewFamily({
+      db: a.db,
+      transport: disk.transport,
+      secrets: a.secrets,
+      identity: { deviceId: a.deviceId, memberId: a.memberId },
+      webdavLogin: "ivanov",
+      webdavPassword: "app-password",
+      label: "Наша семья",
+    });
+    // A синкается (пишет свой указатель) + 9 «призраков» на облаке = 10 ДРУГИХ.
+    await runSync({
+      db: a.db,
+      transport: disk.transport,
+      secrets: a.secrets,
+      identity: { deviceId: a.deviceId, memberId: a.memberId },
+      config: { familyId, webdavLogin: "ivanov", label: "Наша семья" },
+    });
+    for (let i = 0; i < 9; i++) {
+      await putGhostPointer(disk, familyId, familyKey, `dev-ghost-${i}`);
+    }
+    // Устройство B подключается по коду — ДОЛЖНО получить отказ по данным облака.
+    const b = await makeDevice(disk, "B");
+    applyDevice(b);
+    const code = buildConnectionCode({
+      v: 1,
+      familyId,
+      familyKey,
+      webdavLogin: "ivanov",
+      webdavPassword: "app-password",
+      label: "Наша семья",
+    });
+    await expect(
+      joinFamily(
+        {
+          db: b.db,
+          transport: disk.transport,
+          secrets: b.secrets,
+          identity: { deviceId: b.deviceId, memberId: b.memberId },
+          webdavLogin: "ivanov",
+          webdavPassword: "app-password",
+          label: "Наша семья",
+        },
+        code,
+      ),
+    ).rejects.toThrow(/лимит/);
+    // Ключ семьи НЕ сохранён (проверка до записи секретов и первого push).
+    expect(await b.secrets.get(SECRET_FAMILY_KEY)).toBeNull();
+    // Конфиг синка не сохранён (sync не включён).
+    const localB = await loadLocalSettings(b.db);
+    expect(localB.sync?.enabled ?? false).toBe(false);
+  });
+
+  it(`лимит ${MAX_ACTIVE_DEVICES} — отозванное устройство из снапшота не считается: 9 указателей + 1 отозванный = проходит`, async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "A");
+    applyDevice(a);
+    await a.secrets.set(SECRET_WEBDAV_CREDS, credsBase64("ivanov", "app-password"));
+    const { familyId, familyKey } = await connectNewFamily({
+      db: a.db,
+      transport: disk.transport,
+      secrets: a.secrets,
+      identity: { deviceId: a.deviceId, memberId: a.memberId },
+      webdavLogin: "ivanov",
+      webdavPassword: "app-password",
+      label: "Наша семья",
+    });
+    await runSync({
+      db: a.db,
+      transport: disk.transport,
+      secrets: a.secrets,
+      identity: { deviceId: a.deviceId, memberId: a.memberId },
+      config: { familyId, webdavLogin: "ivanov", label: "Наша семья" },
+    });
+    // 8 активных «призраков» + 1 отозванный (в снапшоте isRevoked) = 9 активных ДРУГИХ.
+    for (let i = 0; i < 8; i++) {
+      await putGhostPointer(disk, familyId, familyKey, `dev-ghost-${i}`);
+    }
+    const revokedId = "dev-ghost-revoked";
+    await putGhostPointer(disk, familyId, familyKey, revokedId);
+    const snapRel = "snapshot-000000000001.json";
+    const snapshot = {
+      v: 1 as const,
+      kind: "snapshot" as const,
+      snapshotN: 1,
+      createdAt: new Date().toISOString(),
+      covered: {},
+      entities: {
+        devices: [
+          {
+            id: revokedId,
+            updatedAt: new Date().toISOString(),
+            deletedAt: null,
+            deviceId: a.deviceId,
+            authorId: a.memberId,
+            memberId: a.memberId,
+            label: "Старый телефон",
+            platform: "android",
+            isRevoked: true,
+            lastSeenAt: new Date().toISOString(),
+          },
+        ],
+      },
+    };
+    const envelope = await encryptForFamily(familyKey, JSON.stringify(snapshot), syncAad(familyId, snapRel));
+    disk.files.set(`Kaznachei/${familyId}/${snapRel}`, utf8Bytes(JSON.stringify(envelope)));
+    // B подключается: 9 активных < 10 — пропуск разрешён; после join данные семьи загружены.
+    const b = await makeDevice(disk, "B");
+    applyDevice(b);
+    const code = buildConnectionCode({
+      v: 1,
+      familyId,
+      familyKey,
+      webdavLogin: "ivanov",
+      webdavPassword: "app-password",
+      label: "Наша семья",
+    });
+    await joinFamily(
+      {
+        db: b.db,
+        transport: disk.transport,
+        secrets: b.secrets,
+        identity: { deviceId: b.deviceId, memberId: b.memberId },
+        webdavLogin: "ivanov",
+        webdavPassword: "app-password",
+        label: "Наша семья",
+      },
+      code,
+    );
+    const localB = await loadLocalSettings(b.db);
+    expect(localB.sync?.enabled).toBe(true);
+    expect(localB.sync?.familyId).toBe(familyId);
+  });
+});

@@ -31,6 +31,12 @@ export interface TransportResponse {
    * подсчёта дрейфа часов (T2.7): серверное время, а не createdAt батчей.
    */
   dateMs?: number;
+  /**
+   * v1.7.0: доступ к Google Диску отозван (401 invalid_grant при refresh).
+   * runSync переводит это в статус "revoked": планировщик останавливается,
+   * пользователю предлагается подключить Google Диск заново.
+   */
+  revoked?: boolean;
 }
 
 export interface SyncTransport {
@@ -85,6 +91,54 @@ export function createBridgeTransport(): SyncTransport | null {
         return { status: 0, error: "Некорректный ответ нативного моста" };
       }
       if (result.error) return { status: result.status ?? 0, error: result.error };
+      const dateMs = result.date ? Date.parse(result.date) : NaN;
+      return {
+        status: result.status,
+        body: result.bodyBase64 ? base64ToBytes(result.bodyBase64) : undefined,
+        dateMs: Number.isFinite(dateMs) ? dateMs : undefined,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// v1.7.0: Google Диск через нативный мост (Drive REST v3 — виртуальные WebDAV-методы)
+// ---------------------------------------------------------------------------
+
+interface BridgeGdriveResult extends BridgeWebDavResult {
+  /** Отозванный/истёкший refresh-токен (401 invalid_grant). */
+  revoked?: boolean;
+}
+
+/**
+ * Транспорт Google Диска. Авторизация целиком в нативной стороне:
+ * refresh_token (EncryptedSharedPreferences) → access-токен в памяти OkHttp-клиента;
+ * JS токен не видит. Пути — те же «Kaznachei/<familyId>/…» (мост отрезает
+ * префикс и разыменовывает папку семьи по rootFolderId).
+ * Метод gdriveRequest есть в KaznacheiBridge с v1.7.0; на старой обёртке — null.
+ */
+export function createGdriveBridgeTransport(): SyncTransport | null {
+  const bridge = getBridge();
+  if (!bridge || typeof (bridge as { gdriveRequest?: unknown }).gdriveRequest !== "function") {
+    return null;
+  }
+  return {
+    async request(method, path, body): Promise<TransportResponse> {
+      assertAllowedPath(path);
+      if (!WEBDAV_METHODS.has(method)) return { status: 0, error: `Метод ${method} запрещён` };
+      const b = bridge as unknown as {
+        gdriveRequest(method: string, path: string, bodyB64?: string): string;
+      };
+      const raw = b.gdriveRequest(method, path, body ? bytesToBase64(body) : undefined);
+      let result: BridgeGdriveResult;
+      try {
+        result = JSON.parse(raw) as BridgeGdriveResult;
+      } catch {
+        return { status: 0, error: "Некорректный ответ нативного моста" };
+      }
+      if (result.error) {
+        return { status: result.status ?? 0, error: result.error, revoked: result.revoked === true };
+      }
       const dateMs = result.date ? Date.parse(result.date) : NaN;
       return {
         status: result.status,
@@ -179,6 +233,9 @@ export function transportErrorText(res: TransportResponse, action: string): stri
     case 401:
     case 403:
       return `${action}: неверный логин или пароль приложения Яндекса (${res.status})`;
+    case 402:
+      // v1.7.0: Яндекс закрыл бесплатный WebDAV — без подписки Яндекс 360 Disk отвечает 402.
+      return "Яндекс.Диск требует платную подписку Яндекс 360 для WebDAV. Выберите Google Диск — он бесплатный (HTTP 402)";
     case 404:
       return `${action}: файл не найден (${res.status})`;
     case 429:

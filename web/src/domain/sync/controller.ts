@@ -21,7 +21,7 @@ import {
   createLocalSecretStore,
   runSync,
 } from "./service";
-import { createBridgeTransport, createFetchTransport, SyncTransport } from "./webdav";
+import { createBridgeTransport, createFetchTransport, createGdriveBridgeTransport, SyncTransport } from "./webdav";
 
 export const DATA_CHANGED_EVENT = "kaznachei-data-changed";
 
@@ -51,8 +51,11 @@ export function createBestSecretStore(db: IDBDatabase): SecretStore {
   return createLocalSecretStore(db);
 }
 
-/** Нативный мост-транспорт, либо fetch-транспорт по сохранённым кредам, либо null. */
+/** Нативный мост-транспорт (по провайдеру), либо fetch-транспорт по кредам, либо null. */
 export async function createBestTransport(db: IDBDatabase, secrets: SecretStore): Promise<SyncTransport | null> {
+  const local = await loadLocalSettings(db);
+  // v1.7.0: Google Диск — свой мост (refresh_token в EncryptedSharedPreferences).
+  if (local.sync?.provider === "gdrive") return createGdriveBridgeTransport();
   const bridgeTransport = createBridgeTransport();
   if (bridgeTransport) return bridgeTransport;
   const creds = await secrets.get(SECRET_WEBDAV_CREDS);
@@ -106,6 +109,11 @@ export interface SyncController {
   dispose(): void;
   /** v1.6.1: сразу погасить индикатор в «off» (после disconnectSync). */
   markOff(): void;
+  /**
+   * v1.7.0 (хвост ревью v1.6.1): возобновление планировщика после stop() —
+   * при новом подключении (create/join) без перезапуска приложения.
+   */
+  resume(): void;
 }
 
 /**
@@ -134,7 +142,7 @@ export function createSyncController(
       const secrets = createBestSecretStore(db);
       const transport = await createBestTransport(db, secrets);
       if (!transport) {
-        return { status: "error", error: "Нет транспорта — обновите приложение до v1.6.0" };
+        return { status: "error", error: "Нет транспорта — обновите приложение до v1.7.0" };
       }
       const result = await runSync({
         db,
@@ -145,15 +153,19 @@ export function createSyncController(
           familyId: local.sync.familyId,
           webdavLogin: local.sync.webdavLogin,
           label: local.sync.label,
+          provider: local.sync.provider ?? "webdav",
         },
       });
       if (result.status !== "error") {
         // lastSeenAt обновляется внутри runSync (Device); локальный статус тоже.
+        // v1.7.0: причина revoked (отзыв устройства / отозванный Google-доступ)
+        // доносится в статус — тап по индикатору показывает понятный текст.
         const fresh = await loadLocalSettings(db);
-        emit(statusFrom(fresh, result.status === "revoked" ? "revoked" : "ok", await queueCount()));
+        emit(statusFrom(fresh, result.status === "revoked" ? "revoked" : "ok", await queueCount(), result.error));
         // v1.6.1 (баг v1.6.0): при revoked планировщик останавливается НАВСЕГДА —
         // раньше за stop() следовал resume(), и отозванное устройство продолжало
-        // долбить Диск по backoff-расписанию.
+        // долбить Диск по backoff-расписанию. Возобновление — только через
+        // controller.resume() при НОВОМ подключении (v1.7.0).
         scheduler.stop();
         if (result.status === "ok") scheduler.resume();
       } else {
@@ -234,6 +246,12 @@ export function createSyncController(
         const local = await loadLocalSettings(db);
         emit({ phase: "off", queue: await queueCount(), lastSyncAt: local.sync?.lastSyncAt ?? null, outcome: null });
       })();
+    },
+    /** v1.7.0: новое подключение после disconnect/revoked — планировщик снова жив. */
+    resume() {
+      scheduler.resume();
+      scheduler.resetBackoff();
+      void pushStatus();
     },
   };
 

@@ -1,6 +1,6 @@
 {
   "name": "kaznachei-web",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "private": true,
   "description": "Казначей — PWA для учёта личных финансов (Next.js static export)",
   "scripts": {
@@ -10,7 +10,8 @@
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "check:css": "node scripts/check-css-classes.mjs"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.13.12",

@@ -31,6 +31,8 @@ jobs:
         run: npm test
       - name: next build (static export)
         run: npm run build
+      - name: Проверка CSS-сборки (все классы из src/ в CSS)
+        run: npm run check:css
       - name: Загрузка артефакта out/
         uses: actions/upload-artifact@v4
         with:
@@ -70,6 +72,11 @@ jobs:
       - name: gradle assembleDebug
         working-directory: android
         run: gradle :app:assembleDebug --no-daemon
+      # v1.7.0 (хвост ревью v1.6.1): JVM-тесты реально гоняются в CI —
+      # WebDavClientTest, GdriveOAuthTest, GoogleDriveClientTest.
+      - name: gradle testDebugUnitTest
+        working-directory: android
+        run: gradle :app:testDebugUnitTest --no-daemon
       - name: Загрузка артефакта APK (debug)
         uses: actions/upload-artifact@v4
         with:

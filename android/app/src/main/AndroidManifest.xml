@@ -15,6 +15,20 @@
     <!-- Камера не обязательна: подключение по QR возможно и вставкой кода. -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <!--
+        v1.7.0: OAuth-вход Google через Chrome Custom Tab. Начиная с API 30
+        (package visibility) для резолва intent браузера нужен <queries>.
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.support.customtabs.action.CHROME_CUSTOM_TAB_VIEW" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:fullBackupContent="@xml/backup_rules"
