@@ -307,9 +307,14 @@ export interface SyncRunResult {
   error?: string;
 }
 
-export interface SyncRunDeps extends ConnectDeps {
+/**
+ * Deps цикла синка: креды (webdavLogin/password/label) не нужны — авторизацию
+ * нативная сторона берёт из EncryptedSharedPreferences, а конфиг семьи живёт
+ * в config (и в LocalDeviceSettings.sync).
+ */
+export type SyncRunDeps = Omit<ConnectDeps, "webdavLogin" | "webdavPassword" | "label"> & {
   config: SyncConfig;
-}
+};
 
 function isSyncable(e: SyncableEntity | undefined): e is SyncableEntity {
   return e !== undefined && typeof (e as { id?: unknown }).id === "string";

@@ -1,0 +1,242 @@
+/**
+ * Контроллер синхронизации Этапа 2 (T2.3/T2.6): сборка транспорт+секреты из
+ * окружения, статус для индикатора, триггеры (старт, online,
+ * visibilitychange, изменение данных через событие kaznachei-data-changed
+ * из db.ts, ручной запуск) и планировщик с backoff (scheduler.ts).
+ *
+ * Единая точка правды о «подключено ли»: LocalDeviceSettings.sync.enabled.
+ */
+
+import { STORE, getOne, outboxEntries, putOne, loadLocalSettings } from "@/db/db";
+import { LocalDeviceSettings, SyncOutcome } from "@/db/schema";
+import { getBridge } from "@/domain/bridge";
+import { buildBackupJson } from "@/domain/backup";
+import { saveOrDownload } from "@/domain/bridge";
+import { SyncScheduler } from "./scheduler";
+import {
+  SECRET_WEBDAV_CREDS,
+  SecretStore,
+  SyncRunResult,
+  createLocalSecretStore,
+  runSync,
+} from "./service";
+import { createBridgeTransport, createFetchTransport, SyncTransport } from "./webdav";
+
+export const DATA_CHANGED_EVENT = "kaznachei-data-changed";
+
+/** Секреты на Android — EncryptedSharedPreferences (мост), в браузере — IndexedDB. */
+export function createBestSecretStore(db: IDBDatabase): SecretStore {
+  const bridge = getBridge();
+  if (
+    bridge &&
+    typeof bridge.secureGet === "function" &&
+    typeof bridge.securePut === "function" &&
+    typeof bridge.secureDelete === "function"
+  ) {
+    return {
+      async get(key) {
+        return bridge.secureGet!(key);
+      },
+      async set(key, value) {
+        const res = bridge.securePut!(key, value);
+        if (res !== "ok") throw new Error(res ?? "Не удалось сохранить секрет");
+      },
+      async delete(key) {
+        const res = bridge.secureDelete!(key);
+        if (res !== "ok") throw new Error(res ?? "Не удалось удалить секрет");
+      },
+    };
+  }
+  return createLocalSecretStore(db);
+}
+
+/** Нативный мост-транспорт, либо fetch-транспорт по сохранённым кредам, либо null. */
+export async function createBestTransport(db: IDBDatabase, secrets: SecretStore): Promise<SyncTransport | null> {
+  const bridgeTransport = createBridgeTransport();
+  if (bridgeTransport) return bridgeTransport;
+  const creds = await secrets.get(SECRET_WEBDAV_CREDS);
+  if (!creds) return null;
+  return createFetchTransport(creds);
+}
+
+/** Подключён ли синк на этом устройстве. */
+export async function isSyncEnabled(db: IDBDatabase): Promise<boolean> {
+  const local = await loadLocalSettings(db);
+  return local.sync?.enabled === true;
+}
+
+export type SyncPhase = "off" | "offline" | "idle" | "syncing" | "ok" | "error" | "revoked";
+
+export interface SyncStatus {
+  phase: SyncPhase;
+  /** Несколько элементов в очереди (outbox) — «В очереди: N». */
+  queue: number;
+  lastSyncAt: string | null;
+  outcome: SyncOutcome | null;
+  /** Причина ошибки последней попытки (для тапа по красной точке). */
+  error?: string;
+}
+
+function statusFrom(
+  local: LocalDeviceSettings,
+  phase: SyncPhase,
+  queue: number,
+  error?: string,
+): SyncStatus {
+  return {
+    phase,
+    queue,
+    lastSyncAt: local.sync?.lastSyncAt ?? null,
+    outcome: local.sync?.lastOutcome ?? null,
+    error: error ?? (local.sync?.lastOutcome?.ok === false ? local.sync.lastOutcome.error : undefined),
+  };
+}
+
+export interface SyncController {
+  /** Старт приложения: первичный синк + подписка на триггеры. */
+  start(): void;
+  /** Немедленный цикл (кнопка «Синхронизировать сейчас» / pull-to-refresh). */
+  syncNow(): Promise<SyncRunResult | null>;
+  /** Данные изменились: debounce 3 c → цикл (T2.3 триггер 3). */
+  notifyChange(): void;
+  /** Текущий статус для индикатора. */
+  status(): Promise<SyncStatus>;
+  /** Остановка (отключение синка). */
+  dispose(): void;
+}
+
+/**
+ * Автобэкап перед ПЕРВЫМ синком (T2.3 п.6): JSON-файл в Downloads
+ * (Android) или браузерная загрузка (ПК). Тихий — без диалогов.
+ */
+export async function autoBackupBeforeFirstSync(db: IDBDatabase): Promise<void> {
+  const local = await loadLocalSettings(db);
+  if (local.sync?.lastSyncAt) return; // первый синк уже был
+  const json = await buildBackupJson(db);
+  saveOrDownload(`kaznachei-backup-${new Date().toISOString().slice(0, 10)}.json`, json, "application/json");
+}
+
+export function createSyncController(
+  db: IDBDatabase,
+  onStatus: (status: SyncStatus) => void,
+): SyncController {
+  const scheduler = new SyncScheduler({
+    run: async () => {
+      const local = await loadLocalSettings(db);
+      if (local.sync?.enabled !== true) {
+        return { status: "ok" };
+      }
+      const secrets = createBestSecretStore(db);
+      const transport = await createBestTransport(db, secrets);
+      if (!transport) {
+        return { status: "error", error: "Нет транспорта — обновите приложение до v1.6.0" };
+      }
+      const result = await runSync({
+        db,
+        transport,
+        secrets,
+        identity: { deviceId: local.deviceId, memberId: local.currentMemberId },
+        config: {
+          familyId: local.sync.familyId,
+          webdavLogin: local.sync.webdavLogin,
+          label: local.sync.label,
+        },
+      });
+      if (result.status !== "error") {
+        // lastSeenAt обновляется внутри runSync (Device); локальный статус тоже.
+        const fresh = await loadLocalSettings(db);
+        emit(statusFrom(fresh, result.status === "revoked" ? "revoked" : "ok", await queueCount()));
+        scheduler.stop(); // revoked больше не синкаем; ok — backoff уже сброшен
+        scheduler.resume();
+      } else {
+        const fresh = await loadLocalSettings(db);
+        emit(statusFrom(fresh, "error", await queueCount(), result.error));
+      }
+      return result;
+    },
+  });
+
+  const emit = (s: SyncStatus) => onStatus(s);
+
+  async function queueCount(): Promise<number> {
+    try {
+      return (await outboxEntries(db)).length;
+    } catch {
+      return 0;
+    }
+  }
+
+  async function pushStatus(phase?: SyncPhase, error?: string): Promise<void> {
+    const local = await loadLocalSettings(db);
+    if (local.sync?.enabled !== true) {
+      emit(statusFrom(local, "off", await queueCount()));
+      return;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      emit(statusFrom(local, "offline", await queueCount()));
+      return;
+    }
+    if (phase) {
+      emit(statusFrom(local, phase, await queueCount(), error));
+      return;
+    }
+    emit(statusFrom(local, "idle", await queueCount()));
+  }
+
+  const controller: SyncController = {
+    start() {
+      void pushStatus();
+      void scheduler.syncNow();
+      if (typeof window !== "undefined") {
+        window.addEventListener("online", () => {
+          scheduler.resetBackoff();
+          void scheduler.syncNow();
+        });
+        window.addEventListener("offline", () => {
+          void pushStatus("offline");
+        });
+        window.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") {
+            void scheduler.syncNow();
+          }
+        });
+        window.addEventListener(DATA_CHANGED_EVENT, () => {
+          scheduler.notifyChange();
+        });
+      }
+    },
+    async syncNow() {
+      await pushStatus("syncing");
+      const res = await scheduler.syncNow();
+      if (res === null) await pushStatus();
+      return res as SyncRunResult | null;
+    },
+    notifyChange() {
+      scheduler.notifyChange();
+    },
+    async status() {
+      const local = await loadLocalSettings(db);
+      return statusFrom(local, local.sync?.enabled === true ? "idle" : "off", await queueCount());
+    },
+    dispose() {
+      scheduler.stop();
+    },
+  };
+
+  return controller;
+}
+
+/**
+ * Смена текущего участника (T2.4): LocalDeviceSettings.currentMemberId
+ * синхронизируется с Device.memberId этого устройства; оба ставятся в outbox.
+ */
+export async function switchCurrentMember(db: IDBDatabase, memberId: string, deviceId: string): Promise<void> {
+  const local = await loadLocalSettings(db);
+  await putOne(db, STORE.localSettings, { ...local, currentMemberId: memberId });
+  const device = await getOne<Record<string, unknown>>(db, STORE.devices, deviceId);
+  if (device) {
+    const now = new Date().toISOString();
+    await putOne(db, STORE.devices, { ...device, memberId, updatedAt: now });
+  }
+  window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
+}

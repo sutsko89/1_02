@@ -3,6 +3,7 @@ package site.zai_ai.kaznachei_si8l.twa;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
@@ -52,10 +53,12 @@ public class MainActivity extends Activity {
     private static final String PATH_PREFIX = "/assets/";
 
     static final int REQUEST_FILE_CHOOSER = 1001;
+    static final int REQUEST_CAMERA = 2002;
 
     private WebView webView;
     private KaznacheiBridge bridge;
     private android.webkit.ValueCallback<Uri[]> pendingFileChooser;
+    private android.webkit.PermissionRequest pendingWebCamera;
     private FrameLayout rootContainer;
 
     /** Фон контейнера, совпадающий с фоном web-темы (--bg в globals.css). */
@@ -196,9 +199,30 @@ public class MainActivity extends Activity {
         startActivityForResult(Intent.createChooser(intent, null), REQUEST_FILE_CHOOSER);
     }
 
+    /**
+     * v1.6.0 (T2.5): запрос CAMERA для getUserMedia (сканирование QR).
+     * Решение доносится в onWebCameraPermissionResult.
+     */
+    void requestWebCamera(android.webkit.PermissionRequest request) {
+        pendingWebCamera = request;
+        requestPermissions(new String[]{android.Manifest.permission.CAMERA}, REQUEST_CAMERA);
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_CAMERA) {
+            android.webkit.PermissionRequest web = pendingWebCamera;
+            pendingWebCamera = null;
+            if (web != null) {
+                if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    web.grant(web.getResources());
+                } else {
+                    web.deny();
+                }
+            }
+            return;
+        }
         if (bridge != null) {
             bridge.onRequestPermissionsResult(requestCode, grantResults);
         }

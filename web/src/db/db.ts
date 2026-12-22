@@ -17,6 +17,7 @@ import {
   Member,
   MigrationBackupEntry,
   RecurringRule,
+  SyncOutboxItem,
   Template,
   Transaction,
 } from "./schema";
@@ -98,6 +99,75 @@ export async function putMany(db: IDBDatabase, store: StoreName, items: unknown[
 export async function putOne(db: IDBDatabase, store: StoreName, item: unknown): Promise<void> {
   const tx = db.transaction(store, "readwrite");
   tx.objectStore(store).put(item);
+  await txDone(tx);
+}
+
+/**
+ * Этап 2 (T2.1): запись синхронизируемой сущности ОДНОВРЕМЕННО с записью в
+ * sync_outbox — одна readwrite-транзакция на [store, sync_outbox]. Раньше
+ * сущность записывалась отдельной транзакцией: сбой между put сущности и
+ * put outbox терял изменение для синка (на других устройствах оно бы
+ * «не существовало»). entityType = имя store.
+ */
+export async function putWithOutbox(
+  db: IDBDatabase,
+  store: StoreName,
+  item: { id?: unknown },
+  entityId: string,
+  updatedAt: string,
+): Promise<void> {
+  const tx = db.transaction([store, STORE.syncOutbox], "readwrite");
+  tx.objectStore(store).put(item);
+  tx.objectStore(STORE.syncOutbox).put({ entityType: store, entityId, updatedAt });
+  await txDone(tx);
+  notifyDataChanged();
+}
+
+/** То же для массива записей одного store (одна транзакция на всё). */
+export async function putManyWithOutbox(
+  db: IDBDatabase,
+  store: StoreName,
+  items: readonly { id?: unknown }[],
+  updatedAtOf: (item: { id?: unknown }) => string,
+): Promise<void> {
+  if (items.length === 0) return;
+  const tx = db.transaction([store, STORE.syncOutbox], "readwrite");
+  const os = tx.objectStore(store);
+  const outbox = tx.objectStore(STORE.syncOutbox);
+  for (const item of items) {
+    os.put(item);
+    outbox.put({ entityType: store, entityId: String(item.id), updatedAt: updatedAtOf(item) });
+  }
+  await txDone(tx);
+  notifyDataChanged();
+}
+
+/** Все элементы outbox в порядке seq (старые первыми). */
+export async function outboxEntries(db: IDBDatabase): Promise<SyncOutboxItem[]> {
+  const items = await getAll<SyncOutboxItem>(db, STORE.syncOutbox);
+  return items.sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * Событие «данные изменились» (T2.3 триггер синка): ставится после каждой
+ * записи в outbox. Слушателя подключает controller.ts (debounce 3 c → sync).
+ * Только в браузере (в тестах window может отсутствовать).
+ */
+export function notifyDataChanged(): void {
+  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+  try {
+    window.dispatchEvent(new Event("kaznachei-data-changed"));
+  } catch {
+    // событие некритично для целостности данных
+  }
+}
+
+/** Удаление применённых записей outbox по seq (одна транзакция). */
+export async function deleteOutboxBySeq(db: IDBDatabase, seqs: readonly number[]): Promise<void> {
+  if (seqs.length === 0) return;
+  const tx = db.transaction(STORE.syncOutbox, "readwrite");
+  const os = tx.objectStore(STORE.syncOutbox);
+  for (const seq of seqs) os.delete(seq);
   await txDone(tx);
 }
 
@@ -447,4 +517,4 @@ export async function deleteDatabase(): Promise<void> {
   });
 }
 
-export type { Account, Budget, Category, FamilySettings, LocalDeviceSettings, Member, RecurringRule, Template, Transaction };
+export type { Account, Budget, Category, FamilySettings, LocalDeviceSettings, Member, RecurringRule, SyncOutboxItem, Template, Transaction };

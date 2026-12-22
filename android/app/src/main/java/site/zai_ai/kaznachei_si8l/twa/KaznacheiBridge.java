@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -25,6 +26,10 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -42,6 +47,16 @@ import java.util.regex.Pattern;
  *    символов, запрет «..» и «/», лимит 50 МБ, MediaStore.Downloads (API 29+)
  *    или legacy-ветка Downloads с runtime-разрешением (API 24–28);
  *  - версия сравнивается по semver на стороне JS (T0.3.4).
+ *
+ * v1.6.0 (T2.1/T2.2):
+ *  - webdavRequest(method, path, bodyB64): нативный WebDAV-транспорт
+ *    Яндекс.Диска — WebView origin (appassets.androidplatform.net) не может
+ *    делать fetch на webdav.yandex.ru (CORS). Allowlist строго
+ *    https://webdav.yandex.ru/ — ОТДЕЛЬНЫЙ от ALLOWED_UPDATE_PREFIX обновлений;
+ *    методы только PROPFIND/GET/PUT/DELETE/MKCOL; Authorization нативная
+ *    сторона берёт сама из EncryptedSharedPreferences (пароль не попадает в JS);
+ *  - secureGet/securePut/secureDelete: ключ семьи и пароль приложения Яндекса
+ *    в EncryptedSharedPreferences (Keystore AES-256-GCM), не в открытом виде.
  */
 public class KaznacheiBridge {
 
@@ -51,6 +66,26 @@ public class KaznacheiBridge {
     private static final long MAX_SAVE_BYTES = 50L * 1024 * 1024; // T0.4.5: ≤ 50 МБ
     /** v1.5.1: лимит размера текста для fetchText (checksums.txt) — 1 МБ. */
     private static final long MAX_FETCH_BYTES = 1024L * 1024;
+
+    // ------------------------------------------------------------------
+    // v1.6.0: WebDAV Транспорт (T2.1) и защищённое хранилище (T2.2)
+    // ------------------------------------------------------------------
+
+    /** Отдельный allowlist WebDAV (НЕ смешивать с ALLOWED_UPDATE_PREFIX). */
+    public static final String WEBDAV_BASE = "https://webdav.yandex.ru/";
+    private static final Set<String> WEBDAV_METHODS =
+            new HashSet<>(Arrays.asList("PROPFIND", "GET", "PUT", "DELETE", "MKCOL"));
+    private static final long MAX_WEBDAV_RESPONSE_BYTES = 10L * 1024 * 1024;
+    private static final long MAX_WEBDAV_BODY_BYTES = 8L * 1024 * 1024;
+    private static final int WEBDAV_CONNECT_TIMEOUT_MS = 15_000;
+    private static final int WEBDAV_READ_TIMEOUT_MS = 30_000;
+    private static final int WEBDAV_MAX_REDIRECTS = 3;
+    /** Ключ EncryptedSharedPreferences: base64("login:password приложения"). */
+    public static final String KEY_WEBDAV_CREDS = "sync:webdav_creds";
+    private static final String SECURE_PREFS_FILE = "kaznachei_secure";
+    private static final Pattern SECURE_KEY = Pattern.compile("^[A-Za-z0-9:_-]{1,64}$");
+    private SharedPreferences securePrefs;
+    private boolean secureBroken;
     /** Верхняя граница длины base64-строки для 50 МБ: (размер/3 + 1) * 4 + запас на padding. */
     private static final long MAX_SAVE_BASE64_CHARS = (MAX_SAVE_BYTES / 3 + 1) * 4 + 4;
     private static final Pattern SAFE_FILENAME = Pattern.compile("[^A-Za-z0-9._\\- ]");
@@ -180,6 +215,183 @@ public class KaznacheiBridge {
         } finally {
             if (connection != null) connection.disconnect();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // v1.6.0: WebDAV-транспорт (T2.1) — нативный, allowlist webdav.yandex.ru
+    // ------------------------------------------------------------------
+
+    /**
+     * JS вызывает: KaznacheiBridge.webdavRequest(method, path, bodyB64).
+     * path — ОТНОСИТЕЛЬНЫЙ путь от корня Диска (напр. "Kaznachei/fam-x/batches/dev/000000000001.json").
+     * Authorization нативная сторона берёт сама из EncryptedSharedPreferences
+     * (KEY_WEBDAV_CREDS = base64("login:password")) — пароль не попадает в JS.
+     * Возвращает JSON: {"status":200,"bodyBase64":"..."} или {"status":0,"error":"..."}.
+     * Тело ответа читается только для GET/PROPFIND; лимит 10 МБ; ручные редиректы
+     * (макс. 3) только внутри allowlist; таймауты 15/30 с; методы только
+     * PROPFIND/GET/PUT/DELETE/MKCOL.
+     */
+    @JavascriptInterface
+    public String webdavRequest(String method, String path, String bodyB64) {
+        if (method == null || !WEBDAV_METHODS.contains(method)) {
+            return "{\"status\":0,\"error\":\"Метод не входит в allowlist WebDAV\"}";
+        }
+        if (path == null || path.isEmpty() || path.startsWith("/") || path.contains("..")
+                || path.length() > 600 || !isAsciiPrintable(path)) {
+            return "{\"status\":0,\"error\":\"Некорректный путь WebDAV\"}";
+        }
+        String creds = secureGet(KEY_WEBDAV_CREDS);
+        if (creds == null || creds.isEmpty()) {
+            return "{\"status\":0,\"error\":\"Нет сохранённых учётных данных — переподключите синхронизацию\"}";
+        }
+        byte[] body = null;
+        if (bodyB64 != null && !bodyB64.isEmpty()) {
+            if (bodyB64.length() > (MAX_WEBDAV_BODY_BYTES / 3 + 1) * 4 + 4) {
+                return "{\"status\":0,\"error\":\"Тело запроса слишком большое\"}";
+            }
+            try {
+                body = Base64.decode(bodyB64, Base64.DEFAULT);
+            } catch (IllegalArgumentException e) {
+                return "{\"status\":0,\"error\":\"Некорректное тело запроса\"}";
+            }
+        }
+        HttpURLConnection connection = null;
+        try {
+            String currentPath = path;
+            for (int redirects = 0; redirects <= WEBDAV_MAX_REDIRECTS; redirects++) {
+                connection = (HttpURLConnection) new URL(WEBDAV_BASE + currentPath).openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(WEBDAV_CONNECT_TIMEOUT_MS);
+                connection.setReadTimeout(WEBDAV_READ_TIMEOUT_MS);
+                connection.setRequestProperty("Authorization", "Basic " + creds);
+                connection.setRequestProperty("User-Agent", "Kaznachei/" + BuildConfig.VERSION_NAME);
+                // PROPFIND каталога: Depth 1 (список файлов; для probe лишние записи игнорируются).
+                if ("PROPFIND".equals(method)) {
+                    connection.setRequestProperty("Depth", "1");
+                }
+                if ("PUT".equals(method) && body != null && body.length > 0) {
+                    connection.setDoOutput(true);
+                    connection.setRequestProperty("Content-Type", "application/octet-stream");
+                    try (OutputStream os = connection.getOutputStream()) {
+                        os.write(body);
+                    }
+                }
+                final int code = connection.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String location = connection.getHeaderField("Location");
+                    connection.disconnect();
+                    connection = null;
+                    if (redirects < WEBDAV_MAX_REDIRECTS && location != null && location.startsWith(WEBDAV_BASE)) {
+                        currentPath = location.substring(WEBDAV_BASE.length());
+                        continue;
+                    }
+                    return "{\"status\":0,\"error\":\"Перенаправление вне allowlist WebDAV\"}";
+                }
+                if (code >= 200 && code < 300 && ("GET".equals(method) || "PROPFIND".equals(method))) {
+                    try (InputStream in = connection.getInputStream()) {
+                        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                        byte[] chunk = new byte[8192];
+                        long total = 0;
+                        int read;
+                        while ((read = in.read(chunk)) != -1) {
+                            total += read;
+                            if (total > MAX_WEBDAV_RESPONSE_BYTES) {
+                                return "{\"status\":0,\"error\":\"Ответ больше 10 МБ\"}";
+                            }
+                            buffer.write(chunk, 0, read);
+                        }
+                        return "{\"status\":" + code + ",\"bodyBase64\":\""
+                                + Base64.encodeToString(buffer.toByteArray(), Base64.NO_WRAP) + "\"}";
+                    }
+                }
+                return "{\"status\":" + code + "}";
+            }
+            return "{\"status\":0,\"error\":\"Превышено число перенаправлений\"}";
+        } catch (Exception e) {
+            return "{\"status\":0,\"error\":\"Сеть недоступна: " + jsonEscape(String.valueOf(e.getMessage())) + "\"}";
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private static boolean isAsciiPrintable(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x21 || c > 0x7E) return false;
+        }
+        return true;
+    }
+
+    /** Минимальное JSON-экранирование для коротких сообщений об ошибке. */
+    private static String jsonEscape(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", " ").replace("\r", " ");
+    }
+
+    // ------------------------------------------------------------------
+    // v1.6.0: защищённое хранилище секретов (T2.2) — EncryptedSharedPreferences
+    // ------------------------------------------------------------------
+
+    /** Инициализация; при повреждённом Keystore — сброс файла и повтор. */
+    private synchronized SharedPreferences securePrefs() {
+        if (secureBroken) return null;
+        if (securePrefs != null) return securePrefs;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                String alias = androidx.security.crypto.MasterKeys
+                        .getOrCreate(androidx.security.crypto.MasterKeys.AES256_GCM_SPEC);
+                securePrefs = androidx.security.crypto.EncryptedSharedPreferences.create(
+                        SECURE_PREFS_FILE,
+                        alias,
+                        activity,
+                        androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                        androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
+                return securePrefs;
+            } catch (Exception e) {
+                if (attempt == 0) {
+                    // Повреждённый keyset Keystore (AEADBadTagException и т.п.):
+                    // сбрасываем файл — секреты вводятся заново при переподключении.
+                    try {
+                        activity.deleteSharedPreferences(SECURE_PREFS_FILE);
+                    } catch (Exception ignored) {
+                        // нет такого файла — ок
+                    }
+                } else {
+                    secureBroken = true;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Возвращает секрет или null (нет хранилища / нет ключа / некорректный ключ). */
+    @JavascriptInterface
+    public String secureGet(String key) {
+        SharedPreferences p = securePrefs();
+        if (p == null || key == null || !SECURE_KEY.matcher(key).matches()) return null;
+        return p.getString(key, null);
+    }
+
+    /** Возвращает "ok" или текст ошибки. Значение ограничено 4 КБ. */
+    @JavascriptInterface
+    public String securePut(String key, String value) {
+        SharedPreferences p = securePrefs();
+        if (p == null) return "Защищённое хранилище недоступно";
+        if (key == null || !SECURE_KEY.matcher(key).matches()) return "Некорректный ключ секрета";
+        if (value == null || value.length() > 4096) return "Некорректное значение секрета";
+        p.edit().putString(key, value).apply();
+        return "ok";
+    }
+
+    /** Удаление секрета; "ok" или текст ошибки. */
+    @JavascriptInterface
+    public String secureDelete(String key) {
+        SharedPreferences p = securePrefs();
+        if (p == null) return "Защищённое хранилище недоступно";
+        if (key == null || !SECURE_KEY.matcher(key).matches()) return "Некорректный ключ секрета";
+        p.edit().remove(key).apply();
+        return "ok";
     }
 
     // ------------------------------------------------------------------
