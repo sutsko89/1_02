@@ -459,10 +459,16 @@ export async function loadFamilySettings(db: IDBDatabase): Promise<FamilySetting
   return fs;
 }
 
+/**
+ * Текущий профиль этого устройства (T2.4): LocalDeviceSettings.currentMemberId;
+ * до подключения семьи — единственный Member из миграции.
+ */
 export async function loadMember(db: IDBDatabase): Promise<Member> {
   const all = await getAll<Member>(db, STORE.members);
-  if (all.length === 0) throw new Error("Member отсутствует (ensureMigrated не выполнен?)");
-  return all[0];
+  const alive = all.filter((m) => !m.deletedAt);
+  if (alive.length === 0) throw new Error("Member отсутствует (ensureMigrated не выполнен?)");
+  const local = await loadLocalSettings(db);
+  return alive.find((m) => m.id === local.currentMemberId) ?? alive[0];
 }
 
 /** Снимок v1 в виде JSON-строки (для скачивания пользователем). */

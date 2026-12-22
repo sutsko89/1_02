@@ -239,4 +239,19 @@ export async function switchCurrentMember(db: IDBDatabase, memberId: string, dev
     await putOne(db, STORE.devices, { ...device, memberId, updatedAt: now });
   }
   window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
+  window.dispatchEvent(new Event("kaznachei-member-changed"));
+}
+
+// ---------------------------------------------------------------------------
+// Реестр активного контроллера: UI (sync.tsx, индикатор) обращается без пропсов
+// ---------------------------------------------------------------------------
+
+let activeController: SyncController | null = null;
+
+export function setActiveSyncController(controller: SyncController | null): void {
+  activeController = controller;
+}
+
+export function getActiveSyncController(): SyncController | null {
+  return activeController;
 }

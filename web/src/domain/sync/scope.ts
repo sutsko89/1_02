@@ -51,7 +51,12 @@ export function visibleAccountIds(accounts: readonly Pick<Account, "id" | "visib
  * обе стороны; перевод на чужой личный счёт — виден отправителю).
  * tombstones удаляются здесь же.
  */
-export function filterTxByScope(txs: readonly Transaction[], accounts: readonly Pick<Account, "id" | "visibility" | "ownerMemberId">[], currentMemberId: string, scope: ScopeFilter): Transaction[] {
+export function filterTxByScope<T extends Transaction>(
+  txs: readonly T[],
+  accounts: readonly Pick<Account, "id" | "visibility" | "ownerMemberId">[],
+  currentMemberId: string,
+  scope: ScopeFilter,
+): T[] {
   const visible = visibleAccountIds(accounts, currentMemberId, scope);
   return txs.filter((t) => !t.deletedAt && (visible.has(t.accountId) || (t.toAccountId != null && visible.has(t.toAccountId))));
 }

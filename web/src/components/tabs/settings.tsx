@@ -14,6 +14,7 @@ import { ReactNode, useCallback, useEffect, useState } from "react";
 import { Select } from "@/components/ui";
 import { AccountDialog } from "@/components/dialogs";
 import { ConfirmHost, confirmRequest, toast } from "@/components/feedback";
+import { SyncSection } from "@/components/tabs/sync";
 import { Account, Category, Tag } from "@/types-ui";
 import { APP_VERSION, RELEASES_URL, UpdateInfo, checkForUpdates, startUpdate } from "@/domain/updates";
 import { applyTheme } from "@/domain/theme";
@@ -274,6 +275,9 @@ export function SettingsTab(): ReactNode {
           ))}
         </div>
       </section>
+
+      {/* Этап 2: семья и синхронизация (T2.1–T2.6) */}
+      <SyncSection />
 
       <section className={sectionCls}>
         <h2 className="mb-1 text-base font-semibold text-main">📅 Дата зарплаты</h2>

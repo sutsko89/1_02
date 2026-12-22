@@ -1,0 +1,824 @@
+"use client";
+
+/**
+ * «Семья и синхронизация» (Этап 2, T2.1–T2.6): подключение Яндекс.Диска,
+ * создание семейной группы, подключение второго устройства по QR/коду,
+ * статус синхронизации (T2.6), управление устройствами и профилями (T2.4).
+ *
+ * Без жаргона: «пароль приложения Яндекса» — пошаговая инструкция на экране
+ * (T2.5: первое устройство подключается за ~1 минуту).
+ * QR/код подключения содержит пароль приложения — показывается только по
+ * нажатию, скрывается при сворачивании приложения и предупреждает, что код
+ * нельзя пересылать в открытых чатах.
+ */
+import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useContext } from "react";
+import { confirmRequest, toast } from "@/components/feedback";
+import { Device, Member } from "@/db/schema";
+import {
+  DATA_CHANGED_EVENT,
+  SyncPhase,
+  SyncStatus,
+  autoBackupBeforeFirstSync,
+  createBestSecretStore,
+  createBestTransport,
+  switchCurrentMember,
+} from "@/domain/sync/controller";
+import {
+  ConnectDeps,
+  MAX_ACTIVE_DEVICES,
+  SECRET_FAMILY_KEY,
+  SECRET_WEBDAV_CREDS,
+  buildConnectionCode,
+  connectNewFamily,
+  credsBase64,
+  disconnectSync,
+  enqueueAllForSync,
+  joinFamily,
+  parseConnectionCode,
+} from "@/domain/sync/service";
+import { getActiveSyncController } from "@/domain/sync/controller";
+import { listDevices, listMembers, revokeDevice, saveDevice, saveMember } from "@/db/repo";
+import { loadLocalSettings } from "@/db/db";
+import QRCode from "qrcode";
+import jsQR from "jsqr";
+
+const MEMBER_COLORS = ["#0EA5E9", "#10B981", "#F59E0B", "#8B5CF6", "#EF4444", "#14B8A6", "#EC4899", "#6366F1"];
+
+function getDb(): IDBDatabase {
+  const db = (globalThis as { __kaznacheiDb?: IDBDatabase }).__kaznacheiDb;
+  if (!db) throw new Error("БД не открыта");
+  return db;
+}
+
+function relativeTime(iso: string | null): string {
+  if (!iso) return "ещё не было";
+  const diffMs = Date.now() - Date.parse(iso);
+  if (diffMs < 60_000) return "только что";
+  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)} мин назад`;
+  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)} ч назад`;
+  return new Date(iso).toLocaleString("ru-RU");
+}
+
+// ---------------------------------------------------------------------------
+// Статус (T2.6): контекст из App + индикатор
+// ---------------------------------------------------------------------------
+
+export const SyncStatusContext = createContext<{ status: SyncStatus | null }>({ status: null });
+
+export function useSyncStatus(): SyncStatus | null {
+  return useContext(SyncStatusContext).status;
+}
+
+const PHASE_TEXT: Record<SyncPhase, string> = {
+  off: "Синхронизация выключена",
+  offline: "Офлайн — данные в очереди",
+  idle: "Синхронизация подключена",
+  syncing: "Синхронизация…",
+  ok: "Синхронизировано",
+  error: "Ошибка синхронизации",
+  revoked: "Устройство отключено из семьи",
+};
+
+const PHASE_DOT: Record<SyncPhase, string> = {
+  off: "bg-gray-400",
+  offline: "bg-gray-400",
+  idle: "bg-emerald-500",
+  syncing: "bg-yellow-500 animate-pulse",
+  ok: "bg-emerald-500",
+  error: "bg-red-500",
+  revoked: "bg-red-500",
+};
+
+/** Короткий текст статуса для индикатора: «Синхронизировано 2 мин назад». */
+function phaseShortText(status: SyncStatus): string {
+  switch (status.phase) {
+    case "ok":
+      return `Синхронизировано ${relativeTime(status.lastSyncAt)}`;
+    case "idle":
+      return status.lastSyncAt ? `Синхронизировано ${relativeTime(status.lastSyncAt)}` : PHASE_TEXT.idle;
+    case "offline":
+      return status.queue > 0 ? `Офлайн · в очереди: ${status.queue}` : PHASE_TEXT.offline;
+    case "error":
+      return PHASE_TEXT.error;
+    case "syncing":
+      return PHASE_TEXT.syncing;
+    case "revoked":
+      return PHASE_TEXT.revoked;
+    default:
+      return PHASE_TEXT.off;
+  }
+}
+
+/** Индикатор в шапке (T2.6 п.1): тап — подсказка/ошибка/«Повторить». */
+export function SyncIndicator(): ReactNode {
+  const status = useSyncStatus();
+  if (!status || status.phase === "off") return null;
+  const text = phaseShortText(status);
+  const retry =
+    status.phase === "error" && getActiveSyncController() !== null ? (
+      <button
+        onClick={() =>
+          void (async () => {
+            await getActiveSyncController()?.syncNow();
+            toast("Повтор синхронизации запущен", "success");
+          })()
+        }
+        className="ml-1 underline"
+      >
+        Повторить
+      </button>
+    ) : null;
+  return (
+    <button
+      onClick={() =>
+        void confirmRequest({
+          title: "Синхронизация",
+          message: `${text}${status.error ? `\n\nПричина: ${status.error}` : ""}`,
+        })
+      }
+      className="flex items-center gap-1.5 rounded-full bg-surface-2 px-2 py-1 text-[11px] text-muted"
+    >
+      <span className={`h-2 w-2 rounded-full ${PHASE_DOT[status.phase]}`} />
+      <span className="max-w-[160px] truncate">{text}</span>
+      {retry}
+    </button>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// QR-сканер (камера getUserMedia + jsQR), вставка кода как основной путь
+// ---------------------------------------------------------------------------
+
+function QrScanner({ onResult, onError }: { onResult: (code: string) => void; onError: (msg: string) => void }): ReactNode {
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    let stream: MediaStream | null = null;
+    let raf = 0;
+    let stopped = false;
+    void (async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" } },
+          audio: false,
+        });
+        const video = videoRef.current;
+        if (!video) return;
+        video.srcObject = stream;
+        await video.play();
+        const canvas = document.createElement("canvas");
+        const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
+        const tick = () => {
+          if (stopped) return;
+          if (video.readyState === video.HAVE_ENOUGH_DATA && ctx2d) {
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            ctx2d.drawImage(video, 0, 0);
+            const img = ctx2d.getImageData(0, 0, canvas.width, canvas.height);
+            const code = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
+            if (code?.data && code.data.startsWith("KAZ1.")) {
+              stopped = true;
+              onResult(code.data);
+              return;
+            }
+          }
+          raf = requestAnimationFrame(tick);
+        };
+        raf = requestAnimationFrame(tick);
+      } catch {
+        onError("Камера недоступна. Разрешите доступ к камере или вставьте код текстом.");
+      }
+    })();
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(raf);
+      stream?.getTracks().forEach((t) => t.stop());
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <div className="overflow-hidden rounded-lg bg-black">
+      <video ref={videoRef} className="h-56 w-full object-cover" playsInline muted />
+      <p className="bg-black/80 py-1 text-center text-xs text-white">Наведите камеру на QR-код первого телефона</p>
+    </div>
+  );
+}
+
+/** QR-изображение кода подключения (data-URL, без CDN). */
+function QrImage({ code }: { code: string }): ReactNode {
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    void QRCode.toDataURL(code, { width: 320, margin: 2, errorCorrectionLevel: "M" }).then(setSrc).catch(() => setSrc(null));
+  }, [code]);
+  if (!src) return <p className="text-sm text-muted">Генерация QR…</p>;
+  // eslint-disable-next-line @next/next/no-img-element
+  return <img src={src} alt="QR-код подключения" className="mx-auto rounded-lg bg-white p-2" width={280} height={280} />;
+}
+
+// ---------------------------------------------------------------------------
+// Главная секция
+// ---------------------------------------------------------------------------
+
+type View = "loading" | "intro" | "create" | "join" | "scan" | "member-select" | "home" | "qr" | "members";
+
+export function SyncSection(): ReactNode {
+  const [view, setView] = useState<View>("loading");
+  const [members, setMembers] = useState<Member[]>([]);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [deviceId, setDeviceId] = useState("");
+  const [currentMemberId, setCurrentMemberId] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
+  const [deviceLabelDraft, setDeviceLabelDraft] = useState("");
+
+  // Форма создания
+  const [login, setLogin] = useState("");
+  const [password, setPassword] = useState("");
+  const [familyLabel, setFamilyLabel] = useState("Наша семья");
+  const [showTutorial, setShowTutorial] = useState(false);
+
+  // Форма подключения
+  const [code, setCode] = useState("");
+  const [pendingCode, setPendingCode] = useState<string | null>(null);
+  const [joinMemberId, setJoinMemberId] = useState<string>("__new__");
+  const [newMemberName, setNewMemberName] = useState("");
+  const [deviceLabel, setDeviceLabel] = useState("");
+
+  // Экран QR / участники
+  const [qrCode, setQrCode] = useState<string | null>(null);
+  const [editMember, setEditMember] = useState<Member | null>(null);
+
+  const status = useSyncStatus();
+
+  const load = useCallback(async () => {
+    const local = await loadLocalSettings(getDb());
+    setDeviceId(local.deviceId);
+    setCurrentMemberId(local.currentMemberId);
+    setDeviceLabel((prev) => prev || "Телефон");
+    const [ms, ds] = await Promise.all([listMembers(), listDevices()]);
+    setMembers(ms);
+    setDevices(ds);
+    const enabled = local.sync?.enabled === true;
+    setView((prev) => {
+      if (prev === "member-select" || prev === "qr" || prev === "members") return prev;
+      return enabled ? "home" : "intro";
+    });
+  }, []);
+
+  useEffect(() => {
+    void load().catch(() => setView("intro"));
+  }, [load]);
+
+  // QR скрывается при сворачивании приложения (T2.5 п.3).
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onHide = () => {
+      if (document.visibilityState === "hidden") setQrCode(null);
+    };
+    document.addEventListener("visibilitychange", onHide);
+    return () => document.removeEventListener("visibilitychange", onHide);
+  }, []);
+
+  async function refreshAll(): Promise<void> {
+    await load();
+    window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
+  }
+
+  // --- Создание семейной группы (первое устройство) ---
+  async function doCreate(): Promise<void> {
+    if (!login.trim() || !password.trim()) {
+      toast("Введите логин Яндекса и пароль приложения", "error");
+      return;
+    }
+    setBusy("Создаём семейную группу…");
+    try {
+      const db = getDb();
+      const secrets = createBestSecretStore(db);
+      // Креды ДО первого запроса: нативный мост читает их из защищённого хранилища.
+      await secrets.set(SECRET_WEBDAV_CREDS, credsBase64(login.trim(), password));
+      const transport = await createBestTransport(db, secrets);
+      if (!transport) throw new Error("Нативный WebDAV-мост недоступен — обновите приложение до v1.6.0");
+      const local = await loadLocalSettings(db);
+      const deps: ConnectDeps = {
+        db,
+        transport,
+        secrets,
+        identity: { deviceId: local.deviceId, memberId: local.currentMemberId },
+        webdavLogin: login.trim(),
+        webdavPassword: password,
+        label: familyLabel.trim() || "Наша семья",
+      };
+      await autoBackupBeforeFirstSync(db);
+      const result = await connectNewFamily(deps);
+      await refreshAll();
+      setQrCode(result.connectionCode);
+      setView("qr");
+      toast("Семейная группа создана! Покажите QR второму телефону", "success", 5000);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось подключить Диск", "error", 6000);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // --- Подключение по коду (второе устройство) ---
+  async function doJoin(rawCode: string): Promise<void> {
+    setBusy("Подключаемся к семье…");
+    try {
+      const payload = parseConnectionCode(rawCode);
+      const db = getDb();
+      const secrets = createBestSecretStore(db);
+      await secrets.set(SECRET_WEBDAV_CREDS, credsBase64(payload.webdavLogin, payload.webdavPassword));
+      const transport = await createBestTransport(db, secrets);
+      if (!transport) throw new Error("Нативный WebDAV-мост недоступен — обновите приложение до v1.6.0");
+      const local = await loadLocalSettings(db);
+      const deps: ConnectDeps = {
+        db,
+        transport,
+        secrets,
+        identity: { deviceId: local.deviceId, memberId: local.currentMemberId },
+        webdavLogin: payload.webdavLogin,
+        webdavPassword: payload.webdavPassword,
+        label: payload.label,
+      };
+      await autoBackupBeforeFirstSync(db);
+      await joinFamily(deps, rawCode);
+      setPendingCode(rawCode);
+      const ms = await listMembers();
+      setMembers(ms);
+      const own = ms.find((m) => m.id === local.currentMemberId);
+      setJoinMemberId(own ? own.id : "__new__");
+      setNewMemberName("");
+      setView("member-select");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось подключиться", "error", 6000);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // --- Выбор участника после подключения (T2.5 п.2) ---
+  async function confirmJoin(): Promise<void> {
+    if (!pendingCode) return;
+    // Лимит активных устройств (T2.5).
+    const ds = await listDevices();
+    const active = ds.filter((d) => !d.isRevoked);
+    if (active.length > MAX_ACTIVE_DEVICES) {
+      toast(`Активных устройств уже ${active.length} — лимит ${MAX_ACTIVE_DEVICES}. Отключите неиспользуемое устройство на первом телефоне.`, "error", 7000);
+      return;
+    }
+    setBusy("Сохраняем профиль…");
+    try {
+      const db = getDb();
+      const local = await loadLocalSettings(db);
+      let memberId = joinMemberId;
+      if (memberId === "__new__") {
+        const member = await saveMember({
+          name: newMemberName.trim() || "Участник",
+          color: MEMBER_COLORS[members.length % MEMBER_COLORS.length],
+          avatarInitial: (newMemberName.trim()[0] ?? "?").toUpperCase(),
+        });
+        memberId = member.id;
+      }
+      await switchCurrentMember(db, memberId, local.deviceId);
+      await saveDevice({ id: local.deviceId, memberId, label: deviceLabel.trim() || "Телефон", platform: /Android/i.test(navigator.userAgent) ? "android" : "web" });
+      const controller = getActiveSyncController();
+      if (controller) await controller.syncNow();
+      await refreshAll();
+      setView("home");
+      toast("Готово! Данные семьи загружены", "success");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось сохранить профиль", "error", 6000);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // --- QR на первом устройстве («Подключить устройство») ---
+  async function showQr(): Promise<void> {
+    try {
+      const db = getDb();
+      const secrets = createBestSecretStore(db);
+      const familyKey = await secrets.get(SECRET_FAMILY_KEY);
+      const creds = await secrets.get(SECRET_WEBDAV_CREDS);
+      const local = await loadLocalSettings(db);
+      if (!familyKey || !creds || !local.sync) {
+        toast("Секреты подключения не найдены — переподключите синхронизацию", "error", 6000);
+        return;
+      }
+      const decoded = atob(creds);
+      const idx = decoded.indexOf(":");
+      const code = buildConnectionCode({
+        v: 1,
+        familyId: local.sync.familyId,
+        familyKey,
+        webdavLogin: local.sync.webdavLogin,
+        webdavPassword: idx >= 0 ? decoded.slice(idx + 1) : "",
+        label: local.sync.label,
+      });
+      setQrCode(code);
+      setView("qr");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось собрать код", "error", 6000);
+    }
+  }
+
+  async function doSyncNow(): Promise<void> {
+    const controller = getActiveSyncController();
+    if (!controller) return;
+    setBusy("Синхронизируем…");
+    try {
+      const res = await controller.syncNow();
+      if (res?.status === "error") toast(res.error ?? "Ошибка синхронизации", "error", 6000);
+      else if (res?.status === "ok") toast(`Готово: отправлено ${res.pushed}, получено ${res.pulled}`, "success");
+      await load();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function doFullResync(): Promise<void> {
+    if (!(await confirmRequest({ title: "Полная пересинхронизация?", message: "Все локальные данные будут заново отправлены в семью и сверены. Ничего не удаляется." }))) return;
+    setBusy("Полная пересинхронизация…");
+    try {
+      const n = await enqueueAllForSync(getDb());
+      const controller = getActiveSyncController();
+      if (controller) await controller.syncNow();
+      toast(`В очередь поставлено записей: ${n}`, "success");
+      await load();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function doRevoke(d: Device): Promise<void> {
+    if (!(await confirmRequest({ title: `Отключить «${d.label}»?`, message: "Устройство перестанет получать новые данные и не будет блокировать очистку старых. Его данные на Диске останутся до пересинхронизации.", danger: true }))) return;
+    await revokeDevice(d.id);
+    await doSyncNow();
+    toast("Устройство отключено", "success");
+    await load();
+  }
+
+  async function doDisconnect(): Promise<void> {
+    if (!(await confirmRequest({
+      title: "Отключить синхронизацию на этом устройстве?",
+      message: "Данные останутся в приложении, но новые изменения не будут уходить в семью. Пароль приложения и ключ семьи будут стёрты.",
+      danger: true,
+    }))) return;
+    await disconnectSync(getDb(), createBestSecretStore(getDb()));
+    setView("intro");
+    await load();
+    toast("Синхронизация отключена", "success");
+  }
+
+  const memberName = (id: string): string => members.find((m) => m.id === id)?.name ?? "—";
+  const sectionCls = "rounded-2xl bg-surface-1 p-4 shadow-sm";
+  const inputCls =
+    "w-full rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-main placeholder:text-faint focus:border-emerald-600 focus:outline-none";
+  const primaryBtn =
+    "w-full rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white active:bg-emerald-700 disabled:opacity-50";
+
+  if (view === "loading") return null;
+
+  // -------------------------------------------------------------------------
+  // Не подключено: интро / создание / подключение
+  // -------------------------------------------------------------------------
+  if (view === "intro") {
+    return (
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">👨‍👩‍👧 Семья и синхронизация</h2>
+        <p className="mb-3 text-xs text-muted">
+          Один бюджет на всю семью: операции мужа и жены сходятся на всех телефонах автоматически. Данные передаются
+          зашифрованными (ключ только у вас), через ваш Яндекс.Диск — без серверов и подписок.
+        </p>
+        <div className="space-y-2">
+          <button onClick={() => setView("create")} className={primaryBtn}>
+            Создать семейную группу
+          </button>
+          <button onClick={() => setView("join")} className="w-full rounded-lg bg-surface-2 py-2.5 text-sm font-semibold text-main active:bg-surface-3">
+            Подключиться по QR-коду
+          </button>
+        </div>
+        <p className="mt-3 text-[11px] text-faint">
+          Нужен Яндекс-аккаунт и ~1 минута: приложение попросит создать «пароль приложения» — покажем, где его взять.
+        </p>
+      </section>
+    );
+  }
+
+  if (view === "create") {
+    return (
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">🔑 Подключаем ваш Яндекс.Диск</h2>
+        <p className="mb-3 text-xs text-muted">
+          Шаг 1 из 1: введите логин Яндекса и «пароль приложения». Данные семьи будут храниться на вашем Диске в
+          зашифрованном виде — Яндекс видит только шифротекст.
+        </p>
+        <button onClick={() => setShowTutorial((s) => !s)} className="mb-3 w-full rounded-lg bg-surface-2 py-2 text-xs font-medium text-muted active:bg-surface-3">
+          {showTutorial ? "Скрыть инструкцию" : "Как получить пароль приложения? (~1 минута)"}
+        </button>
+        {showTutorial && (
+          <ol className="mb-3 space-y-1.5 rounded-lg bg-surface-2 p-3 text-xs text-muted">
+            <li>1. Откройте <span className="font-semibold text-main">id.yandex.ru</span> → «Безопасность».</li>
+            <li>2. Найдите «Пароли приложений» → «Создать новый пароль».</li>
+            <li>3. Выберите тип <span className="font-semibold text-main">«Файлы»</span> (Диск).</li>
+            <li>4. Придумайте название, например «Казначей», и нажмите «Создать».</li>
+            <li>5. Скопируйте показанный пароль (24 символа) и введите ниже. Логин — ваш адрес Яндекса без @yandex.ru.</li>
+          </ol>
+        )}
+        <div className="space-y-2">
+          <input className={inputCls} value={login} onChange={(e) => setLogin(e.target.value)} placeholder="Логин Яндекса (например, ivanov)" autoCapitalize="none" />
+          <input className={inputCls} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Пароль приложения (24 символа)" type="password" autoCapitalize="none" />
+          <input className={inputCls} value={familyLabel} onChange={(e) => setFamilyLabel(e.target.value)} placeholder="Название семьи" />
+          <button onClick={() => void doCreate()} disabled={busy !== null} className={primaryBtn}>
+            {busy ?? "Создать семейную группу"}
+          </button>
+          <button onClick={() => setView("intro")} className="w-full rounded-lg bg-surface-2 py-2 text-sm text-muted active:bg-surface-3">
+            Назад
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (view === "join" || view === "scan") {
+    return (
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">📲 Подключение к семье</h2>
+        <p className="mb-3 text-xs text-muted">
+          Возьмите первый телефон семьи: «Настройки → Семья и синхронизация → Подключить устройство» и отсканируйте QR
+          или вставьте текстовый код.
+        </p>
+        {view === "scan" ? (
+          <QrScanner onResult={(c) => { setCode(c); void doJoin(c); }} onError={(m) => { toast(m, "error", 6000); setView("join"); }} />
+        ) : (
+          <div className="space-y-2">
+            <textarea
+              className={`${inputCls} min-h-[72px]`}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              placeholder="Вставьте код подключения (KAZ1.…) или отсканируйте QR"
+            />
+            <button onClick={() => void doJoin(code)} disabled={busy !== null || !code.trim()} className={primaryBtn}>
+              {busy ?? "Подключиться"}
+            </button>
+          </div>
+        )}
+        {view === "join" && (
+          <button onClick={() => setView("scan")} className="mt-2 w-full rounded-lg bg-surface-2 py-2 text-sm font-medium text-main active:bg-surface-3">
+            📷 Отсканировать QR-код камерой
+          </button>
+        )}
+        <button onClick={() => setView("intro")} className="mt-2 w-full rounded-lg bg-surface-2 py-2 text-sm text-muted active:bg-surface-3">
+          Назад
+        </button>
+      </section>
+    );
+  }
+
+  if (view === "member-select") {
+    return (
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">Кто будет пользоваться этим устройством?</h2>
+        <p className="mb-3 text-xs text-muted">Выберите свой профиль из семьи или создайте новый — так операции будут помечаться вашими цветами.</p>
+        <div className="space-y-2">
+          {members.map((m) => (
+            <button
+              key={m.id}
+              onClick={() => setJoinMemberId(m.id)}
+              className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left ${joinMemberId === m.id ? "bg-emerald-600/15 ring-1 ring-emerald-600" : "bg-surface-2"}`}
+            >
+              <span className="flex h-7 w-7 items-center justify-center rounded-full text-xs font-bold text-white" style={{ backgroundColor: m.color }}>
+                {m.avatarInitial}
+              </span>
+              <span className="flex-1 text-sm text-main">{m.name}</span>
+            </button>
+          ))}
+          <button
+            onClick={() => setJoinMemberId("__new__")}
+            className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left ${joinMemberId === "__new__" ? "bg-emerald-600/15 ring-1 ring-emerald-600" : "bg-surface-2"}`}
+          >
+            <span className="flex h-7 w-7 items-center justify-center rounded-full bg-gray-400 text-xs font-bold text-white">+</span>
+            <span className="flex-1 text-sm text-main">Создать новый профиль</span>
+          </button>
+          {joinMemberId === "__new__" && (
+            <input className={inputCls} value={newMemberName} onChange={(e) => setNewMemberName(e.target.value)} placeholder="Имя, например «Жена»" />
+          )}
+          <input className={inputCls} value={deviceLabel} onChange={(e) => setDeviceLabel(e.target.value)} placeholder="Название устройства, например «Телефон жены»" />
+          <button onClick={() => void confirmJoin()} disabled={busy !== null} className={primaryBtn}>
+            {busy ?? "Завершить подключение"}
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // QR-код подключения (первое устройство) — скрыть при сворачивании
+  // -------------------------------------------------------------------------
+  if (view === "qr" && qrCode) {
+    return (
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">📲 Подключить второе устройство</h2>
+        <p className="mb-2 text-xs text-muted">
+          На втором телефоне: установить «Казначей» → «Настройки → Подключиться по QR-коду». На ПК — отсканируйте код
+          или вставьте текст.
+        </p>
+        <div className="mb-2 rounded-lg bg-amber-500/10 p-3 text-[11px] text-amber-600">
+          ⚠️ Код содержит доступ к вашему Диску. Показывайте его только членам семьи при личной встрече — не
+          пересылайте в открытых чатах. Код скрывается, если свернуть приложение.
+        </div>
+        <QrImage code={qrCode} />
+        <textarea className={`${inputCls} mt-2 min-h-[64px] text-[11px]`} value={qrCode} readOnly onFocus={(e) => e.target.select()} />
+        <button
+          onClick={() => {
+            void navigator.clipboard?.writeText(qrCode).then(() => toast("Код скопирован — вставьте в защищённый чат семьи", "success"));
+          }}
+          className="mt-2 w-full rounded-lg bg-surface-2 py-2 text-sm font-medium text-main active:bg-surface-3"
+        >
+          Скопировать код
+        </button>
+        <button onClick={() => setView("home")} className="mt-2 w-full rounded-lg bg-surface-2 py-2 text-sm text-muted active:bg-surface-3">
+          Скрыть код
+        </button>
+      </section>
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Подключено: статус (T2.6), устройства, участники
+  // -------------------------------------------------------------------------
+  if (view === "members") {
+    return (
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">👨‍👩‍👧 Участники семьи</h2>
+        <p className="mb-3 text-xs text-muted">Профиль помечает ваши операции цветным бейджем в общей ленте.</p>
+        <div className="space-y-2">
+          {members.map((m) => (
+            <div key={m.id} className="flex items-center gap-3 rounded-lg bg-surface-2 px-3 py-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-full text-xs font-bold text-white" style={{ backgroundColor: m.color }}>
+                {m.avatarInitial}
+              </span>
+              <span className="flex-1 text-sm text-main">
+                {m.name}
+                {m.id === currentMemberId && <span className="text-xs text-faint"> · это я</span>}
+              </span>
+              {m.id !== currentMemberId && (
+                <button
+                  onClick={() =>
+                    void (async () => {
+                      await switchCurrentMember(getDb(), m.id, deviceId);
+                      await load();
+                      toast(`Теперь это устройство ведёт ${m.name}`, "success");
+                    })()
+                  }
+                  className="rounded-lg bg-surface-3 px-2 py-1 text-[11px] font-medium text-main active:opacity-80"
+                >
+                  Это я
+                </button>
+              )}
+              <button onClick={() => setEditMember({ ...m })} className="p-1 text-faint active:text-muted" title="Изменить">
+                ✏️
+              </button>
+            </div>
+          ))}
+          {editMember && (
+            <div className="space-y-2 rounded-lg bg-surface-2 p-3">
+              <input
+                className={inputCls}
+                value={editMember.name}
+                onChange={(e) => setEditMember({ ...editMember, name: e.target.value, avatarInitial: (e.target.value[0] ?? "?").toUpperCase() })}
+                placeholder="Имя"
+              />
+              <div className="flex gap-2">
+                {MEMBER_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    onClick={() => setEditMember({ ...editMember, color: c })}
+                    className={`h-7 w-7 rounded-full ${editMember.color === c ? "ring-2 ring-main ring-offset-1" : ""}`}
+                    style={{ backgroundColor: c }}
+                  />
+                ))}
+              </div>
+              <button
+                onClick={() =>
+                  void (async () => {
+                    await saveMember(editMember);
+                    setEditMember(null);
+                    await load();
+                    toast("Профиль сохранён", "success");
+                  })()
+                }
+                className={primaryBtn}
+              >
+                Сохранить
+              </button>
+            </div>
+          )}
+          <button onClick={() => setView("home")} className="w-full rounded-lg bg-surface-2 py-2 text-sm text-muted active:bg-surface-3">
+            Назад
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  // view === "home"
+  const phase = status?.phase ?? "idle";
+  return (
+    <section className={sectionCls}>
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="text-base font-semibold text-main">👨‍👩‍👧 Семья и синхронизация</h2>
+        <span className={`h-3 w-3 rounded-full ${PHASE_DOT[phase]}`} title={phaseShortText(status ?? ({} as SyncStatus))} />
+      </div>
+
+      <p className="mb-1 text-sm text-main">{phaseShortText(status ?? ({ phase: "idle", queue: 0, lastSyncAt: null, outcome: null } as SyncStatus))}</p>
+      {status?.error && <p className="mb-2 text-xs text-red-500">{status.error}</p>}
+      {status && status.queue > 0 && <p className="mb-2 text-xs text-muted">В очереди: {status.queue}</p>}
+
+      <div className="mb-3 space-y-2">
+        <button onClick={() => void doSyncNow()} disabled={busy !== null} className={primaryBtn}>
+          {busy ?? "Синхронизировать сейчас"}
+        </button>
+        <div className="grid grid-cols-2 gap-2">
+          <button onClick={() => void showQr()} className="rounded-lg bg-surface-2 py-2 text-sm font-medium text-main active:bg-surface-3">
+            📲 Подключить устройство
+          </button>
+          <button onClick={() => setView("members")} className="rounded-lg bg-surface-2 py-2 text-sm font-medium text-main active:bg-surface-3">
+            👤 Участники
+          </button>
+        </div>
+        <button onClick={() => void doFullResync()} className="w-full rounded-lg bg-surface-2 py-2 text-xs text-muted active:bg-surface-3">
+          Полная пересинхронизация (Re-pull)
+        </button>
+      </div>
+
+      {/* Устройства семьи (T2.6 п.2) */}
+      <p className="mb-1 text-xs font-semibold text-muted">Устройства семьи ({devices.filter((d) => !d.isRevoked).length}/{MAX_ACTIVE_DEVICES})</p>
+      <div className="space-y-2">
+        {devices.map((d) => (
+          <div key={d.id} className={`flex items-center gap-3 rounded-lg px-3 py-2 ${d.isRevoked ? "bg-surface-2 opacity-50" : "bg-surface-2"}`}>
+            <span className="text-lg">{d.platform === "android" ? "📱" : "💻"}</span>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm text-main">
+                {d.label}
+                {d.id === deviceId && <span className="text-xs text-faint"> · это устройство</span>}
+              </p>
+              <p className="text-[11px] text-muted">
+                {memberName(d.memberId)} · был(а) {relativeTime(d.lastSeenAt)}
+                {d.isRevoked ? " · отключено" : ""}
+              </p>
+            </div>
+            {!d.isRevoked && d.id === deviceId && (editingDeviceId === d.id ? (
+              <div className="flex w-full items-center gap-2">
+                <input
+                  className="flex-1 rounded-lg border border-line bg-surface-3 px-2 py-1 text-sm text-main"
+                  value={deviceLabelDraft}
+                  onChange={(e) => setDeviceLabelDraft(e.target.value)}
+                  placeholder="Название устройства"
+                />
+                <button
+                  onClick={() =>
+                    void (async () => {
+                      if (deviceLabelDraft.trim()) {
+                        await saveDevice({ id: d.id, label: deviceLabelDraft.trim() });
+                        toast("Название обновлено", "success");
+                      }
+                      setEditingDeviceId(null);
+                      await load();
+                    })()
+                  }
+                  className="rounded-lg bg-emerald-600 px-2 py-1 text-xs font-semibold text-white"
+                >
+                  ОК
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => {
+                  setEditingDeviceId(d.id);
+                  setDeviceLabelDraft(d.label);
+                }}
+                className="p-1 text-faint active:text-muted"
+                title="Переименовать"
+              >
+                ✏️
+              </button>
+            ))}
+            {!d.isRevoked && (
+              <button onClick={() => void doRevoke(d)} className="p-1 text-faint active:text-red-500" title="Отключить устройство">
+                🚫
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+
+      <button onClick={() => void doDisconnect()} className="mt-3 w-full rounded-lg bg-surface-2 py-2 text-xs text-red-500 active:bg-surface-3">
+        Отключить синхронизацию на этом устройстве
+      </button>
+    </section>
+  );
+}

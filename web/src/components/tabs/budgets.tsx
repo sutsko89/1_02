@@ -15,8 +15,10 @@ import { todayIso } from "@/domain/format";
 import { TOTAL_BUDGET_CATEGORY_ID, budgetTier, effectiveLimit, getBudgetPeriod, isPeriodLocked, periodFromMonthKey, spentForBudget } from "@/domain/budgets";
 import { TRANSFER_FEE_CATEGORY_ID } from "@/domain/balance";
 import { categoryIcon } from "@/domain/category-visuals";
+import { filterTxByScope } from "@/domain/sync/scope";
+import { ScopeFilter } from "@/db/schema";
 import { deleteCategory, listAccounts, listCategories, listTransactions, upsertBudget } from "@/db/repo";
-import { getAll, loadFamilySettings, STORE } from "@/db/db";
+import { getAll, loadFamilySettings, loadLocalSettings, STORE } from "@/db/db";
 
 const MONTH_KEYS_BACK = 12;
 
@@ -61,7 +63,14 @@ export function BudgetsTab(): ReactNode {
     setBudgets(budgetItems.filter((b) => b.categoryId !== TOTAL_BUDGET_CATEGORY_ID));
     setTotalBudget(budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID) ?? null);
     const range = periodFromMonthKey(monthKey, day);
-    const txs = await listTransactions({ dateFrom: range.from, dateTo: range.to });
+    const rawTxs = await listTransactions({ dateFrom: range.from, dateTo: range.to });
+    // Этап 2 (T2.4): единый ScopeFilter в бюджетах (дефолт из FamilySettings).
+    const [accs, local] = await Promise.all([listAccounts(), loadLocalSettings(getDb())]);
+    const budgetScope = (fs.defaultScopeFilter as ScopeFilter) || "shared_and_mine";
+    const txs =
+      budgetScope !== "all_family"
+        ? filterTxByScope(rawTxs as EnrichedTx[], accs, local.currentMemberId, budgetScope)
+        : (rawTxs as EnrichedTx[]);
     const rates = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates);
     // Общий бюджет: расходы + комиссии переводов.
     const total = spentForBudget(txs as EnrichedTx[], { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID)?.currency ?? fs.baseCurrency }, rates);

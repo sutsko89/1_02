@@ -648,6 +648,7 @@ export function AccountDialog({
   const [icon, setIcon] = useState("💳");
   const [initialBalance, setInitialBalance] = useState("");
   const [isActive, setIsActive] = useState(true);
+  const [visibility, setVisibility] = useState<"shared" | "personal">("shared");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -659,11 +660,13 @@ export function AccountDialog({
       setIcon(account.icon || "💳");
       setInitialBalance(fromMinor(account.initialBalanceMinor).toString());
       setIsActive(!account.isArchived);
+      setVisibility(account.visibility ?? "shared");
     } else {
       setName("");
       setIcon("💳");
       setInitialBalance("");
       setIsActive(true);
+      setVisibility("shared");
     }
   }, [open, account]);
 
@@ -700,6 +703,7 @@ export function AccountDialog({
         initialBalanceMinor,
         isArchived: !isActive,
         currency: account?.currency,
+        visibility,
       });
       onSaved();
       onClose();
@@ -752,6 +756,32 @@ export function AccountDialog({
                 </button>
               ))}
             </div>
+          </div>
+          <div>
+            <label className={LABEL_CLS}>Видимость счёта (T2.4)</label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setVisibility("shared")}
+                className={`rounded-lg py-2 text-sm font-medium transition ${
+                  visibility === "shared" ? "bg-emerald-600 text-white" : "bg-surface-2 text-muted active:bg-surface-3"
+                }`}
+              >
+                Общий — видит вся семья
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibility("personal")}
+                className={`rounded-lg py-2 text-sm font-medium transition ${
+                  visibility === "personal" ? "bg-emerald-600 text-white" : "bg-surface-2 text-muted active:bg-surface-3"
+                }`}
+              >
+                Личный — только я
+              </button>
+            </div>
+            <p className="mt-1 text-[11px] text-faint">
+              Личные счета скрыты у других участников (фильтр «Общие и мои» по умолчанию). Смена участника — в Настройках.
+            </p>
           </div>
           <div>
             <label className={LABEL_CLS}>Начальный баланс</label>

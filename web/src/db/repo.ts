@@ -12,6 +12,7 @@ import {
   Account,
   Budget,
   Category,
+  Device,
   FamilySettings,
   LocalDeviceSettings,
   Member,
@@ -817,6 +818,58 @@ export async function saveLastUsedAccount(
     ...local,
     lastUsedAccountByType: { ...local.lastUsedAccountByType, [type]: accountId },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Members и Devices (T2.4/T2.6): профили участников и устройства семьи
+// ---------------------------------------------------------------------------
+
+export async function listMembers(): Promise<Member[]> {
+  const all = await getAll<Member>(getDb(), STORE.members);
+  return all.filter((m) => !m.deletedAt).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function saveMember(input: Partial<Member> & { id?: string }): Promise<Member> {
+  const existing = input.id ? await getOne<Member>(getDb(), STORE.members, input.id) : undefined;
+  const member = stamp({
+    ...(existing ?? {}),
+    ...input,
+    id: input.id ?? uuid(),
+    name: (input.name ?? existing?.name ?? "").trim() || "Участник",
+    color: input.color ?? existing?.color ?? "#0EA5E9",
+    avatarInitial: (input.avatarInitial ?? existing?.avatarInitial ?? "?").slice(0, 1).toUpperCase(),
+  } as Member) as Member;
+  await putWithOutbox(getDb(), STORE.members, member, member.id, member.updatedAt);
+  return member;
+}
+
+export async function listDevices(): Promise<Device[]> {
+  const all = await getAll<Device>(getDb(), STORE.devices);
+  return all.filter((d) => !d.deletedAt);
+}
+
+export async function saveDevice(input: Partial<Device> & { id?: string }): Promise<Device> {
+  const existing = input.id ? await getOne<Device>(getDb(), STORE.devices, input.id) : undefined;
+  const device = stamp({
+    ...(existing ?? {}),
+    ...input,
+    id: input.id ?? uuid(),
+    memberId: input.memberId ?? existing?.memberId ?? requireCtx().authorId,
+    label: (input.label ?? existing?.label ?? "Устройство").trim() || "Устройство",
+    platform: input.platform ?? existing?.platform ?? "web",
+    lastSeenAt: input.lastSeenAt ?? existing?.lastSeenAt ?? nowUtc(),
+    isRevoked: input.isRevoked ?? existing?.isRevoked ?? false,
+  } as Device) as Device;
+  await putWithOutbox(getDb(), STORE.devices, device, device.id, device.updatedAt);
+  return device;
+}
+
+/** «Отключить устройство» (T2.6): isRevoked = true, из кворума компактации исключено. */
+export async function revokeDevice(id: string): Promise<void> {
+  const existing = await getOne<Device>(getDb(), STORE.devices, id);
+  if (!existing) return;
+  const revoked = stamp({ ...existing, isRevoked: true }) as Device;
+  await putWithOutbox(getDb(), STORE.devices, revoked, revoked.id, revoked.updatedAt);
 }
 
 // ---------------------------------------------------------------------------

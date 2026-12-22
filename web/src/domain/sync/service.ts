@@ -54,6 +54,8 @@ import {
 } from "./webdav";
 
 export const DISK_ROOT = "Kaznachei";
+/** Лимит активных устройств семьи (ТЗ раздел 2; T2.5). */
+export const MAX_ACTIVE_DEVICES = 10;
 export const SECRET_FAMILY_KEY = "sync:family_key";
 /** base64("login:пароль приложения") — на Android живёт в EncryptedSharedPreferences. */
 export const SECRET_WEBDAV_CREDS = "sync:webdav_creds";
@@ -158,7 +160,8 @@ export interface SyncConfig {
   label: string;
 }
 
-function credsBase64(login: string, password: string): string {
+/** base64("login:password приложения") — формат ключа SECRET_WEBDAV_CREDS. */
+export function credsBase64(login: string, password: string): string {
   return btoa(unescape(encodeURIComponent(`${login}:${password}`)));
 }
 

@@ -2,14 +2,24 @@
 
 /** Вкладка «Статистика» (реплика v1.4.0, деньги в amountMinor). */
 import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
-import { EnrichedTx } from "@/types-ui";
+import { EnrichedTx, Account } from "@/types-ui";
 import { CHART_COLORS, localIso, monthLabel, todayIso } from "@/domain/format";
 import { formatMoney } from "@/domain/money";
 import { expensesByCategory, totalsByType, TRANSFER_FEE_CATEGORY_ID } from "@/domain/balance";
-import { listTransactions } from "@/db/repo";
-import { loadFamilySettings } from "@/db/db";
+import { filterTxByScope } from "@/domain/sync/scope";
+import { ScopeFilter } from "@/db/schema";
+import { listAccounts, listTransactions } from "@/db/repo";
+import { loadFamilySettings, loadLocalSettings } from "@/db/db";
 
 type StatsPeriod = "month" | "quarter" | "half" | "year" | "all";
+
+/** Единый ScopeFilter (T2.4): те же варианты, что на «Операциях». */
+const SCOPE_OPTIONS: Array<{ value: ScopeFilter; label: string }> = [
+  { value: "shared_and_mine", label: "Общие и мои" },
+  { value: "shared_only", label: "Только общие" },
+  { value: "all_family", label: "Вся семья" },
+  { value: "mine_only", label: "Только мои" },
+];
 
 const PERIOD_LABELS: Record<StatsPeriod, string> = {
   month: "Месяц",
@@ -44,19 +54,36 @@ export function StatisticsTab(): ReactNode {
   const [txs, setTxs] = useState<EnrichedTx[]>([]);
   const [baseCurrency, setBaseCurrency] = useState("RUB");
   const [loading, setLoading] = useState(true);
+  // Этап 2 (T2.4): единый ScopeFilter в аналитике.
+  const [scope, setScope] = useState<ScopeFilter | "">("");
+  const [accounts, setAccounts] = useState<Pick<Account, "id" | "visibility" | "ownerMemberId">[]>([]);
+  const [currentMemberId, setCurrentMemberId] = useState("");
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    const range = statsRange(period);
-    const items = await listTransactions({
-      dateFrom: range.from || undefined,
-      dateTo: range.to || undefined,
-    });
-    const fs = await loadFamilySettings(loadDb());
-    setTxs(items);
-    setBaseCurrency(fs.baseCurrency || "RUB");
-    setLoading(false);
-  }, [period]);
+  const load = useCallback(
+    async (scopeOverride?: ScopeFilter | "") => {
+      setLoading(true);
+      const range = statsRange(period);
+      const [items, accs, local, fs] = await Promise.all([
+        listTransactions({
+          dateFrom: range.from || undefined,
+          dateTo: range.to || undefined,
+        }),
+        listAccounts(),
+        loadLocalSettings(loadDb()),
+        loadFamilySettings(loadDb()),
+      ]);
+      const effScope = (scopeOverride ?? scope) as ScopeFilter | "";
+      setAccounts(accs);
+      setCurrentMemberId(local.currentMemberId);
+      setScope((prev) => prev || (fs.defaultScopeFilter as ScopeFilter) || "shared_and_mine");
+      const finalScope = effScope || (fs.defaultScopeFilter as ScopeFilter) || "shared_and_mine";
+      const visible = finalScope !== "all_family" ? filterTxByScope(items, accs, local.currentMemberId, finalScope) : items;
+      setTxs(visible);
+      setBaseCurrency(fs.baseCurrency || "RUB");
+      setLoading(false);
+    },
+    [period, scope],
+  );
 
   useEffect(() => {
     load().catch(() => setLoading(false));
@@ -161,6 +188,20 @@ export function StatisticsTab(): ReactNode {
 
   return (
     <div className="mx-auto max-w-md px-4 py-4">
+      <div className="no-scrollbar mb-2 flex gap-2 overflow-x-auto pb-1">
+        {SCOPE_OPTIONS.map((s) => (
+          <button
+            key={s.value}
+            onClick={() => {
+              setScope(s.value);
+              void load(s.value);
+            }}
+            className={scope === s.value ? chipOn : chipOff}
+          >
+            {s.label}
+          </button>
+        ))}
+      </div>
       <div className="no-scrollbar mb-4 flex gap-2 overflow-x-auto pb-1">
         {(["month", "quarter", "half", "year", "all"] as StatsPeriod[]).map((p) => (
           <button key={p} onClick={() => setPeriod(p)} className={period === p ? chipOn : chipOff}>
