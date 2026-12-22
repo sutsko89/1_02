@@ -83,7 +83,12 @@ export function createBridgeTransport(): SyncTransport | null {
       const b = bridge as unknown as {
         webdavRequest(method: string, path: string, bodyB64?: string): string;
       };
-      const raw = b.webdavRequest(method, path, body ? bytesToBase64(body) : undefined);
+      // v1.7.2 (P0 живого теста): при GET без тела в мост уходит "", а НЕ undefined —
+      // @JavascriptInterface в Android WebView превращает JS undefined в СТРОКУ
+      // "undefined", и Base64.decode("undefined") бросал IllegalArgumentException
+      // («Скачивание …: Некорректное тело запроса»). Пустая строка — честный
+      // «тела нет» для моста.
+      const raw = b.webdavRequest(method, path, body ? bytesToBase64(body) : "");
       let result: BridgeWebDavResult;
       try {
         result = JSON.parse(raw) as BridgeWebDavResult;
@@ -129,7 +134,9 @@ export function createGdriveBridgeTransport(): SyncTransport | null {
       const b = bridge as unknown as {
         gdriveRequest(method: string, path: string, bodyB64?: string): string;
       };
-      const raw = b.gdriveRequest(method, path, body ? bytesToBase64(body) : undefined);
+      // v1.7.2 (P0 живого теста): "" вместо undefined — см. комментарий выше
+      // ("undefined" как строка ронял Base64.decode на нативной стороне).
+      const raw = b.gdriveRequest(method, path, body ? bytesToBase64(body) : "");
       let result: BridgeGdriveResult;
       try {
         result = JSON.parse(raw) as BridgeGdriveResult;
