@@ -77,9 +77,7 @@ public class KaznacheiBridge {
             new HashSet<>(Arrays.asList("PROPFIND", "GET", "PUT", "DELETE", "MKCOL"));
     private static final long MAX_WEBDAV_RESPONSE_BYTES = 10L * 1024 * 1024;
     private static final long MAX_WEBDAV_BODY_BYTES = 8L * 1024 * 1024;
-    private static final int WEBDAV_CONNECT_TIMEOUT_MS = 15_000;
-    private static final int WEBDAV_READ_TIMEOUT_MS = 30_000;
-    private static final int WEBDAV_MAX_REDIRECTS = 3;
+    // v1.6.1: таймауты/лимит редиректов WebDAV переехали в WebDavClient (OkHttp).
     /** Ключ EncryptedSharedPreferences: base64("login:password приложения"). */
     public static final String KEY_WEBDAV_CREDS = "sync:webdav_creds";
     private static final String SECURE_PREFS_FILE = "kaznachei_secure";
@@ -105,6 +103,9 @@ public class KaznacheiBridge {
 
     private final MainActivity activity;
     private PendingSave pendingSave;
+    /** v1.6.1: кеш OkHttp-клиента WebDAV (пересоздаётся при смене кред). */
+    private WebDavClient webDavClient;
+    private String webDavCreds;
 
     KaznacheiBridge(MainActivity activity) {
         this.activity = activity;
@@ -239,7 +240,7 @@ public class KaznacheiBridge {
         // Пустой путь допустим только для PROPFIND корня Диска (probe доступности).
         if (path == null
                 || (path.isEmpty() && !"PROPFIND".equals(method))
-                || (!path.isEmpty() && (path.startsWith("/") || path.contains("..") || path.length() > 600 || !isAsciiPrintable(path)))) {
+                || (!path.isEmpty() && !WebDavClient.isValidPath(path))) {
             return "{\"status\":0,\"error\":\"Некорректный путь WebDAV\"}";
         }
         String creds = secureGet(KEY_WEBDAV_CREDS);
@@ -257,71 +258,20 @@ public class KaznacheiBridge {
                 return "{\"status\":0,\"error\":\"Некорректное тело запроса\"}";
             }
         }
-        HttpURLConnection connection = null;
-        try {
-            String currentPath = path;
-            for (int redirects = 0; redirects <= WEBDAV_MAX_REDIRECTS; redirects++) {
-                connection = (HttpURLConnection) new URL(WEBDAV_BASE + currentPath).openConnection();
-                connection.setInstanceFollowRedirects(false);
-                connection.setConnectTimeout(WEBDAV_CONNECT_TIMEOUT_MS);
-                connection.setReadTimeout(WEBDAV_READ_TIMEOUT_MS);
-                connection.setRequestProperty("Authorization", "Basic " + creds);
-                connection.setRequestProperty("User-Agent", "Kaznachei/" + BuildConfig.VERSION_NAME);
-                // PROPFIND каталога: Depth 1 (список файлов; для probe лишние записи игнорируются).
-                if ("PROPFIND".equals(method)) {
-                    connection.setRequestProperty("Depth", "1");
-                }
-                if ("PUT".equals(method) && body != null && body.length > 0) {
-                    connection.setDoOutput(true);
-                    connection.setRequestProperty("Content-Type", "application/octet-stream");
-                    try (OutputStream os = connection.getOutputStream()) {
-                        os.write(body);
-                    }
-                }
-                final int code = connection.getResponseCode();
-                if (code >= 300 && code < 400) {
-                    String location = connection.getHeaderField("Location");
-                    connection.disconnect();
-                    connection = null;
-                    if (redirects < WEBDAV_MAX_REDIRECTS && location != null && location.startsWith(WEBDAV_BASE)) {
-                        currentPath = location.substring(WEBDAV_BASE.length());
-                        continue;
-                    }
-                    return "{\"status\":0,\"error\":\"Перенаправление вне allowlist WebDAV\"}";
-                }
-                if (code >= 200 && code < 300 && ("GET".equals(method) || "PROPFIND".equals(method))) {
-                    try (InputStream in = connection.getInputStream()) {
-                        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                        byte[] chunk = new byte[8192];
-                        long total = 0;
-                        int read;
-                        while ((read = in.read(chunk)) != -1) {
-                            total += read;
-                            if (total > MAX_WEBDAV_RESPONSE_BYTES) {
-                                return "{\"status\":0,\"error\":\"Ответ больше 10 МБ\"}";
-                            }
-                            buffer.write(chunk, 0, read);
-                        }
-                        return "{\"status\":" + code + ",\"bodyBase64\":\""
-                                + Base64.encodeToString(buffer.toByteArray(), Base64.NO_WRAP) + "\"}";
-                    }
-                }
-                return "{\"status\":" + code + "}";
-            }
-            return "{\"status\":0,\"error\":\"Превышено число перенаправлений\"}";
-        } catch (Exception e) {
-            return "{\"status\":0,\"error\":\"Сеть недоступна: " + jsonEscape(String.valueOf(e.getMessage())) + "\"}";
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
+        // v1.6.1: HTTP выполняет WebDavClient на OkHttp — HttpURLConnection
+        // не умеет PROPFIND/MKCOL (и в v1.6.0 setRequestMethod вообще не
+        // вызывался: все 5 методов уходили как GET, Яндекс отвечал 405).
+        // Клиент кешируется (пул соединений OkHttp), пересоздаётся при смене кред.
+        WebDavClient client = webDavClient(creds);
+        return client.request(method, path, body);
     }
 
-    private static boolean isAsciiPrintable(String s) {
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c < 0x21 || c > 0x7E) return false;
+    private WebDavClient webDavClient(String creds) {
+        if (webDavClient == null || !creds.equals(webDavCreds)) {
+            webDavCreds = creds;
+            webDavClient = new WebDavClient(creds, "Kaznachei/" + BuildConfig.VERSION_NAME);
         }
-        return true;
+        return webDavClient;
     }
 
     /** Минимальное JSON-экранирование для коротких сообщений об ошибке. */
