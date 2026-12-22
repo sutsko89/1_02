@@ -76,7 +76,7 @@ describe("маркеры факта (T3.2.2)", () => {
         tx({ id: "2", date: "2026-12-10", type: "expense", amountMinor: 30000 }),
         tx({ id: "3", date: "2026-12-11", type: "expense", amountMinor: 120000, currency: "USD", baseCurrencyCode: "RUB", exchangeRateToBase: 90 }),
         // перевод не считается тратой календаря
-        tx({ id: "4", date: "2026-12-12", type: "transfer", amountMinor: 5000, toAccountId: "b" } as CalendarFactTx),
+        tx({ id: "4", date: "2026-12-12", type: "transfer", amountMinor: 5000, toAccountId: "b" }),
         // tombstone исключён
         tx({ id: "5", date: "2026-12-13", type: "expense", amountMinor: 9999, deletedAt: "2026-12-14T00:00:00Z" }),
       ],
@@ -148,7 +148,7 @@ describe("dayFacts (T3.2.3)", () => {
     const facts = dayFacts(
       [
         tx({ id: "1", date: "2026-12-10", type: "expense", amountMinor: 100 }),
-        tx({ id: "2", date: "2026-12-10", type: "transfer", amountMinor: 100, toAccountId: "b" } as CalendarFactTx),
+        tx({ id: "2", date: "2026-12-10", type: "transfer", amountMinor: 100, toAccountId: "b" }),
         tx({ id: "3", date: "2026-12-10", type: "expense", amountMinor: 100, deletedAt: "x" }),
         tx({ id: "4", date: "2026-12-11", type: "income", amountMinor: 100 }),
       ],

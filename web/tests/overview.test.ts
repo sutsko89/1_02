@@ -13,7 +13,7 @@ import {
   type FreeToSpendInput,
 } from "@/domain/overview";
 import { getBudgetPeriod } from "@/domain/budgets";
-import { Budget, RecurringRule, ScopeFilter } from "@/db/schema";
+import { Account, Budget, RecurringRule, ScopeFilter } from "@/db/schema";
 
 const baseMeta = {
   updatedAt: "2026-12-20T09:00:00.000Z",

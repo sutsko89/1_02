@@ -87,7 +87,7 @@ describe("refreshAutoRatesFromCbr (T3.6.1)", () => {
   it("HTTP-ошибка fetch и мост null → честная ошибка без записи", async () => {
     const saved: Array<{ from: string; to: string; rate: number }> = [];
     fetchMock.mockResolvedValue({ ok: false, status: 503 });
-    const r1 = await refreshAutoRatesFromCbr("RUB", async () => saved.push(...[]), null);
+    const r1 = await refreshAutoRatesFromCbr("RUB", async () => undefined, null);
     expect(r1.ok).toBe(false);
     expect(r1.error).toBeTruthy();
     expect(saved).toHaveLength(0);
@@ -138,7 +138,7 @@ describe("auto-курсы НЕ синхронизируются (T3.6.1)", () =>
     for (const r of rates) {
       expect(isSyncableEntity(STORE.exchangeRates, r as unknown as Record<string, unknown>)).toBe(false);
     }
-    expect(filterBatchChanges([{ store: STORE.exchangeRates, entity: rates[0] as unknown as Record<string, unknown> }])).toHaveLength(0);
+    expect(filterBatchChanges([{ store: STORE.exchangeRates, entity: rates[0] as unknown as import("@/db/schema").SyncableEntity }])).toHaveLength(0);
   });
 });
 
