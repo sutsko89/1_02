@@ -1,5 +1,34 @@
 # Release Notes — Казначей
 
+## v1.7.0
+
+**Google Диск — основной бесплатный транспорт синхронизации (Яндекс.Диск закрыл бесплатный WebDAV с 22.06.2026 — HTTP 402 без подписки Яндекс 360). Тот же протокол: immutable-батчи, E2E AES-256-GCM, LWW-слияние, QR-подключение. Плюс закрыты 6 хвостов ревью v1.6.1. Установка поверх v1.6.x без потери данных (тот же ключ подписи). versionCode 12.**
+
+### Синхронизация: Google Диск (бесплатно, без бэкенда)
+
+- **«Настройки → Подключить Google Диск (бесплатно)» — главный путь создания семьи.** Вход Google через Chrome Custom Tab + PKCE (S256) + loopback redirect `127.0.0.1`; refresh-токен — в EncryptedSharedPreferences, access-токен живёт в памяти и обновляется автоматически; JS токен не видит;
+- scope строго **`drive.file`** (non-sensitive — без CASA-аудита): приложение видит только папку `Kaznachei/<familyId>`, созданную им самим. НЕ используются `drive` и `drive.appfolder` (квотный лимит appDataFolder 100 МБ);
+- **нативный клиент `GoogleDriveClient`** (OkHttp, без android.* в HTTP-пути, JVM-тесты): виртуальные WebDAV-методы PROPFIND/GET/PUT/DELETE/MKCOL переводятся в Drive REST v3 (files.list / files.get?alt=media / upload multipart|media / files.delete / files.create с mimeType folder); дедуп папок/файлов — поиск по `name + 'parentId' in parents and trashed = false` перед созданием (повторные PUT/MKCOL не плодят дублей), кеш путь→fileId сбрасывается при 404;
+- OAuth-архитектура для `drive.file`: два телефона работают с ОДНОЙ папкой через **общий refresh-токен** (один OAuth-клиент + один Google-аккаунт): QR-код несёт `{familyId, familyKey, label, provider: "gdrive", rootFolderId, refreshToken}` — второе устройство подключается без ввода пароля Google; предупреждение QR уточнено: доступ только к папке «Казначей», отозвать — myaccount.google.com/permissions; QR по-прежнему скрывается при сворачивании;
+- **HTTP Date ответа Google API** возвращается в JSON — дрейф часов (T2.7) считается честно, по серверному времени;
+- при `401 invalid_grant` — понятное сообщение «Доступ к Google Диску отозван — подключите заново» и остановка планировщика (как revoked); повторный вход возобновляет синхронизацию без перезапуска приложения;
+- allowlist доменов: строго `https://www.googleapis.com/` и `https://oauth2.googleapis.com/` (отдельно от WebDAV и от обновлений), редиректы только внутри allowlist (макс. 3, метод и тело сохраняются), таймауты 15/30/30 с, лимит ответа 10 МБ;
+- `GDRIVE_CLIENT_ID`/`GDRIVE_CLIENT_SECRET` передаются только через GitHub Secrets → BuildConfig (в git не коммятся); без них приложение честно сообщает о незавершённой настройке. Разовая настройка описана в **docs/gdrive-setup.md** (Google Drive API → consent screen External + scope drive.file + **Publishing status: In Production** → OAuth client Desktop → Secrets);
+- **Яндекс.Диск остался дополнительным вариантом** («Другой вариант: Яндекс.Диск (нужен Яндекс 360)») для владельцев подписки и своего WebDAV-сервера; HTTP 402 объясняется по-человечески: «Яндекс.Диск требует платную подписку Яндекс 360 для WebDAV. Выберите Google Диск — он бесплатный».
+
+### Хвосты ревью v1.6.1 (6 шт.)
+
+1. **WebDavClient**: пустое тело — `RequestBody.create(new byte[0], null)` вместо анонимного: уходят ровные `Content-Length: 0`, а не `Transfer-Encoding: chunked` (регресс-тест на заголовки);
+2. **CI**: в ci.yml/release.yml добавлен `gradle :app:testDebugUnitTest` (JVM-тесты WebDavClient/GdriveOAuth/GoogleDriveClient реально гоняются) и `npm run check:css` (проверка CSS-сборки) после `next build`;
+3. **SyncIndicator**: в `driftWarning(...)` передаётся `status.outcome`, а не весь `status` — предупреждение о дрейфе часов в попапе индикатора снова показывается;
+4. **Переподключение без перезапуска**: после disconnect (или revoked) планировщик возобновляется при новом подключении семьи (`controller.resume()` при create/join);
+5. **Лимит 10 устройств — по данным облака**: `joinFamily` проверяет `MAX_ACTIVE_DEVICES` по указателям `pointers/` + Device-сущностям снапшота (отозванные фильтруются), ДО сохранения ключа семьи и первого push — раньше на новом устройстве локальный список пуст и проверка всегда проходила;
+6. **Back-навигация вложенных шторок**: каждая открытая шторка/диалог получает СВОЮ запись истории (токен в state вместо общего флага) — программное закрытие внутренней больше не съедает запись внешней; `useBackClose` подключён к ConfirmHost и ChoiceHost (Back = «Отмена», ничего не выполняет).
+
+### Тесты
+
+Всего web/: 187 (+12: 6 на провайдеров KAZ1-кода и 402, 2 сценария облачного лимита устройств). Android: 29 JVM-тестов (+18: GoogleDriveClientTest 13 — OAuth refresh/кеш токена, invalid_grant→revoked, дедуп MKCOL/PUT, GET/PUT/DELETE, PROPFIND→multistatus, HTTP Date, редиректы allowlist, лимит 10 МБ, 401→retry, валидация путей, resolveOrCreateRoot; GdriveOAuthTest 5 — PKCE S256, authUrl offline+consent+drive.file, обмен кода/refresh с client_secret). Итого 216.
+
 ## v1.6.1
 
 **Ревизия v1.6.0: восстановлена настоящая сборка Tailwind (62 пропавших UI-класса), WebDAV-мост переписан на OkHttp (реальные PROPFIND/MKCOL вместо GET), честный кворум компактации и цепочка снапшотов, дрейф часов по HTTP Date сервера, 11 новых JVM-тестов нативного клиента + 3 новых стресс-сценария синка. Установка поверх v1.6.0 без потери данных (тот же ключ подписи).**
