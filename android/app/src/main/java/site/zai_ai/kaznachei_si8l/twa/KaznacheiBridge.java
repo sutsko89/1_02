@@ -236,8 +236,10 @@ public class KaznacheiBridge {
         if (method == null || !WEBDAV_METHODS.contains(method)) {
             return "{\"status\":0,\"error\":\"Метод не входит в allowlist WebDAV\"}";
         }
-        if (path == null || path.isEmpty() || path.startsWith("/") || path.contains("..")
-                || path.length() > 600 || !isAsciiPrintable(path)) {
+        // Пустой путь допустим только для PROPFIND корня Диска (probe доступности).
+        if (path == null
+                || (path.isEmpty() && !"PROPFIND".equals(method))
+                || (!path.isEmpty() && (path.startsWith("/") || path.contains("..") || path.length() > 600 || !isAsciiPrintable(path)))) {
             return "{\"status\":0,\"error\":\"Некорректный путь WebDAV\"}";
         }
         String creds = secureGet(KEY_WEBDAV_CREDS);
