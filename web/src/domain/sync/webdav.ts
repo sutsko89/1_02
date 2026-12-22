@@ -26,6 +26,11 @@ export interface TransportResponse {
   body?: Uint8Array;
   /** Короткая причина сетевого сбоя (не HTTP-код). */
   error?: string;
+  /**
+   * v1.6.1: HTTP-заголовок Date сервера (мс epoch). Нужен для честного
+   * подсчёта дрейфа часов (T2.7): серверное время, а не createdAt батчей.
+   */
+  dateMs?: number;
 }
 
 export interface SyncTransport {
@@ -49,6 +54,8 @@ export function assertAllowedPath(path: string): void {
 interface BridgeWebDavResult {
   status: number;
   bodyBase64?: string | null;
+  /** v1.6.1: RAW HTTP-заголовок Date сервера — для честного дрейфа часов. */
+  date?: string;
   error?: string;
 }
 
@@ -78,9 +85,11 @@ export function createBridgeTransport(): SyncTransport | null {
         return { status: 0, error: "Некорректный ответ нативного моста" };
       }
       if (result.error) return { status: result.status ?? 0, error: result.error };
+      const dateMs = result.date ? Date.parse(result.date) : NaN;
       return {
         status: result.status,
         body: result.bodyBase64 ? base64ToBytes(result.bodyBase64) : undefined,
+        dateMs: Number.isFinite(dateMs) ? dateMs : undefined,
       };
     },
   };
@@ -107,7 +116,9 @@ export function createFetchTransport(credsBase64: string): SyncTransport {
         const buf = res.status >= 200 && res.status < 300 && method !== "PUT" && method !== "MKCOL" && method !== "DELETE"
           ? new Uint8Array(await res.arrayBuffer())
           : undefined;
-        return { status: res.status, body: buf };
+        const dateHeader = res.headers.get("Date");
+        const dateMs = dateHeader ? Date.parse(dateHeader) : NaN;
+        return { status: res.status, body: buf, dateMs: Number.isFinite(dateMs) ? dateMs : undefined };
       } catch (e) {
         return {
           status: 0,

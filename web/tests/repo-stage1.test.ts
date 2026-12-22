@@ -309,3 +309,41 @@ describe("v1.5.1 — tombstones вместо жёсткого удаления (
     expect(raw.find((b) => b.categoryId === categoryId)?.deletedAt).not.toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// v1.6.1 — saveAccount больше не затирает visibility/ownerMemberId из input
+// (баг v1.6.0: personal-счёт из формы молча сохранялся как shared).
+// ---------------------------------------------------------------------------
+describe("v1.6.1 — personal-счета (T2.4)", () => {
+  it("создание счёта с visibility=personal сохраняет visibility и ownerMemberId", async () => {
+    const { saveAccount, listAccounts } = await import("@/db/repo");
+    const acc = await saveAccount({ name: "Личная карта", type: "debit", currency: "RUB", visibility: "personal" });
+    expect(acc.visibility).toBe("personal");
+    expect(acc.ownerMemberId).toBe("member-1");
+    const fromList = (await listAccounts()).find((a) => a.id === acc.id);
+    expect(fromList?.visibility).toBe("personal");
+    expect(fromList?.ownerMemberId).toBe("member-1");
+  });
+
+  it("явный ownerMemberId из input не затирается", async () => {
+    const { saveAccount } = await import("@/db/repo");
+    const acc = await saveAccount({ name: "Счёт жены", type: "cash", currency: "RUB", ownerMemberId: "member-2" });
+    expect(acc.ownerMemberId).toBe("member-2");
+    expect(acc.visibility).toBe("shared"); // дефолт при отсутствии input.visibility
+  });
+
+  it("редактирование не сбрасывает personal → shared при частичном обновлении", async () => {
+    const { saveAccount } = await import("@/db/repo");
+    const acc = await saveAccount({ name: "Личный", type: "debit", currency: "RUB", visibility: "personal" });
+    const updated = await saveAccount({ id: acc.id, name: "Личный (переименован)" });
+    expect(updated.visibility).toBe("personal");
+    expect(updated.ownerMemberId).toBe("member-1");
+  });
+
+  it("редактирование может вернуть shared", async () => {
+    const { saveAccount } = await import("@/db/repo");
+    const acc = await saveAccount({ name: "Был личный", type: "debit", currency: "RUB", visibility: "personal" });
+    const updated = await saveAccount({ id: acc.id, visibility: "shared" });
+    expect(updated.visibility).toBe("shared");
+  });
+});

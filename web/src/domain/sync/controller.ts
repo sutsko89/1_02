@@ -11,6 +11,7 @@ import { STORE, getOne, outboxEntries, putOne, loadLocalSettings } from "@/db/db
 import { LocalDeviceSettings, SyncOutcome } from "@/db/schema";
 import { getBridge } from "@/domain/bridge";
 import { buildBackupJson } from "@/domain/backup";
+import { localTodayIso } from "@/domain/format";
 import { saveOrDownload } from "@/domain/bridge";
 import { SyncScheduler } from "./scheduler";
 import {
@@ -103,6 +104,8 @@ export interface SyncController {
   status(): Promise<SyncStatus>;
   /** Остановка (отключение синка). */
   dispose(): void;
+  /** v1.6.1: сразу погасить индикатор в «off» (после disconnectSync). */
+  markOff(): void;
 }
 
 /**
@@ -113,7 +116,9 @@ export async function autoBackupBeforeFirstSync(db: IDBDatabase): Promise<void> 
   const local = await loadLocalSettings(db);
   if (local.sync?.lastSyncAt) return; // первый синк уже был
   const json = await buildBackupJson(db);
-  saveOrDownload(`kaznachei-backup-${new Date().toISOString().slice(0, 10)}.json`, json, "application/json");
+  // v1.6.1: локальная дата в имени файла (UTC-срез в полночь по Москве
+  // давал «завтрашнюю» дату файла).
+  saveOrDownload(`kaznachei-backup-${localTodayIso()}.json`, json, "application/json");
 }
 
 export function createSyncController(
@@ -146,8 +151,11 @@ export function createSyncController(
         // lastSeenAt обновляется внутри runSync (Device); локальный статус тоже.
         const fresh = await loadLocalSettings(db);
         emit(statusFrom(fresh, result.status === "revoked" ? "revoked" : "ok", await queueCount()));
-        scheduler.stop(); // revoked больше не синкаем; ok — backoff уже сброшен
-        scheduler.resume();
+        // v1.6.1 (баг v1.6.0): при revoked планировщик останавливается НАВСЕГДА —
+        // раньше за stop() следовал resume(), и отозванное устройство продолжало
+        // долбить Диск по backoff-расписанию.
+        scheduler.stop();
+        if (result.status === "ok") scheduler.resume();
       } else {
         const fresh = await loadLocalSettings(db);
         emit(statusFrom(fresh, "error", await queueCount(), result.error));
@@ -220,6 +228,12 @@ export function createSyncController(
     },
     dispose() {
       scheduler.stop();
+    },
+    markOff() {
+      void (async () => {
+        const local = await loadLocalSettings(db);
+        emit({ phase: "off", queue: await queueCount(), lastSyncAt: local.sync?.lastSyncAt ?? null, outcome: null });
+      })();
     },
   };
 

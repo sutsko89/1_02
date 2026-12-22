@@ -36,6 +36,7 @@ import {
   enqueueAllForSync,
   joinFamily,
   parseConnectionCode,
+  resetLocalSyncState,
 } from "@/domain/sync/service";
 import { getActiveSyncController } from "@/domain/sync/controller";
 import { listDevices, listMembers, revokeDevice, saveDevice, saveMember } from "@/db/repo";
@@ -110,6 +111,19 @@ function phaseShortText(status: SyncStatus): string {
   }
 }
 
+/**
+ * v1.6.1: предупреждение о дрейфе часов по HTTP Date сервера WebDAV
+ * (положительный driftMs — часы ЭТОГО устройства отстают). Считается в
+ * runSync по заголовку Date последнего ответа, а не по createdAt офлайн-батчей.
+ */
+export function driftWarning(outcome: { driftMs?: number | null } | SyncStatus | null): string {
+  const drift = outcome ? (outcome as { driftMs?: number | null }).driftMs ?? null : null;
+  if (drift == null) return "";
+  const mins = Math.round(Math.abs(drift) / 60_000);
+  const dir = drift > 0 ? "отстают" : "спешат";
+  return `⚠️ Часы этого устройства ${dir} от остальных примерно на ${mins} мин — поправьте время, иначе изменения могут перезаписываться.`;
+}
+
 /** Индикатор в шапке (T2.6 п.1): тап — подсказка/ошибка/«Повторить». */
 export function SyncIndicator(): ReactNode {
   const status = useSyncStatus();
@@ -129,20 +143,24 @@ export function SyncIndicator(): ReactNode {
         Повторить
       </button>
     ) : null;
+  // v1.6.1: раньше <button> был вложен в <button> (невалидный HTML) —
+  // теперь статус и «Повторить» — соседние кнопки в общем контейнере.
   return (
-    <button
-      onClick={() =>
-        void confirmRequest({
-          title: "Синхронизация",
-          message: `${text}${status.error ? `\n\nПричина: ${status.error}` : ""}`,
-        })
-      }
-      className="flex items-center gap-1.5 rounded-full bg-surface-2 px-2 py-1 text-[11px] text-muted"
-    >
-      <span className={`h-2 w-2 rounded-full ${PHASE_DOT[status.phase]}`} />
-      <span className="max-w-[160px] truncate">{text}</span>
+    <span className="flex items-center gap-1">
+      <button
+        onClick={() =>
+          void confirmRequest({
+            title: "Синхронизация",
+            message: `${text}${status.error ? `\n\nПричина: ${status.error}` : ""}${driftWarning(status) ? `\n\n${driftWarning(status)}` : ""}`,
+          })
+        }
+        className="flex items-center gap-1.5 rounded-full bg-surface-2 px-2 py-1 text-[11px] text-muted"
+      >
+        <span className={`h-2 w-2 rounded-full ${PHASE_DOT[status.phase]}`} />
+        <span className="max-w-[160px] truncate">{text}</span>
+      </button>
       {retry}
-    </button>
+    </span>
   );
 }
 
@@ -408,7 +426,10 @@ export function SyncSection(): ReactNode {
         toast("Секреты подключения не найдены — переподключите синхронизацию", "error", 6000);
         return;
       }
-      const decoded = atob(creds);
+      // v1.6.1 (баг v1.6.0): atob даёт latin1; пароль приложения — ASCII,
+      // но логин может быть не-ASCII (UTF-8 в base64 по credsBase64),
+      // поэтому декодируем как UTF-8.
+      const decoded = decodeURIComponent(escape(atob(creds)));
       const idx = decoded.indexOf(":");
       const code = buildConnectionCode({
         v: 1,
@@ -443,10 +464,14 @@ export function SyncSection(): ReactNode {
     if (!(await confirmRequest({ title: "Полная пересинхронизация?", message: "Все локальные данные будут заново отправлены в семью и сверены. Ничего не удаляется." }))) return;
     setBusy("Полная пересинхронизация…");
     try {
-      const n = await enqueueAllForSync(getDb());
+      const db = getDb();
+      // v1.6.1 (баг v1.6.0): Re-pull раньше не сбрасывал acked/snapshotN —
+      // «полная пересинхронизация» не перекачивала ни один батч повторно.
+      await resetLocalSyncState(db);
+      const n = await enqueueAllForSync(db);
       const controller = getActiveSyncController();
       if (controller) await controller.syncNow();
-      toast(`В очередь поставлено записей: ${n}`, "success");
+      toast(`В очередь поставлено записей: ${n} — состояние синка сброшено`, "success");
       await load();
     } finally {
       setBusy(null);
@@ -461,6 +486,13 @@ export function SyncSection(): ReactNode {
     await load();
   }
 
+  /** v1.6.1: после отключения синка планировщик больше не запускается. */
+  function schedulerStopHint(): void {
+    // dispose() останавливает планировщик; контроллер остаётся для ручных
+    // повторов из UI (все они увидят sync.enabled === false и выйдут).
+    getActiveSyncController()?.dispose();
+  }
+
   async function doDisconnect(): Promise<void> {
     if (!(await confirmRequest({
       title: "Отключить синхронизацию на этом устройстве?",
@@ -468,13 +500,17 @@ export function SyncSection(): ReactNode {
       danger: true,
     }))) return;
     await disconnectSync(getDb(), createBestSecretStore(getDb()));
+    // v1.6.1 (баг v1.6.0): индикатор/статус контроллера сразу «off» —
+    // раньше точка в шапке ещё «висела» зелёной до перезапуска приложения.
+    getActiveSyncController()?.markOff();
+    schedulerStopHint();
     setView("intro");
     await load();
     toast("Синхронизация отключена", "success");
   }
 
   const memberName = (id: string): string => members.find((m) => m.id === id)?.name ?? "—";
-  const sectionCls = "rounded-2xl bg-surface-1 p-4 shadow-sm";
+  const sectionCls = "rounded-2xl bg-surface p-4 shadow-sm"; // v1.6.1: bg-surface-1 не существует
   const inputCls =
     "w-full rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-main placeholder:text-faint focus:border-emerald-600 focus:outline-none";
   const primaryBtn =
@@ -736,6 +772,11 @@ export function SyncSection(): ReactNode {
 
       <p className="mb-1 text-sm text-main">{phaseShortText(status ?? ({ phase: "idle", queue: 0, lastSyncAt: null, outcome: null } as SyncStatus))}</p>
       {status?.error && <p className="mb-2 text-xs text-red-500">{status.error}</p>}
+      {status?.outcome?.driftMs != null && (
+        <p className="mb-2 rounded-lg bg-amber-500/10 p-2 text-xs text-amber-600">
+          {driftWarning(status.outcome)}
+        </p>
+      )}
       {status && status.queue > 0 && <p className="mb-2 text-xs text-muted">В очереди: {status.queue}</p>}
 
       <div className="mb-3 space-y-2">
@@ -759,22 +800,43 @@ export function SyncSection(): ReactNode {
       <p className="mb-1 text-xs font-semibold text-muted">Устройства семьи ({devices.filter((d) => !d.isRevoked).length}/{MAX_ACTIVE_DEVICES})</p>
       <div className="space-y-2">
         {devices.map((d) => (
-          <div key={d.id} className={`flex items-center gap-3 rounded-lg px-3 py-2 ${d.isRevoked ? "bg-surface-2 opacity-50" : "bg-surface-2"}`}>
-            <span className="text-lg">{d.platform === "android" ? "📱" : "💻"}</span>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm text-main">
-                {d.label}
-                {d.id === deviceId && <span className="text-xs text-faint"> · это устройство</span>}
-              </p>
-              <p className="text-[11px] text-muted">
-                {memberName(d.memberId)} · был(а) {relativeTime(d.lastSeenAt)}
-                {d.isRevoked ? " · отключено" : ""}
-              </p>
+          <div key={d.id} className={`space-y-2 rounded-lg bg-surface-2 px-3 py-2 ${d.isRevoked ? "opacity-50" : ""}`}>
+            {/* v1.6.1: строка устройства без сжатия; форма переименования —
+                ОТДЕЛЬНОЙ строкой ниже (flex-wrap не спасал на 360px). */}
+            <div className="flex items-center gap-3">
+              <span className="text-lg">{d.platform === "android" ? "📱" : "💻"}</span>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm text-main">
+                  {d.label}
+                  {d.id === deviceId && <span className="text-xs text-faint"> · это устройство</span>}
+                </p>
+                <p className="text-[11px] text-muted">
+                  {memberName(d.memberId)} · был(а) {relativeTime(d.lastSeenAt)}
+                  {d.isRevoked ? " · отключено" : ""}
+                </p>
+              </div>
+              {!d.isRevoked && d.id === deviceId && editingDeviceId !== d.id && (
+                <button
+                  onClick={() => {
+                    setEditingDeviceId(d.id);
+                    setDeviceLabelDraft(d.label);
+                  }}
+                  className="p-1 text-faint active:text-muted"
+                  title="Переименовать"
+                >
+                  ✏️
+                </button>
+              )}
+              {!d.isRevoked && (
+                <button onClick={() => void doRevoke(d)} className="p-1 text-faint active:text-red-500" title="Отключить устройство">
+                  🚫
+                </button>
+              )}
             </div>
-            {!d.isRevoked && d.id === deviceId && (editingDeviceId === d.id ? (
-              <div className="flex w-full items-center gap-2">
+            {editingDeviceId === d.id && !d.isRevoked && (
+              <div className="flex items-center gap-2">
                 <input
-                  className="flex-1 rounded-lg border border-line bg-surface-3 px-2 py-1 text-sm text-main"
+                  className="min-w-0 flex-1 rounded-lg border border-line bg-surface-3 px-2 py-1 text-sm text-main"
                   value={deviceLabelDraft}
                   onChange={(e) => setDeviceLabelDraft(e.target.value)}
                   placeholder="Название устройства"
@@ -790,27 +852,17 @@ export function SyncSection(): ReactNode {
                       await load();
                     })()
                   }
-                  className="rounded-lg bg-emerald-600 px-2 py-1 text-xs font-semibold text-white"
+                  className="shrink-0 rounded-lg bg-emerald-600 px-2 py-1 text-xs font-semibold text-white"
                 >
                   ОК
                 </button>
+                <button
+                  onClick={() => setEditingDeviceId(null)}
+                  className="shrink-0 rounded-lg bg-surface-3 px-2 py-1 text-xs font-medium text-muted"
+                >
+                  Отмена
+                </button>
               </div>
-            ) : (
-              <button
-                onClick={() => {
-                  setEditingDeviceId(d.id);
-                  setDeviceLabelDraft(d.label);
-                }}
-                className="p-1 text-faint active:text-muted"
-                title="Переименовать"
-              >
-                ✏️
-              </button>
-            ))}
-            {!d.isRevoked && (
-              <button onClick={() => void doRevoke(d)} className="p-1 text-faint active:text-red-500" title="Отключить устройство">
-                🚫
-              </button>
             )}
           </div>
         ))}
