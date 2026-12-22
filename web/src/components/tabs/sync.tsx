@@ -142,7 +142,7 @@ export function SyncIndicator(): ReactNode {
             toast("Повтор синхронизации запущен", "success");
           })()
         }
-        className="ml-1 underline"
+        className="ml-1 shrink-0 rounded px-0.5 text-[11px] underline"
       >
         Повторить
       </button>
@@ -152,7 +152,10 @@ export function SyncIndicator(): ReactNode {
   // часов в попапе индикатора никогда не показывается.
   const drift = driftWarning(status.outcome);
   return (
-    <span className="flex items-center gap-1">
+    // v1.7.2 (живое тестирование): на 360px «Повторить» обрезалась справа —
+    // цепочка обязана сжиматься: у обёртки min-w-0, у плашки min-w-0 +
+    // truncate у текста, у точки и «Повторить» shrink-0 (не теряют форму).
+    <span className="flex min-w-0 max-w-full items-center gap-1">
       <button
         onClick={() =>
           void confirmRequest({
@@ -160,10 +163,10 @@ export function SyncIndicator(): ReactNode {
             message: `${text}${status.error ? `\n\nПричина: ${status.error}` : ""}${drift ? `\n\n${drift}` : ""}`,
           })
         }
-        className="flex items-center gap-1.5 rounded-full bg-surface-2 px-2 py-1 text-[11px] text-muted"
+        className="flex min-w-0 items-center gap-1.5 rounded-full bg-surface-2 px-2 py-1 text-[11px] text-muted"
       >
-        <span className={`h-2 w-2 rounded-full ${PHASE_DOT[status.phase]}`} />
-        <span className="max-w-[160px] truncate">{text}</span>
+        <span className={`h-2 w-2 shrink-0 rounded-full ${PHASE_DOT[status.phase]}`} />
+        <span className="min-w-0 max-w-[120px] truncate">{text}</span>
       </button>
       {retry}
     </span>

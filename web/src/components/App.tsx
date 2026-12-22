@@ -232,15 +232,19 @@ export function App(): ReactNode {
           {tab === "settings" && <SettingsTab />}
         </main>
 
-        {/* FAB быстрого ввода (T1.3): ввод траты за 2 тапа */}
-        <button
-          onClick={() => setQuickOpen(true)}
-          className="fixed bottom-24 z-20 flex h-14 w-14 items-center justify-center rounded-full bg-emerald-600 text-3xl font-light text-white shadow-lg active:bg-emerald-700"
-          style={{ left: "50%", transform: "translateX(-50%)" }}
-          aria-label="Быстрый ввод операции"
-        >
-          +
-        </button>
+        {/* FAB быстрого ввода (T1.3): ввод траты за 2 тапа.
+            v1.7.2 (живое тестирование): на вкладке «Настройки» FAB скрыт —
+            перекрывал текст «Дата зарплаты» внизу страницы. */}
+        {tab !== "settings" && (
+          <button
+            onClick={() => setQuickOpen(true)}
+            className="fixed bottom-24 z-20 flex h-14 w-14 items-center justify-center rounded-full bg-emerald-600 text-3xl font-light text-white shadow-lg active:bg-emerald-700"
+            style={{ left: "50%", transform: "translateX(-50%)" }}
+            aria-label="Быстрый ввод операции"
+          >
+            +
+          </button>
+        )}
 
         <nav className="safe-bottom fixed inset-x-0 bottom-0 z-10 flex border-t border-line bg-surface">
           {TABS.map((t) => (

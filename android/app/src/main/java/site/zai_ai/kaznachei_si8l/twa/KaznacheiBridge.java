@@ -252,16 +252,13 @@ public class KaznacheiBridge {
         if (creds == null || creds.isEmpty()) {
             return "{\"status\":0,\"error\":\"Нет сохранённых учётных данных — переподключите синхронизацию\"}";
         }
-        byte[] body = null;
-        if (bodyB64 != null && !bodyB64.isEmpty()) {
-            if (bodyB64.length() > (MAX_WEBDAV_BODY_BYTES / 3 + 1) * 4 + 4) {
-                return "{\"status\":0,\"error\":\"Тело запроса слишком большое\"}";
-            }
-            try {
-                body = Base64.decode(bodyB64, Base64.DEFAULT);
-            } catch (IllegalArgumentException e) {
-                return "{\"status\":0,\"error\":\"Некорректное тело запроса\"}";
-            }
+        // v1.7.2: общее декодирование тела (см. decodeBody) — «undefined»/«null»
+        // как строки больше не роняют GET («Некорректное тело запроса»).
+        byte[] body;
+        try {
+            body = decodeBody(bodyB64);
+        } catch (BodyDecodeException e) {
+            return "{\"status\":0,\"error\":\"" + e.error + "\"}";
         }
         // v1.6.1: HTTP выполняет WebDavClient на OkHttp — HttpURLConnection
         // не умеет PROPFIND/MKCOL (и в v1.6.0 setRequestMethod вообще не
@@ -305,18 +302,47 @@ public class KaznacheiBridge {
         }
         String root = secureGet(KEY_GDRIVE_ROOT); // может быть null — только первый запуск
         GoogleDriveClient client = gdriveClientFor(refresh, root);
-        byte[] body = null;
-        if (bodyB64 != null && !bodyB64.isEmpty()) {
-            if (bodyB64.length() > (MAX_WEBDAV_BODY_BYTES / 3 + 1) * 4 + 4) {
-                return "{\"status\":0,\"error\":\"Тело запроса слишком большое\"}";
-            }
-            try {
-                body = Base64.decode(bodyB64, Base64.DEFAULT);
-            } catch (IllegalArgumentException e) {
-                return "{\"status\":0,\"error\":\"Некорректное тело запроса\"}";
-            }
+        // v1.7.2: общее декодирование тела (см. decodeBody).
+        byte[] body;
+        try {
+            body = decodeBody(bodyB64);
+        } catch (BodyDecodeException e) {
+            return "{\"status\":0,\"error\":\"" + e.error + "\"}";
         }
         return client.request(method, path, body);
+    }
+
+    /** Ошибка декодирования тела моста — текст маппится в {"status":0,"error":…}. */
+    private static final class BodyDecodeException extends Exception {
+        final String error;
+        BodyDecodeException(String error) {
+            super(error);
+            this.error = error;
+        }
+    }
+
+    /**
+     * v1.7.2 (P0 живого теста v1.7.1): общее декодирование тела запроса
+     * для webdavRequest/gdriveRequest. Тело отсутствует → null. Защита
+     * «подстраховки» от моста WebView: @JavascriptInterface превращает
+     * JS undefined/null в СТРОКИ "undefined"/"null" — раньше они падали в
+     * Base64.decode с IllegalArgumentException и каждый GET скачивания
+     * отвечал «Некорректное тело запроса». JS-сторона (webdav.ts) с v1.7.2
+     * присылает "" вместо undefined; здесь страхуемся от старых сборок JS.
+     */
+    private static byte[] decodeBody(String bodyB64) throws BodyDecodeException {
+        if (bodyB64 == null || bodyB64.isEmpty()
+                || "undefined".equals(bodyB64) || "null".equals(bodyB64)) {
+            return null;
+        }
+        if (bodyB64.length() > (MAX_WEBDAV_BODY_BYTES / 3 + 1) * 4 + 4) {
+            throw new BodyDecodeException("Тело запроса слишком большое");
+        }
+        try {
+            return Base64.decode(bodyB64, Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            throw new BodyDecodeException("Некорректное тело запроса");
+        }
     }
 
     /**
