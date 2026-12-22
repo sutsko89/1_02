@@ -25,8 +25,8 @@ import org.json.JSONObject;
  *
  * Поток: Chrome Custom Tab + PKCE S256 + loopback redirect (http://127.0.0.1:PORT,
  * тип клиента Desktop) → пользователь входит → Google редиректит на
- * 127.0.0.1:PORT/?code=… → локальный ServerSocket принимает код и отвечает
- * страницей «вернитесь в приложение» → обмен code на токены
+ * 127.0.0.1:PORT/?code=…&state=… → локальный ServerSocket принимает код и
+ * отвечает страницей «вернитесь в приложение» → обмен code на токены
  * (access_type=offline&prompt=consent → долгосрочный refresh_token).
  *
  * Потокобезопасность: @JavascriptInterface-вызовы приходят на фоновом потоке
@@ -34,15 +34,24 @@ import org.json.JSONObject;
  * фоновый поток, JS опрашивает результат через gdriveAuthPoll().
  *
  * Безопасность:
- *  - loopback-сервер слушает ТОЛЬКО 127.0.0.1 (не 0.0.0.0), один accept,
- *    таймаут 5 минут;
- *  - state не нужен (PKCE verifier — секрет, известный только приложению);
+ *  - loopback-сервер слушает ТОЛЬКО 127.0.0.1 (не 0.0.0.0), таймаут 5 минут;
+ *  - v1.7.1: соединения принимаются ЦИКЛОМ до успеха/таймаута — пустые
+ *    preconnect-сокеты Chrome (соединение без HTTP-запроса) и служебные
+ *    запросы (/favicon.ico → 204) не съедают единственный accept и не
+ *    ломают вход;
+ *  - v1.7.1: CSRF-параметр state — случайное значение уходит в Google вместе
+ *    с запросом и сверяется с state редиректа (защита от подделки redirect);
+ *  - v1.7.1: разбор requestLine безопасен при любом числе пробелов (строки
+ *    без HTTP-версии или мусор не роняют поток);
+ *  - PKCE verifier — секрет, известный только приложению;
  *  - refresh_token возвращается JS ОДИН раз (для сохранения в
  *    EncryptedSharedPreferences и для QR второго устройства), не кешируется.
  */
 final class GoogleDriveAuth {
 
     private static final int WAIT_TIMEOUT_MS = 5 * 60_000;
+    /** Максимальный тик ожидания accept() — чтобы вовремя замечать cancel(). */
+    private static final int ACCEPT_TICK_MS = 60_000;
     /** 1 МБ — верхний предел «ответа» браузера по loopback (защита от зависания). */
     private static final int MAX_REQUEST_LINE = 1024 * 1024;
 
@@ -50,6 +59,8 @@ final class GoogleDriveAuth {
     private Thread worker;
     private volatile boolean cancelled;
     private final AtomicReference<String> result = new AtomicReference<>(null);
+    /** CSRF-параметр state: генерируется на сессию, сверяется в редиректе. */
+    private final String state = GdriveOAuth.generateState();
 
     /**
      * Запускает loopback-сервер, открывает Chrome Custom Tab и возвращает "ok".
@@ -62,14 +73,14 @@ final class GoogleDriveAuth {
         result.set(null);
         String[] pkce = GdriveOAuth.generatePkce();
         try {
-            server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
-            server.setSoTimeout(WAIT_TIMEOUT_MS);
+            server = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+            server.setSoTimeout(ACCEPT_TICK_MS);
         } catch (Exception e) {
             server = null;
             return "Не удалось открыть локальный порт для входа Google: " + safe(e.getMessage());
         }
         final String redirectUri = "http://127.0.0.1:" + server.getLocalPort();
-        final String authUrl = GdriveOAuth.authUrl(clientId, redirectUri, pkce[1]);
+        final String authUrl = GdriveOAuth.authUrl(clientId, redirectUri, pkce[1], state);
         // Custom Tab обязан запускаться на UI-потоке.
         final boolean[] launched = {false};
         final Exception[] launchError = {null};
@@ -130,39 +141,76 @@ final class GoogleDriveAuth {
     private String waitAndExchange(String codeVerifier, String redirectUri, String clientId, String clientSecret) {
         ServerSocket local = server;
         if (local == null) return "{\"state\":\"error\",\"error\":\"Вход не был запущен\"}";
-        try (Socket socket = local.accept()) {
-            socket.setSoTimeout(10_000);
-            String requestLine = readRequestLine(socket.getInputStream());
-            // Отвечаем пользователю СРАЗУ (до обмена токенов): окно браузера закроется.
-            respondHtml(socket, "Вход в Google завершён — вернитесь в приложение «Казначей».");
-            if (requestLine == null) {
-                return "{\"state\":\"error\",\"error\":\"Пустой ответ от браузера\"}";
+        final long deadline = System.currentTimeMillis() + WAIT_TIMEOUT_MS;
+        try {
+            // v1.7.1: ЦИКЛ accept до успеха/отмены/таймаута. Chrome и другие браузеры
+            // открывают «пустые» preconnect-сокеты и запрашивают /favicon.ico — они
+            // НЕ должны съедать единственный accept (баг ревью v1.7.0: «пустой ответ
+            // от браузера» и падение входа до того, как пользователь увидел страницу).
+            while (!cancelled) {
+                long remainingMs = deadline - System.currentTimeMillis();
+                if (remainingMs <= 0) break;
+                local.setSoTimeout((int) Math.min(remainingMs, ACCEPT_TICK_MS));
+                final Socket socket;
+                try {
+                    socket = local.accept();
+                } catch (SocketTimeoutException tick) {
+                    continue; // тик: пересматриваем deadline и cancelled
+                }
+                try (Socket s = socket) {
+                    s.setSoTimeout(10_000);
+                    final String requestLine;
+                    try {
+                        requestLine = readRequestLine(s.getInputStream());
+                    } catch (SocketTimeoutException read) {
+                        // соединение открыто, но запрос не пришёл (preconnect) — ждём редирект дальше
+                        continue;
+                    }
+                    if (requestLine == null || requestLine.isEmpty()) {
+                        // preconnect: соединение закрыто ДО запроса — ждём редирект дальше
+                        continue;
+                    }
+                    String target = extractTarget(requestLine);
+                    if (target == null) {
+                        // не смогли разобрать строку запроса (мусор/неполная строка)
+                        respondHtml(s, "Некорректный запрос — вернитесь в приложение и повторите вход.");
+                        continue;
+                    }
+                    Uri parsed = Uri.parse("http://127.0.0.1" + target);
+                    String path = parsed.getPath();
+                    if ("/favicon.ico".equals(path) || "/robots.txt".equals(path)) {
+                        respond204(s); // служебный запрос браузера — не наш редирект
+                        continue;
+                    }
+                    String returnedState = parsed.getQueryParameter("state");
+                    // v1.7.1: CSRF-проверка state — редирект с чужим/пустым state игнорируем
+                    if (!state.equals(returnedState)) {
+                        respondHtml(s, "Проверка безопасности не пройдена — вернитесь в приложение и повторите вход.");
+                        continue;
+                    }
+                    String code = parsed.getQueryParameter("code");
+                    String errorParam = parsed.getQueryParameter("error");
+                    // Отвечаем пользователю СРАЗУ (до обмена токенов): окно браузера закроется.
+                    respondHtml(s, "Вход в Google завершён — вернитесь в приложение «Казначей».");
+                    if (code == null || code.isEmpty()) {
+                        return "{\"state\":\"error\",\"error\":" + JSONObject.quote(
+                                errorParam != null && !errorParam.isEmpty()
+                                        ? "Google отклонил вход: " + errorParam
+                                        : "Google не вернул код авторизации") + "}";
+                    }
+                    String tokens = GdriveOAuth.exchangeCode(GdriveOAuth.DEFAULT_TOKEN_BASE, clientId, clientSecret,
+                            code, codeVerifier, redirectUri, new OkHttpClient());
+                    if (tokens == null) {
+                        return "{\"state\":\"error\",\"error\":\"Сеть недоступна при обмене кода на токены\"}";
+                    }
+                    JSONObject json = new JSONObject(tokens);
+                    String refreshToken = json.optString("refresh_token", null);
+                    if (refreshToken == null || refreshToken.isEmpty()) {
+                        return "{\"state\":\"error\",\"error\":\"Google не вернул refresh_token — повторите вход\"}";
+                    }
+                    return new JSONObject().put("state", "ok").put("refreshToken", refreshToken).toString();
+                }
             }
-            // "GET /?code=4/0A…&scope=… HTTP/1.1"
-            int space = requestLine.indexOf(' ');
-            String target = space >= 0 ? requestLine.substring(space + 1, requestLine.lastIndexOf(' ')) : requestLine;
-            Uri parsed = Uri.parse("http://127.0.0.1" + target);
-            String code = parsed.getQueryParameter("code");
-            String errorParam = parsed.getQueryParameter("error");
-            if (code == null || code.isEmpty()) {
-                return "{\"state\":\"error\",\"error\":" + JSONObject.quote(
-                        errorParam != null && !errorParam.isEmpty()
-                                ? "Google отклонил вход: " + errorParam
-                                : "Google не вернул код авторизации") + "}";
-            }
-            String tokens = GdriveOAuth.exchangeCode(GdriveOAuth.DEFAULT_TOKEN_BASE, clientId, clientSecret,
-                    code, codeVerifier, redirectUri, new OkHttpClient());
-            if (tokens == null) {
-                return "{\"state\":\"error\",\"error\":\"Сеть недоступна при обмене кода на токены\"}";
-            }
-            JSONObject json = new JSONObject(tokens);
-            String refreshToken = json.optString("refresh_token", null);
-            if (refreshToken == null || refreshToken.isEmpty()) {
-                return "{\"state\":\"error\",\"error\":\"Google не вернул refresh_token — повторите вход\"}";
-            }
-            JSONObject ok = new JSONObject().put("state", "ok").put("refreshToken", refreshToken);
-            return ok.toString();
-        } catch (SocketTimeoutException e) {
             return cancelled
                     ? "{\"state\":\"error\",\"error\":\"Вход в Google отменён\"}"
                     : "{\"state\":\"error\",\"error\":\"Время ожидания входа в Google истекло (5 минут)\"}";
@@ -172,6 +220,25 @@ final class GoogleDriveAuth {
         } finally {
             closeServer();
         }
+    }
+
+    /**
+     * Target из строки запроса безопасно при ЛЮБОМ числе пробелов:
+     *   «GET /?code=… HTTP/1.1» → «/?code=…»; «GET /?code=…» (без версии) → «/?code=…»;
+     *   «GET», пустая или мусор (пробел внутри target) → null.
+     * Прежний substring(first+1, lastIndexOf(' ')) при < 2 пробелов бросал
+     * IndexOutOfBoundsException и ронял поток входа (ревью v1.7.0).
+     */
+    private static String extractTarget(String requestLine) {
+        int first = requestLine.indexOf(' ');
+        if (first < 0) return null;
+        int last = requestLine.lastIndexOf(' ');
+        String target = last > first
+                ? requestLine.substring(first + 1, last)
+                : requestLine.substring(first + 1);
+        target = target.trim();
+        if (target.isEmpty() || target.contains(" ") || target.contains("\t")) return null;
+        return target;
     }
 
     /** Первая строка HTTP-запроса от браузера (ограничена 1 МБ). */
@@ -202,6 +269,17 @@ final class GoogleDriveAuth {
             out.flush();
         } catch (Exception ignored) {
             // браузер уже закрыл соединение — не критично
+        }
+    }
+
+    /** Служебные запросы браузера (favicon/robots) — пустой 204 без тела. */
+    private static void respond204(Socket socket) {
+        try {
+            OutputStream out = socket.getOutputStream();
+            out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+        } catch (Exception ignored) {
+            // соединение уже закрыто — не критично
         }
     }
 

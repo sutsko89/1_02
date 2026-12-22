@@ -18,6 +18,9 @@
     <!--
         v1.7.0: OAuth-вход Google через Chrome Custom Tab. Начиная с API 30
         (package visibility) для резолва intent браузера нужен <queries>.
+        v1.7.1 (ревью v1.7.0): запрос службы CustomTabsService (именно она —
+        контракт Custom Tabs; CHROME_CUSTOM_TAB_VIEW — интент ЗАПУСКА вкладки,
+        а провайдера Custom Tabs резолвит только CustomTabsService).
     -->
     <queries>
         <intent>
@@ -25,7 +28,7 @@
             <data android:scheme="https" />
         </intent>
         <intent>
-            <action android:name="android.support.customtabs.action.CHROME_CUSTOM_TAB_VIEW" />
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
         </intent>
     </queries>
 

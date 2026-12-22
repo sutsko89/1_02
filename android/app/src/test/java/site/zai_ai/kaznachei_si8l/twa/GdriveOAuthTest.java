@@ -1,6 +1,7 @@
 package site.zai_ai.kaznachei_si8l.twa;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -72,6 +73,18 @@ public class GdriveOAuthTest {
         assertTrue(url.contains("prompt=consent"));
         assertTrue(url.contains("code_challenge=challenge-XYZ"));
         assertTrue(url.contains("code_challenge_method=S256"));
+        assertFalse("без state — обратная совместимость перегрузки",
+                url.contains("state="));
+    }
+
+    /** v1.7.1: CSRF-параметр state уходит в Google и возвращает base64url (22 символа, 128 бит). */
+    @Test
+    public void authUrl_со_state_и_generateState_валидны() {
+        String state = GdriveOAuth.generateState();
+        assertTrue(state.matches("[A-Za-z0-9\\-_]{22}"));
+        assertTrue(!state.equals(GdriveOAuth.generateState()));
+        String url = GdriveOAuth.authUrl("client-abc", "http://127.0.0.1:51735", "challenge-XYZ", state);
+        assertTrue(url.contains("state=" + state));
     }
 
     @Test

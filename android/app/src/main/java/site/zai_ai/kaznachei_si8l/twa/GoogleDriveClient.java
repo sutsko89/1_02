@@ -303,9 +303,12 @@ public class GoogleDriveClient {
         String existing = cached != null ? cached : findChild(parentId, name, false, cap);
         if (existing != null) {
             pathToFileId.put(rel, existing);
+            // v1.7.1 (P0 ревью v1.7.0): files.update в Drive REST v3 — ТОЛЬКО PATCH.
+            // POST на /upload/.../files/{id} Google отвечает 404/405: указатели
+            // pointers/<deviceId>.json не обновлялись бы на каждом цикле синка.
             HttpResult r = httpAuth(b -> b
                     .url(apiBase + "upload/drive/v3/files/" + existing + "?uploadType=media")
-                    .post(RequestBody.create(payload, OCTET_STREAM)), cap);
+                    .patch(RequestBody.create(payload, OCTET_STREAM)), cap);
             if (r.status == 200 || r.status == 201 || r.status == 204) return statusJson(200, cap.date, null);
             if (r.status == 404) {
                 // файл удалён между поиском и записью — создадим заново

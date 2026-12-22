@@ -413,6 +413,7 @@ export function SyncSection(): ReactNode {
       return;
     }
     setBusy("Открываем вход в Google…");
+    let connected = false;
     try {
       const startRes = bridge.gdriveAuthStart();
       if (startRes !== "ok") throw new Error(startRes ?? "Не удалось запустить вход в Google");
@@ -421,6 +422,12 @@ export function SyncSection(): ReactNode {
       setBusy("Создаём семейную группу на Google Диске…");
       const db = getDb();
       const secrets = createBestSecretStore(db);
+      // v1.7.1 (P0 ревью v1.7.0): секреты ДО connectNewFamily — нативный мост
+      // читает refresh-токен при каждом gdriveRequest, а СТАРЫЙ rootFolderId
+      // (от другой семьи / прошлого подключения) обязан быть удалён ДО вызова:
+      // иначе gdriveResolve вернёт старую папку, и ensureDirs/батчи пойдут в неё.
+      await secrets.set(SECRET_GDRIVE_REFRESH_TOKEN, auth.refreshToken);
+      await secrets.delete(SECRET_GDRIVE_ROOT_FOLDER_ID);
       const transport = createGdriveBridgeTransport();
       if (!transport) throw new Error("Нативный Google-мост недоступен — обновите приложение до v1.7.0");
       const local = await loadLocalSettings(db);
@@ -436,12 +443,24 @@ export function SyncSection(): ReactNode {
       };
       await autoBackupBeforeFirstSync(db);
       const result = await connectNewFamily(deps);
+      connected = true;
       await refreshAll();
       getActiveSyncController()?.resume();
       setQrCode(result.connectionCode);
       setView("qr");
       toast("Семейная группа создана на Google Диске! Покажите QR второму телефону", "success", 5000);
     } catch (e) {
+      if (!connected) {
+        // Подключение не завершилось — подчищаем секреты Google (лучшее усилие):
+        // полусохранённый refresh-токен/папка старой семьи не должны остаться.
+        try {
+          const cleanup = createBestSecretStore(getDb());
+          await cleanup.delete(SECRET_GDRIVE_REFRESH_TOKEN);
+          await cleanup.delete(SECRET_GDRIVE_ROOT_FOLDER_ID);
+        } catch {
+          // хранилище недоступно — не мешаем показу ошибки
+        }
+      }
       const bridgeNow = getBridge();
       if (bridgeNow && typeof bridgeNow.gdriveAuthCancel === "function") bridgeNow.gdriveAuthCancel();
       toast(e instanceof Error ? e.message : "Не удалось подключить Google Диск", "error", 6000);
@@ -453,6 +472,7 @@ export function SyncSection(): ReactNode {
   // --- Подключение по коду (второе устройство) ---
   async function doJoin(rawCode: string): Promise<void> {
     setBusy("Подключаемся к семье…");
+    let gdriveSecretsWritten = false;
     try {
       const payload = parseConnectionCode(rawCode);
       const db = getDb();
@@ -465,6 +485,7 @@ export function SyncSection(): ReactNode {
         // Секреты Google ДО транспорта: мост читает их из защищённого хранилища.
         await secrets.set(SECRET_GDRIVE_REFRESH_TOKEN, payload.refreshToken!);
         await secrets.set(SECRET_GDRIVE_ROOT_FOLDER_ID, payload.rootFolderId!);
+        gdriveSecretsWritten = true;
         transport = createGdriveBridgeTransport();
         if (!transport) throw new Error("Нативный Google-мост недоступен — обновите приложение до v1.7.0");
         deps = {
@@ -492,6 +513,7 @@ export function SyncSection(): ReactNode {
       }
       await autoBackupBeforeFirstSync(db);
       await joinFamily(deps, rawCode);
+      gdriveSecretsWritten = false; // подключение завершилось — секреты остаются
       // v1.7.0 (хвост ревью v1.6.1): планировщик мог быть остановлен при
       // disconnect/revoked — новое подключение возобновляет его (без перезапуска).
       getActiveSyncController()?.resume();
@@ -503,6 +525,18 @@ export function SyncSection(): ReactNode {
       setNewMemberName("");
       setView("member-select");
     } catch (e) {
+      if (gdriveSecretsWritten) {
+        // v1.7.1: joinFamily упал (лимит устройств/сеть/неверный код) —
+        // подчищаем записанные секреты Google, чтобы не осталось полусвязанного
+        // состояния и следующий вход начался с чистого листа.
+        try {
+          const cleanup = createBestSecretStore(getDb());
+          await cleanup.delete(SECRET_GDRIVE_REFRESH_TOKEN);
+          await cleanup.delete(SECRET_GDRIVE_ROOT_FOLDER_ID);
+        } catch {
+          // хранилище недоступно — не мешаем показу ошибки
+        }
+      }
       toast(e instanceof Error ? e.message : "Не удалось подключиться", "error", 6000);
     } finally {
       setBusy(null);

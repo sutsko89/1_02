@@ -5,9 +5,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -164,6 +167,12 @@ public class GoogleDriveClientTest {
         if (path.startsWith("/upload/drive/v3/files")) {
             byte[] raw = request.getBody().readByteArray();
             if (path.contains("uploadType=multipart")) {
+                // v1.7.1: фейк СТРОГИЙ по методам, как реальный Drive API —
+                // files.create (multipart) только POST.
+                if (!"POST".equals(method)) {
+                    return new MockResponse().setResponseCode(405).setHeader("Allow", "POST")
+                            .setBody("{\"error\":\"files.create requires POST\"}");
+                }
                 // boundary OkHttp генерирует сам — читаем из ПЕРВОЙ строки тела ("--<uuid>").
                 int firstLineEnd = indexOf(raw, new byte[]{'\r', '\n'});
                 String firstBoundary = new String(raw, 0, firstLineEnd, StandardCharsets.UTF_8);
@@ -185,7 +194,12 @@ public class GoogleDriveClientTest {
                 CONTENT.put(id, media);
                 return json(200, new JSONObject().put("id", id).put("name", meta.getString("name")).toString());
             }
-            // update: /upload/drive/v3/files/<id>?uploadType=media
+            // update: /upload/drive/v3/files/<id>?uploadType=media — в Drive REST v3
+            // files.update только PATCH: POST даёт 404/405 (P0 ревью v1.7.0).
+            if (!"PATCH".equals(method)) {
+                return new MockResponse().setResponseCode(405).setHeader("Allow", "PATCH")
+                        .setBody("{\"error\":\"files.update requires PATCH\"}");
+            }
             String rest = path.substring("/upload/drive/v3/files/".length());
             String id = rest.contains("?") ? rest.substring(0, rest.indexOf('?')) : rest;
             if (!FILES.containsKey(id)) return json(404, "{\"error\":\"notFound\"}");
@@ -336,6 +350,41 @@ public class GoogleDriveClientTest {
             if ("000000000001.json".equals(e.getValue())) same++;
         }
         assertEquals("дедуп: файл ОДИН", 1, same);
+    }
+
+    /**
+     * v1.7.1 (P0 ревью v1.7.0): обновление существующего файла должно уходить
+     * методом PATCH (files.update в Drive REST v3), создание — POST (multipart).
+     * Фейк-диск строг: POST на update даёт 405, не-PATCH тоже 405 — регрессия
+     * «pointers/<deviceId>.json не обновляется» ловится и другими тестами.
+     */
+    @Test
+    public void update_через_PATCH_create_через_POST() throws Exception {
+        GoogleDriveClient c = client();
+        byte[] payload = "pointer".getBytes(StandardCharsets.UTF_8);
+        assertStatus("первый PUT = multipart create",
+                new JSONObject(c.request("PUT", "Kaznachei/fam-x/pointers/dev.json", payload)), 201);
+        assertStatus("повторный PUT = update по кешу",
+                new JSONObject(c.request("PUT", "Kaznachei/fam-x/pointers/dev.json", payload)), 200);
+        // Перед multipart-POST клиент разыменовывает путь через files.list (GET):
+        // среди записанных запросов есть и служебные. Фильтруем ТОЛЬКО upload-запросы
+        // (создание и обновление) и проверяем их методы и порядок.
+        List<RecordedRequest> uploads = new ArrayList<>();
+        RecordedRequest rr;
+        while ((rr = api.takeRequest(500, TimeUnit.MILLISECONDS)) != null) {
+            String p = rr.getPath();
+            if (p != null && p.contains("/upload/drive/v3/files")) {
+                uploads.add(rr);
+            }
+        }
+        assertEquals("upload-запросов ровно два: create + update", 2, uploads.size());
+        RecordedRequest create = uploads.get(0);
+        assertEquals("создание файла — POST (multipart)", "POST", create.getMethod());
+        assertTrue(create.getPath().contains("/upload/drive/v3/files?uploadType=multipart"));
+        RecordedRequest update = uploads.get(1);
+        assertEquals("обновление файла — PATCH (files.update)", "PATCH", update.getMethod());
+        assertTrue(update.getPath().startsWith("/upload/drive/v3/files/"));
+        assertTrue(update.getPath().contains("uploadType=media"));
     }
 
     @Test
