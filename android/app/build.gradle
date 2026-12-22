@@ -13,6 +13,12 @@ def envKeystorePassword = System.getenv("KEYSTORE_PASSWORD")
 def envKeyAlias = System.getenv("KEY_ALIAS")
 def envKeyPassword = System.getenv("KEY_PASSWORD")
 
+// v1.7.0: OAuth-клиент Google Диска (drive.file). Приходят ТОЛЬКО через
+// GitHub Secrets → env → BuildConfig (в git не коммитятся, см. docs/gdrive-setup.md);
+// при пустых значениях приложение честно сообщает о незавершённой настройке.
+def gdriveClientId = System.getenv("GDRIVE_CLIENT_ID") ?: ""
+def gdriveClientSecret = System.getenv("GDRIVE_CLIENT_SECRET") ?: ""
+
 android {
     namespace 'site.zai_ai.kaznachei_si8l.twa'
     compileSdk 35
@@ -21,8 +27,12 @@ android {
         applicationId 'site.zai_ai.kaznachei_si8l.twa'
         minSdk 24          // T0.2: совместимость с выпущенным v1.4.0
         targetSdk 35       // T0.2: целевой API 35
-        versionCode 11     // строго +1 к v1.6.0 (versionCode 10)
-        versionName "1.6.1"
+        versionCode 12     // строго +1 к v1.6.1 (versionCode 11)
+        versionName "1.7.0"
+        // v1.7.0: OAuth-клиент Google (drive.file) — только из env/GitHub Secrets,
+        // по умолчанию пусто (приложение сообщит о незавершённой настройке).
+        buildConfigField 'String', 'GDRIVE_CLIENT_ID', "\"${gdriveClientId.replace('\\', '\\\\').replace('"', '\\"')}\""
+        buildConfigField 'String', 'GDRIVE_CLIENT_SECRET', "\"${gdriveClientSecret.replace('\\', '\\\\').replace('"', '\\"')}\""
     }
 
     signingConfigs {
@@ -75,6 +85,8 @@ dependencies {
     // v1.6.1 (T2.1): WebDAV-транспорт на OkHttp — HttpURLConnection не умеет
     // PROPFIND/MKCOL (в v1.6.0 все методы уходили как GET).
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    // v1.7.0: Chrome Custom Tab для OAuth-входа в Google (PKCE + loopback redirect).
+    implementation 'androidx.browser:browser:1.8.0'
     // v1.6.1: JVM-тесты WebDavClient (реальные HTTP-методы на локальном сервере).
     testImplementation 'junit:junit:4.13.2'
     // Настоящий org.json для JVM-тестов (android.jar содержит только заглушки).
