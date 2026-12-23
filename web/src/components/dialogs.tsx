@@ -23,6 +23,7 @@ import {
   deleteTemplate,
   listAccounts,
   listCategories,
+  listExchangeRates,
   listTags,
   listTemplates,
   saveAccount,
@@ -33,7 +34,7 @@ import {
   saveTransaction,
   upsertBudget,
 } from "@/db/repo";
-import { getAll, STORE } from "@/db/db";
+import { loadFamilySettings } from "@/db/db";
 
 const INPUT_CLS =
   "w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none";
@@ -54,7 +55,10 @@ function currencyOptions(current: string) {
  */
 async function lookupRate(from: string, to: string): Promise<number | null> {
   if (from === to) return 1;
-  const rates = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getStoreDb(), STORE.exchangeRates);
+  // v2.1.2 (P1 ревью v2.1.1): listExchangeRates() отбрасывает tombstones —
+  // удалённый ручной курс раньше «побеждал» в pickRate (manual > auto),
+  // пока у пары жив авто-курс.
+  const rates = await listExchangeRates();
   return pickRate(rates, from, to);
 }
 
@@ -147,7 +151,16 @@ export function TransactionDialog({
       setAmount("");
       setToAmount("");
       setFee("");
-      setCurrency("RUB");
+      // v2.1.2 (P1 ревью v2.1.1): дефолт валюты новой операции — baseCurrency
+      // семьи, а не захардкоженный «RUB» (в семье с базой USD/EUR операция
+      // раньше открывалась в RUB и уходила в чужую валюту).
+      try {
+        void loadFamilySettings(getStoreDb())
+          .then((fs) => setCurrency(fs.baseCurrency || "RUB"))
+          .catch(() => undefined);
+      } catch {
+        // БД не открыта — остаётся дефолтная валюта состояния
+      }
       setDate(todayIso());
       setDescription("");
       setSelectedTagIds([]);
@@ -322,7 +335,11 @@ export function TransactionDialog({
           {
             type,
             amountMinor,
-            currency: currency.toUpperCase(),
+            // v2.1.2 (P1 ревью v2.1.1): для перевода валюта ВСЕГДА берётся из
+            // счёта списания — раньше сохранялось значение селектора «currency»,
+            // которое могло не совпадать с валютой счёта (искажение баланса
+            // и аналитики).
+            currency: type === "transfer" ? fromAcc?.currency ?? currency.toUpperCase() : currency.toUpperCase(),
             accountId,
             toAccountId: type === "transfer" ? accountToId : null,
             toAmountMinor: type === "transfer" ? toAmountMinor : null,
@@ -1125,7 +1142,15 @@ export function RecurringDialog({
       setCategoryId(null);
       setAccountId("");
       setAmount("");
-      setCurrency("RUB");
+      // v2.1.2 (P1 ревью v2.1.1): дефолт валюты нового повтора — baseCurrency
+      // семьи, а не захардкоженный «RUB».
+      try {
+        void loadFamilySettings(getStoreDb())
+          .then((fs) => setCurrency(fs.baseCurrency || "RUB"))
+          .catch(() => undefined);
+      } catch {
+        // БД не открыта — остаётся дефолтная валюта состояния
+      }
       setFrequency("monthly");
       setIntervalValue("1");
       setDaysOfWeek([]);
@@ -1438,12 +1463,43 @@ export function RecurringDialog({
 // ---------------------------------------------------------------------------
 
 export async function applyTemplate(t: Template, fallbackAccountId: string | null): Promise<void> {
+  const accountId = t.accountId || fallbackAccountId || "";
+  let currency = t.currency;
+  let toAmountMinor: number | null = null;
+  if (t.type === "transfer") {
+    // v2.1.2 (P1 ревью v2.1.1): шаблон перевода больше не теряет счёт
+    // зачисления и не сохраняет валюту шаблона вместо валюты счёта списания.
+    const accounts = await listAccounts();
+    const fromAcc = accounts.find((a) => a.id === accountId);
+    if (!fromAcc) {
+      throw new Error("Счёт списания шаблона не найден — задайте счёт в шаблоне или в фильтре счетов");
+    }
+    const toAcc = t.toAccountId ? accounts.find((a) => a.id === t.toAccountId) : undefined;
+    if (!toAcc) {
+      throw new Error("В шаблоне перевода нет счёта зачисления — откройте шаблон и укажите его");
+    }
+    currency = fromAcc.currency;
+    if (fromAcc.currency !== toAcc.currency) {
+      // Кросс-валютный перевод: сумма зачисления строго по курсу.
+      // Курса нет — ЯВНАЯ ошибка вместо молчаливой конвертации 1:1:
+      // пользователь задаст курс в разделе «Валюты» или применит шаблон
+      // через диалог перевода.
+      const rate = pickRate(await listExchangeRates(), fromAcc.currency, toAcc.currency);
+      if (rate === null || !Number.isFinite(rate) || rate <= 0) {
+        throw new Error(
+          `Курса ${fromAcc.currency} → ${toAcc.currency} нет — задайте его в разделе «Валюты» или примените шаблон через диалог перевода`,
+        );
+      }
+      toAmountMinor = Math.round(t.amountMinor * rate);
+    }
+  }
   await saveTransaction({
     type: t.type,
     amountMinor: t.amountMinor,
-    currency: t.currency,
-    accountId: t.accountId || fallbackAccountId || "",
+    currency,
+    accountId,
     toAccountId: t.type === "transfer" ? t.toAccountId : null,
+    toAmountMinor,
     categoryId: t.categoryId,
     date: todayIso(),
     description: t.description,

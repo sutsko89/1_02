@@ -23,6 +23,10 @@ type TemplateRow = {
   amountMinor: number;
   currency: string;
   accountId: string;
+  // v2.1.2 (P1 ревью v2.1.1): счёт зачисления шаблона перевода — раньше
+  // терялся при открытии на редактирование (setTxEditing получал null,
+  // и сохранение затирало toAccountId шаблона).
+  toAccountId: string | null;
   categoryId: string | null;
   type: TxInput["type"];
 };
@@ -61,6 +65,7 @@ export function TemplatesTab(): ReactNode {
         amountMinor: t.amountMinor,
         currency: t.currency,
         accountId: t.accountId,
+        toAccountId: t.toAccountId, // v2.1.2 (P1): не теряем счёт зачисления перевода
         categoryId: t.categoryId,
         type: t.type,
       })),
@@ -243,7 +248,7 @@ export function TemplatesTab(): ReactNode {
                     amountMinor: t.amountMinor,
                     currency: t.currency,
                     accountId: t.accountId,
-                    toAccountId: null,
+                    toAccountId: t.toAccountId, // v2.1.2 (P1): раньше терялся (был null)
                     categoryId: t.categoryId,
                     date: "",
                     description: t.description,
