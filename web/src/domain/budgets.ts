@@ -154,7 +154,14 @@ export function spentForBudget(
       // v2.1.0 (A6): комиссии по долговым переводам тоже исключаются
       // (единое правило с analytics.ts:335).
       if (t.debtId != null) continue;
-      if (t.baseCurrencyCode === budget.currency) {
+      // v2.1.2 (P1 ревью v2.1.1): feeMinor хранится в валюте счёта-источника
+      // (t.currency — то же правило, что в analytics.ts feeInBase). Раньше
+      // проверялся только baseCurrencyCode: после смены базовой валюты
+      // комиссия в валюте бюджета умножалась на устаревший
+      // exchangeRateToBase (искажение) или уходила в skipped.
+      if (t.currency === budget.currency) {
+        spent += t.feeMinor || 0;
+      } else if (t.baseCurrencyCode === budget.currency) {
         spent += Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1));
       } else {
         // Комиссия уже в baseCurrencyCode; конвертация base→budget.
@@ -201,6 +208,13 @@ function toBudgetCurrency(
   budgetCurrency: string,
   rates: readonly RateLike[],
 ): number | null {
+  // v2.1.2 (P1 ревью v2.1.1): операция УЖЕ в валюте бюджета — без всяких
+  // конвертаций (то же правило, что в analytics.ts:124 и calendar.ts:56).
+  // Раньше проверялся только baseCurrencyCode: после смены базовой валюты
+  // операция, номинированная в валюте бюджета, искажалась сохранённым
+  // exchangeRateToBase старой базы или уходила в skipped при отсутствии
+  // курса base→budget.
+  if (t.currency === budgetCurrency) return t.amountMinor;
   if (t.baseCurrencyCode === budgetCurrency) {
     return Math.round(t.amountMinor * (t.exchangeRateToBase || 1));
   }
