@@ -166,8 +166,13 @@ export function createSyncController(
         // раньше за stop() следовал resume(), и отозванное устройство продолжало
         // долбить Диск по backoff-расписанию. Возобновление — только через
         // controller.resume() при НОВОМ подключении (v1.7.0).
-        scheduler.stop();
-        if (result.status === "ok") scheduler.resume();
+        // v2.1.0 (A4): stop() — ТОЛЬКО при revoked. Раньше stop() вызывался на
+        // каждый успешный/отозванный результат и «съедал» changeTimer:
+        // накопленный за время синка отложенный push терялся, и изменения
+        // выгружались только при следующем внешнем триггере.
+        if (result.status === "revoked") {
+          scheduler.stop();
+        }
       } else {
         const fresh = await loadLocalSettings(db);
         emit(statusFrom(fresh, "error", await queueCount(), result.error));
@@ -262,6 +267,17 @@ export function createSyncController(
     },
     dispose() {
       scheduler.stop();
+      // v2.1.0 (A4): снимаем все 4 window-слушателя, поставленные start().
+      if (windowListeners) {
+        for (const [type, fn] of windowListeners) {
+          try {
+            window.removeEventListener(type, fn);
+          } catch {
+            // среда без DOM — слушателей не было
+          }
+        }
+        windowListeners = null;
+      }
     },
     markOff() {
       void (async () => {
