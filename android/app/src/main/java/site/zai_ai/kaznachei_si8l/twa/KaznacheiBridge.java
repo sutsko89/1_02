@@ -227,14 +227,23 @@ public class KaznacheiBridge {
      * JavaBridge — блокирующий HTTP допустим, таймауты ограничивают ожидание.
      * Возвращает текст файла или null (не https / не allowlist / сеть / > 1 МБ).
      */
+    /**
+     * v2.0.0: allowlist fetchText вынесен в статический метод — JVM-тест
+     * KaznacheiBridgeAllowlistTest проверяет РАЗДЕЛЬНЫЕ списки (checksums.txt
+     * релизов github.com и авто-курсы ЦБ РФ cbr-xml-daily.ru) без сети.
+     */
+    static boolean isFetchUrlAllowed(String url) {
+        if (url == null) return false;
+        return url.startsWith(ALLOWED_UPDATE_PREFIX) || url.startsWith(CBR_RATES_PREFIX);
+    }
+
     @JavascriptInterface
     public String fetchText(String url) {
         if (url == null || !url.startsWith("https://")) return null;
         // v1.8.0 (T3.6.1): два РАЗДЕЛЬНЫХ allowlist — checksums.txt релизов
         // (github.com) и авто-курсы ЦБ РФ (cbr-xml-daily.ru). Прочие домены
         // по-прежнему запрещены.
-        boolean allowed = url.startsWith(ALLOWED_UPDATE_PREFIX) || url.startsWith(CBR_RATES_PREFIX);
-        if (!allowed) {
+        if (!isFetchUrlAllowed(url)) {
             return null;
         }
         HttpURLConnection connection = null;

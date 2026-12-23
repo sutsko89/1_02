@@ -321,3 +321,26 @@ describe("v1.8.1: комиссии переводов при смене базо
     expect(barsRub.find((b) => b.key === "2026-12")!.expense).toBe(9000);
   });
 });
+
+describe("v2.0.0 — monthlyBars: 3-валютный transfer с комиссией до раннего выхода", () => {
+  it("fee учитывается, даже когда основная сумма без курса (amount === null)", () => {
+    // Перевод в EUR (снимок базы USD, 1 EUR = 1 USD), текущая база RUB.
+    // rates: только USD→RUB 90 — курса EUR→RUB НЕТ, поэтому txAmountInBase
+    // возвращает null (основная сумма терялась вместе с комиссией до фикса).
+    const t: AnalyticsTx = tx({
+      id: "f6",
+      type: "transfer",
+      amountMinor: 500000,
+      date: "2026-12-10",
+      currency: "EUR",
+      baseCurrencyCode: "USD",
+      exchangeRateToBase: 1,
+      feeMinor: 500, // 5 USD → 5 × 90 = 450 RUB minor? нет: fee в EUR → 500 × 1 = 500 USD minor → × 90 = 45000 RUB minor
+    });
+    const rates = [{ fromCurrency: "USD", toCurrency: "RUB", rate: 90, source: "manual" as const }];
+    const label = (k: string) => k;
+    const bars = monthlyBars([t], 6, "2026-12-23", "RUB", rates, label);
+    expect(bars.find((b) => b.key === "2026-12")!.expense).toBe(45000);
+    expect(bars.find((b) => b.key === "2026-12")!.net).toBe(-45000);
+  });
+});
