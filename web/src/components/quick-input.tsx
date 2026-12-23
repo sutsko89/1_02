@@ -77,6 +77,8 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
   const [showFee, setShowFee] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  // v2.1.0 (B14): ref-guard против двойного сохранения — живёт до первого await.
+  const savingRef = useRef(false);
   // v1.6.1: Android Back закрывает шторку быстрого ввода до выхода из приложения.
   useBackClose(open, onClose);
 
@@ -192,69 +194,74 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
   }
 
   async function save(): Promise<void> {
-    setError("");
-    const calc = evaluateExpression(expr);
-    if (!calc.ok || calc.value == null) {
-      setError(calc.error || "Введите сумму");
-      return;
-    }
-    let amountMinor: number;
+    // v2.1.0 (B14): guard до первого await — двойной тап «Сохранить» успевал
+    // пройти до setSaving(true): до него стоят await getAll/confirmRequest
+    // (курс валют), операция сохранялась дважды.
+    if (savingRef.current) return;
+    savingRef.current = true;
     try {
-      amountMinor = toMinor(String(calc.value));
-    } catch {
-      setError("Некорректная сумма");
-      return;
-    }
-    if (amountMinor <= 0) {
-      setError("Сумма должна быть положительной");
-      return;
-    }
-    let feeMinor = 0;
-    if (type === "transfer") {
-      if (!accountId || !accountToId) {
-        setError("Выберите счета перевода");
+      setError("");
+      const calc = evaluateExpression(expr);
+      if (!calc.ok || calc.value == null) {
+        setError(calc.error || "Введите сумму");
         return;
       }
-      if (accountId === accountToId) {
-        setError("Счета должны быть разными");
+      let amountMinor: number;
+      try {
+        amountMinor = toMinor(String(calc.value));
+      } catch {
+        setError("Некорректная сумма");
         return;
       }
-      if (feeExpr) {
-        const f = evaluateExpression(feeExpr);
-        if (!f.ok || f.value == null) {
-          setError(f.error || "Некорректная комиссия");
+      if (amountMinor <= 0) {
+        setError("Сумма должна быть положительной");
+        return;
+      }
+      let feeMinor = 0;
+      if (type === "transfer") {
+        if (!accountId || !accountToId) {
+          setError("Выберите счета перевода");
           return;
         }
-        feeMinor = toMinor(String(f.value));
-        if (feeMinor < 0) {
-          setError("Комиссия не может быть отрицательной");
+        if (accountId === accountToId) {
+          setError("Счета должны быть разными");
           return;
         }
+        if (feeExpr) {
+          const f = evaluateExpression(feeExpr);
+          if (!f.ok || f.value == null) {
+            setError(f.error || "Некорректная комиссия");
+            return;
+          }
+          feeMinor = toMinor(String(f.value));
+          if (feeMinor < 0) {
+            setError("Комиссия не может быть отрицательной");
+            return;
+          }
+        }
+      } else if (!categoryId) {
+        setError("Выберите категорию");
+        return;
       }
-    } else if (!categoryId) {
-      setError("Выберите категорию");
-      return;
-    }
-    // Кросс-валютный перевод: сумма зачисления по курсу.
-    let toAmountMinor: number | null = null;
-    let currency = fromAcc?.currency ?? "RUB";
-    if (type === "transfer" && fromAcc && toAcc && fromAcc.currency !== toAcc.currency) {
-      const ratesNow = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates);
-      const rate = pickRate(ratesNow, fromAcc.currency, toAcc.currency);
-      if (rate === null) {
-        // v1.5.1: явное согласие на 1:1 вместо молчаливой конвертации.
-        const ok = await confirmRequest({
-          title: "Курс не найден",
-          message: `Курса ${fromAcc.currency} → ${toAcc.currency} нет в сохранённых. Зачислить 1:1 (по сумме списания)?`,
-          confirmLabel: "Зачислить 1:1",
-        });
-        if (!ok) return;
+      // Кросс-валютный перевод: сумма зачисления по курсу.
+      let toAmountMinor: number | null = null;
+      let currency = fromAcc?.currency ?? "RUB";
+      if (type === "transfer" && fromAcc && toAcc && fromAcc.currency !== toAcc.currency) {
+        const ratesNow = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates);
+        const rate = pickRate(ratesNow, fromAcc.currency, toAcc.currency);
+        if (rate === null) {
+          // v1.5.1: явное согласие на 1:1 вместо молчаливой конвертации.
+          const ok = await confirmRequest({
+            title: "Курс не найден",
+            message: `Курса ${fromAcc.currency} → ${toAcc.currency} нет в сохранённых. Зачислить 1:1 (по сумме списания)?`,
+            confirmLabel: "Зачислить 1:1",
+          });
+          if (!ok) return;
+        }
+        toAmountMinor = Math.round(amountMinor * (rate ?? 1));
+        currency = fromAcc.currency;
       }
-      toAmountMinor = Math.round(amountMinor * (rate ?? 1));
-      currency = fromAcc.currency;
-    }
-    setSaving(true);
-    try {
+      setSaving(true);
       await saveTransaction({
         type,
         amountMinor,
@@ -277,6 +284,8 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
       setError(e instanceof Error ? e.message : "Не удалось сохранить");
     } finally {
       setSaving(false);
+      // v2.1.0 (B14): сброс guard в finally — форма готова к следующему вводу.
+      savingRef.current = false;
     }
   }
 
