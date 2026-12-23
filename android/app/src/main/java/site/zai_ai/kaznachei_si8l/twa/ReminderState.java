@@ -69,7 +69,10 @@ public final class ReminderState {
                 }
             }
             return new ReminderState(
-                    o.optString("lastTransactionDate", null),
+                    // v2.0.1: JSON null нельзя читать optString — org.json вернул бы
+                    // строку "null" вместо null-значения (вечернее напоминание
+                    // сравнивало today.equals("null") и никогда не совпадало).
+                    o.isNull("lastTransactionDate") ? null : o.optString("lastTransactionDate"),
                     o.optBoolean("eveningEnabled", false),
                     o.optString("eveningTime", "21:00"),
                     o.optBoolean("recurringEnabled", false),

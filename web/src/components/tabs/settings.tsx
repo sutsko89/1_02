@@ -28,9 +28,9 @@ import { importCsv } from "@/domain/csv";
 import { buildBackupJson, parseBackup, restoreBackup, type RestoreMode } from "@/domain/backup";
 import { localTodayIso } from "@/domain/format";
 import { getBridge, saveOrDownload } from "@/domain/bridge";
-import { createPinSecret, validatePinFormat } from "@/domain/pin";
+import { createPinSecret, validatePinFormat, verifyPin } from "@/domain/pin";
 import { pushReminderState, scheduleNotificationsPass } from "@/domain/notifications";
-import type { LocalDeviceSettings } from "@/db/schema";
+import type { LocalDeviceSettings, PinSecret } from "@/db/schema";
 import { CATEGORY_COLORS } from "@/domain/category-visuals";
 import {
   balancesForAccounts,
@@ -106,6 +106,11 @@ export function SettingsTab(): ReactNode {
   const [pin1, setPin1] = useState("");
   const [pin2, setPin2] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
+  // v2.0.1: текущий ПИН обязателен перед сменой/отключением блокировки;
+  // секрет текущего ПИНа (для verifyPin) держим в состоянии.
+  const [pinCurrent, setPinCurrent] = useState("");
+  const [pinDisableOpen, setPinDisableOpen] = useState(false);
+  const [pinSecret, setPinSecret] = useState<PinSecret | null>(null);
   // v2.0.0 (T4.2): «Уведомления» — двухканальные локальные уведомления.
   const [reminderCfg, setReminderCfg] = useState<LocalDeviceSettings["reminderConfig"] | null>(null);
   const [manualFrom, setManualFrom] = useState("USD");
@@ -135,6 +140,7 @@ export function SettingsTab(): ReactNode {
     // v2.0.0 (T4.1): конфиг блокировки + доступность биометрии (мост v2.0.0).
     setPinEnabled(local.pinEnabled === true);
     setHasPin(!!local.pin);
+    setPinSecret(local.pin ?? null);
     setBiometricOn(local.biometricEnabled === true);
     setAutoLockSec((local.autoLockSeconds ?? 0) as 0 | 60 | 300);
     setReminderCfg(local.reminderConfig ?? null);
@@ -374,14 +380,25 @@ export function SettingsTab(): ReactNode {
       setPinError("ПИН не совпал — введите оба раза одинаково");
       return;
     }
+    // v2.0.1: при СМЕНЕ ПИНа — проверка текущего (кто угодно с разблокированным
+    // экраном не должен иметь возможность молча заменить ПИН).
+    if (pinEnabled && pinSecret) {
+      const ok = await verifyPin(pinCurrent, pinSecret);
+      if (!ok) {
+        setPinError("Неверный текущий ПИН");
+        return;
+      }
+    }
     try {
       const secret = await createPinSecret(pin1);
       await saveLocalSettings({ pin: secret, pinEnabled: true, pinFailedAttempts: 0, pinLockUntil: null });
       setPinEnabled(true);
       setHasPin(true);
+      setPinSecret(secret);
       setPinSetupOpen(false);
       setPin1("");
       setPin2("");
+      setPinCurrent("");
       setPinError(null);
       window.dispatchEvent(new Event("kaznachei-lock-changed"));
       haptic();
@@ -392,6 +409,12 @@ export function SettingsTab(): ReactNode {
   }
 
   async function disablePin(): Promise<void> {
+    // v2.0.1: отключение требует текущий ПИН (панель pinDisableOpen) —
+    // раньше хватило одного confirm, экран мог остаться разблокированным.
+    if (!pinSecret || !(await verifyPin(pinCurrent, pinSecret))) {
+      setPinError("Неверный текущий ПИН");
+      return;
+    }
     if (!(await confirmRequest({
       title: "Отключить блокировку?",
       message: "ПИН будет удалён, экран блокировки и биометрия перестанут работать.",
@@ -400,8 +423,12 @@ export function SettingsTab(): ReactNode {
     await saveLocalSettings({ pin: undefined, pinEnabled: false, biometricEnabled: false, pinFailedAttempts: 0, pinLockUntil: null });
     setPinEnabled(false);
     setHasPin(false);
+    setPinSecret(null);
     setBiometricOn(false);
     setPinSetupOpen(false);
+    setPinDisableOpen(false);
+    setPinCurrent("");
+    setPinError(null);
     window.dispatchEvent(new Event("kaznachei-lock-changed"));
     toast("Блокировка отключена", "success");
   }
@@ -539,15 +566,61 @@ export function SettingsTab(): ReactNode {
                 setPinSetupOpen(true);
                 setPinError(null);
               } else {
-                void disablePin();
+                // v2.0.1: отключение — через панель с обязательным текущим ПИНом.
+                setPinDisableOpen(true);
+                setPinCurrent("");
+                setPinError(null);
               }
             }}
             className="h-5 w-5 accent-emerald-600"
           />
         </label>
+        {/* v2.0.1: отключение блокировки — только с текущим ПИНом. */}
+        {pinDisableOpen && (
+          <div className="mt-3 space-y-2 rounded-lg bg-surface-2 p-3">
+            <p className="text-xs font-medium text-main">Отключение блокировки</p>
+            <input
+              className={inputCls}
+              value={pinCurrent}
+              onChange={(e) => setPinCurrent(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              inputMode="numeric"
+              autoComplete="off"
+              placeholder="Текущий ПИН"
+            />
+            {pinError && <p className="text-xs text-red-500">{pinError}</p>}
+            <div className="flex gap-2">
+              <button
+                onClick={() => void disablePin()}
+                className="flex-1 rounded-lg bg-red-600 py-2 text-sm font-semibold text-white active:bg-red-700"
+              >
+                Отключить блокировку
+              </button>
+              <button
+                onClick={() => {
+                  setPinDisableOpen(false);
+                  setPinCurrent("");
+                  setPinError(null);
+                }}
+                className="rounded-lg bg-surface-3 px-3 py-2 text-sm font-medium text-muted active:opacity-80"
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        )}
         {pinSetupOpen && (
           <div className="mt-3 space-y-2 rounded-lg bg-surface-2 p-3">
             <p className="text-xs font-medium text-main">{pinEnabled ? "Смена ПИНа" : "Задайте новый ПИН"}</p>
+            {pinEnabled && (
+              <input
+                className={inputCls}
+                value={pinCurrent}
+                onChange={(e) => setPinCurrent(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                inputMode="numeric"
+                autoComplete="off"
+                placeholder="Текущий ПИН"
+              />
+            )}
             <input
               className={inputCls}
               value={pin1}
@@ -577,6 +650,7 @@ export function SettingsTab(): ReactNode {
                   setPinSetupOpen(false);
                   setPin1("");
                   setPin2("");
+                  setPinCurrent("");
                   setPinError(null);
                 }}
                 className="rounded-lg bg-surface-3 px-3 py-2 text-sm font-medium text-muted active:opacity-80"
@@ -591,6 +665,7 @@ export function SettingsTab(): ReactNode {
           <button
             onClick={() => {
               setPinSetupOpen(true);
+              setPinCurrent("");
               setPinError(null);
             }}
             className="mt-2 w-full rounded-lg bg-surface-2 py-2 text-xs font-medium text-main active:bg-surface-3"
