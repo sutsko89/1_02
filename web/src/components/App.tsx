@@ -18,7 +18,14 @@ import { OverviewTab } from "./tabs/overview";
 import { SettingsTab } from "./tabs/settings";
 import { SyncIndicator, SyncStatusContext } from "./tabs/sync";
 import { QuickInputSheet } from "./quick-input";
+import { LockScreen } from "./lock-screen";
 import { consumeTopHistoryEntry } from "@/domain/back-close";
+import { getBridge } from "@/domain/bridge";
+import {
+  LOCK_HIDDEN_AT_KEY,
+  shouldLockOnVisible,
+  type PinSecret,
+} from "@/domain/pin";
 import { setHapticsEnabled, setHideAmounts, haptic } from "@/domain/preferences";
 import {
   ensureMigrated,
@@ -68,6 +75,64 @@ export function App(): ReactNode {
   const expectedPopRef = useRef(false);
   const tabRef = useRef<TabKey>(tab);
   tabRef.current = tab;
+  // v2.0.0 (T4.1): экран блокировки (ПИН/биометрия) — строго локальная защита.
+  const [locked, setLocked] = useState(false);
+  const [lockConfig, setLockConfig] = useState<{
+    pin: PinSecret | null;
+    biometricEnabled: boolean;
+    lockUntil: string | null;
+    failedAttempts: number;
+  } | null>(null);
+
+  /** Разблокировка: сброс счётчика уже сделан на экране ПИНа. */
+  const unlockApp = useCallback(() => {
+    setLocked(false);
+  }, []);
+
+  // T4.1: FLAG_SECURE — запрет скриншотов/превью при включённой блокировке;
+  // восстановление на старте до показа контента (нативно читает pref).
+  const applySecureFlag = useCallback((enabled: boolean) => {
+    const bridge = getBridge();
+    if (bridge && typeof bridge.setSecureFlag === "function") {
+      try {
+        bridge.setSecureFlag(enabled);
+      } catch {
+        // не критично — защита экрана может отсутствовать
+      }
+    }
+  }, []);
+
+  // v2.0.0 (T4.1): перечитать конфиг блокировки из IndexedDB (visibilitychange,
+  // «kaznachei-lock-changed»). Возвращает актуальный local (или null).
+  const applyLockConfig = useCallback(async (): Promise<{ pinEnabled: boolean; pin: PinSecret | null; autoLockSeconds: number } | null> => {
+    try {
+      const { loadLocalSettings } = await import("@/db/db");
+      const local = await loadLocalSettings(globalThis.__kaznacheiDb!);
+      setLockConfig({
+        pin: local.pin ?? null,
+        biometricEnabled: local.biometricEnabled === true,
+        lockUntil: local.pinLockUntil ?? null,
+        failedAttempts: local.pinFailedAttempts ?? 0,
+      });
+      applySecureFlag(local.pinEnabled === true && !!local.pin);
+      if (!local.pinEnabled || !local.pin) setLocked(false);
+      return { pinEnabled: local.pinEnabled === true, pin: local.pin ?? null, autoLockSeconds: local.autoLockSeconds ?? 0 };
+    } catch {
+      return null;
+    }
+  }, [applySecureFlag]);
+
+  // T4.1: пока экран блокировки показан — системный «Назад» уводит
+  // приложение в фон (нативный lockGuard), а не в WebView.
+  useEffect(() => {
+    const bridge = getBridge();
+    if (!bridge || typeof bridge.setLockGuard !== "function") return;
+    try {
+      bridge.setLockGuard(locked);
+    } catch {
+      // старая обёртка — пропускаем
+    }
+  }, [locked]);
 
   useEffect(() => {
     let cancelled = false;
@@ -88,6 +153,25 @@ export function App(): ReactNode {
         setHapticsEnabled(local.hapticsEnabled !== false);
         setHideAmounts(local.hideAmounts);
         setHideAmountsState(local.hideAmounts);
+        // v2.0.0 (T4.1): конфиг блокировки + решение об автоблокировке.
+        // Если APK был убит системой в свёрнутом виде, момент скрытия
+        // сохранён в localStorage (LOCK_HIDDEN_AT_KEY) — решаем при старте.
+        setLockConfig({
+          pin: local.pin ?? null,
+          biometricEnabled: local.biometricEnabled === true,
+          lockUntil: local.pinLockUntil ?? null,
+          failedAttempts: local.pinFailedAttempts ?? 0,
+        });
+        applySecureFlag(local.pinEnabled === true && !!local.pin);
+        try {
+          const hiddenAtRaw = window.localStorage.getItem(LOCK_HIDDEN_AT_KEY);
+          if (local.pinEnabled && local.pin && shouldLockOnVisible(hiddenAtRaw ? Number(hiddenAtRaw) : null, local.autoLockSeconds ?? 0, Date.now())) {
+            setLocked(true);
+          }
+          if (hiddenAtRaw !== null) window.localStorage.removeItem(LOCK_HIDDEN_AT_KEY);
+        } catch {
+          // localStorage недоступен — автоблокировка работает в рамках сессии
+        }
         // Этап 2 (T2.3/T2.6): контроллер синка — старт, триггеры, статус для индикатора.
         const controller = createSyncController(db, (st) => setSyncStatus(st));
         setActiveSyncController(controller);
@@ -147,6 +231,8 @@ export function App(): ReactNode {
     return () => {
       cancelled = true;
     };
+    // applySecureFlag стабилен (useCallback []); монтирование — один раз.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -154,6 +240,46 @@ export function App(): ReactNode {
       navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("SW registration failed:", e));
     }
   }, []);
+
+  // v2.0.0 (T4.1): автоблокировка по visibilitychange («Сразу»/«1 мин»/«5 мин»).
+  useEffect(() => {
+    if (!ready || typeof document === "undefined") return;
+    const onVis = () => {
+      if (document.visibilityState === "hidden") {
+        try {
+          window.localStorage.setItem(LOCK_HIDDEN_AT_KEY, String(Date.now()));
+        } catch {
+          // без localStorage автоблокировка считается только в рамках сессии
+        }
+        return;
+      }
+      let hiddenAt: number | null = null;
+      try {
+        const raw = window.localStorage.getItem(LOCK_HIDDEN_AT_KEY);
+        hiddenAt = raw === null ? null : Number(raw);
+        window.localStorage.removeItem(LOCK_HIDDEN_AT_KEY);
+      } catch {
+        hiddenAt = null;
+      }
+      void (async () => {
+        const cfg = await applyLockConfig();
+        if (cfg && cfg.pinEnabled && cfg.pin && shouldLockOnVisible(hiddenAt, cfg.autoLockSeconds, Date.now())) {
+          setLocked(true);
+        }
+      })();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [ready, applyLockConfig]);
+
+  // v2.0.0 (T4.1): настройки «Безопасности» сообщают об изменении конфига.
+  useEffect(() => {
+    const onLockChanged = () => {
+      void applyLockConfig();
+    };
+    window.addEventListener("kaznachei-lock-changed", onLockChanged);
+    return () => window.removeEventListener("kaznachei-lock-changed", onLockChanged);
+  }, [applyLockConfig]);
 
   // T3.7.3: системный «Назад» — шторки/диалоги (back-close) → вкладка →
   // «Обзор» → выход. Для не-«Обзор» вкладок держим ОДНУ history-запись;
@@ -264,6 +390,23 @@ export function App(): ReactNode {
           <p className="text-sm text-muted">Казначей загружается…</p>
         </div>
       </div>
+    );
+  }
+
+  // v2.0.0 (T4.1): экран блокировки ПОЛНОСТЬЮ заменяет интерфейс — обойти
+  // нельзя, пока не введён ПИН или не пройдена биометрия.
+  if (locked && lockConfig?.pin) {
+    return (
+      <>
+        <LockScreen
+          pin={lockConfig.pin}
+          biometricEnabled={lockConfig.biometricEnabled}
+          initialLockUntil={lockConfig.lockUntil}
+          initialFailedAttempts={lockConfig.failedAttempts}
+          onUnlock={unlockApp}
+        />
+        <ToastHost />
+      </>
     );
   }
 

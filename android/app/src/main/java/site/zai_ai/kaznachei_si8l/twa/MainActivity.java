@@ -3,6 +3,7 @@ package site.zai_ai.kaznachei_si8l.twa;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.net.Uri;
@@ -16,6 +17,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.view.WindowManager;
 
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -43,7 +45,12 @@ import java.util.Locale;
  *  - Origin WebView (https://appassets.androidplatform.net) совпадает с v1.4.0 —
  *    данные IndexedDB пользователей сохраняются при обновлении поверх.
  */
-public class MainActivity extends Activity {
+/**
+ * v2.0.0 (T4.1): базовый класс сменён Activity → FragmentActivity —
+ * androidx.biometric.BiometricPrompt принимает только FragmentActivity.
+ * Поведение WebView-обёртки не меняется (без AppCompat-темы, без фрагментов).
+ */
+public class MainActivity extends androidx.fragment.app.FragmentActivity {
 
     /** Хост локального контента (совпадает с v1.4.0 — критично для IndexedDB). */
     public static final String LOCAL_HOST = "appassets.androidplatform.net";
@@ -123,6 +130,14 @@ public class MainActivity extends Activity {
         // Канал уведомлений об обновлениях (API 26+; T0.2).
         KaznacheiBridge.ensureNotificationChannel(this);
 
+        // v2.0.0 (T4.1): FLAG_SECURE восстанавливается ДО показа контента —
+        // превью приложения в списке задач не показывает данные даже в момент
+        // холодного старта (web выставляет/снимает флаг через мост).
+        SharedPreferences nativePrefs = getSharedPreferences(KaznacheiBridge.NATIVE_PREFS, MODE_PRIVATE);
+        if (nativePrefs.getBoolean(KaznacheiBridge.KEY_SECURE_FLAG, false)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+
         webView.loadUrl(START_URL);
     }
 
@@ -172,6 +187,13 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // v2.0.0 (T4.1): пока показан экран ПИНа, системный «Назад» уводит
+        // приложение в фон — экран блокировки нельзя обойти и активность
+        // не завершается.
+        if (bridge != null && bridge.isLockGuardEnabled()) {
+            moveTaskToBack(true);
+            return;
+        }
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {

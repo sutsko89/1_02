@@ -11,12 +11,16 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.util.Base64;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.widget.Toast;
 
+import androidx.biometric.BiometricManager;
+import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
 
 import java.io.ByteArrayOutputStream;
+import java.util.concurrent.Executor;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -116,6 +120,25 @@ public class KaznacheiBridge {
 
     private final MainActivity activity;
     private PendingSave pendingSave;
+
+    // ------------------------------------------------------------------
+    // v2.0.0 (T4.1): блокировка приложения — ПИН/биометрия/FLAG_SECURE
+    // ------------------------------------------------------------------
+
+    /** v2.0.0: отдельные native-настройки (FLAG_SECURE и т.п.) — plain prefs. */
+    public static final String NATIVE_PREFS = "kaznachei_native";
+    public static final String KEY_SECURE_FLAG = "secure_flag_enabled";
+
+    /** Пока true — системный «Назад» уводит приложение в фон (экран ПИНа нельзя обойти). */
+    private volatile boolean lockGuardEnabled;
+    /** Состояние BiometricPrompt: pending | ok | failed | error (для biometricPoll). */
+    private volatile String biometricState = "pending";
+    private volatile String biometricError;
+
+    /** Для MainActivity.onBackPressed (package-private). */
+    boolean isLockGuardEnabled() {
+        return lockGuardEnabled;
+    }
     /** v1.6.1: кеш OkHttp-клиента WebDAV (пересоздаётся при смене кред). */
     private WebDavClient webDavClient;
     private String webDavCreds;
@@ -758,5 +781,148 @@ public class KaznacheiBridge {
         byte[] a = (expected == null ? "" : expected).getBytes(StandardCharsets.US_ASCII);
         byte[] b = (actual == null ? "" : actual).getBytes(StandardCharsets.US_ASCII);
         return MessageDigest.isEqual(a, b);
+    }
+}    // ------------------------------------------------------------------
+    // v2.0.0 (T4.1): JS-мост — биометрия, FLAG_SECURE, lockGuard
+    // ------------------------------------------------------------------
+
+    /**
+     * Доступность биометрии (androidx.biometric, API 24+): "available" |
+     * "none_enrolled" | "no_hardware" | "hw_unavailable" | "unsupported" | "error".
+     * Аккуратная обработка API < 30: BiometricManager библиотеки работает через
+     * FingerprintManagerCompat на старых версиях.
+     */
+    @JavascriptInterface
+    public String isBiometricAvailable() {
+        try {
+            if (Build.VERSION.SDK_INT < 24) return "unsupported";
+            BiometricManager manager = BiometricManager.from(activity);
+            int can = manager.canAuthenticate();
+            switch (can) {
+                case BiometricManager.BIOMETRIC_SUCCESS:
+                    return "available";
+                case BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED:
+                    return "none_enrolled";
+                case BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE:
+                    return "no_hardware";
+                case BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE:
+                    return "hw_unavailable";
+                default:
+                    return "error";
+            }
+        } catch (Exception e) {
+            return "error";
+        }
+    }
+
+    /**
+     * Запуск BiometricPrompt для разблокировки приложения. Результат — через
+     * biometricPoll(): {"state":"pending"|"ok"|"failed"|"error","error"?}.
+     * API 30+: BIOMETRIC_WEAK | DEVICE_CREDENTIAL (fallback на системный ПИН).
+     * API 24–29: BIOMETRIC_WEAK + negative button «Отмена» (комбинация с
+     * DEVICE_CREDENTIAL на этих уровнях не поддерживается).
+     */
+    @JavascriptInterface
+    public String promptBiometric() {
+        if (Build.VERSION.SDK_INT < 24) return "Биометрия недоступна (нужен Android 7.0+)";
+        String availability = isBiometricAvailable();
+        boolean canFallbackToDeviceCredential = Build.VERSION.SDK_INT >= 30;
+        if (!"available".equals(availability) && !canFallbackToDeviceCredential) {
+            return "Биометрия не настроена на этом устройстве — введите ПИН";
+        }
+        biometricState = "pending";
+        biometricError = null;
+        try {
+            activity.runOnUiThread(() -> {
+                try {
+                    Executor executor = ContextCompat.getMainExecutor(activity);
+                    BiometricPrompt prompt = new BiometricPrompt(activity, executor, biometricCallback);
+                    BiometricPrompt.PromptInfo.Builder builder = new BiometricPrompt.PromptInfo.Builder()
+                            .setTitle("Разблокировка «Казначея»")
+                            .setSubtitle("Подтвердите вход в приложение");
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        builder.setAllowedAuthenticators(
+                                BiometricPrompt.AUTHENTICATOR_BIOMETRIC_WEAK
+                                        | BiometricPrompt.AUTHENTICATOR_DEVICE_CREDENTIAL);
+                    } else {
+                        builder.setAllowedAuthenticators(BiometricPrompt.AUTHENTICATOR_BIOMETRIC_WEAK)
+                                .setNegativeButtonText("Отмена");
+                    }
+                    prompt.authenticate(builder.build());
+                } catch (Exception e) {
+                    biometricState = "error";
+                    biometricError = e.getMessage() == null ? "Не удалось запустить биометрию" : e.getMessage();
+                }
+            });
+            return "ok";
+        } catch (Exception e) {
+            biometricState = "error";
+            biometricError = e.getMessage() == null ? "Не удалось запустить биометрию" : e.getMessage();
+            return "error";
+        }
+    }
+
+    private final BiometricPrompt.AuthenticationCallback biometricCallback =
+            new BiometricPrompt.AuthenticationCallback() {
+                @Override
+                public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                    biometricState = "ok";
+                    biometricError = null;
+                }
+
+                @Override
+                public void onAuthenticationError(int errorCode, CharSequence errString) {
+                    // Отмена пользователем / negative button — «failed» (можно повторить),
+                    // прочие (нет биометрии, ошибка датчика, блокировка) — «error».
+                    if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                            || errorCode == BiometricPrompt.ERROR_USER_CANCELED) {
+                        biometricState = "failed";
+                    } else {
+                        biometricState = "error";
+                    }
+                    biometricError = errString == null ? null : errString.toString();
+                }
+            };
+
+    /** Опрос результата биометрии: {"state":"pending"|"ok"|"failed"|"error","error"?}. */
+    @JavascriptInterface
+    public String biometricPoll() {
+        try {
+            org.json.JSONObject json = new org.json.JSONObject();
+            json.put("state", biometricState);
+            if (biometricError != null) json.put("error", biometricError);
+            return json.toString();
+        } catch (Exception e) {
+            return "{\"state\":\"pending\"}";
+        }
+    }
+
+    /**
+     * FLAG_SECURE (T4.1): запрет скриншотов и превью в списке задач при
+     * включённой блокировке. Значение дублируется в NATIVE_PREFS и
+     * восстанавливается MainActivity.onCreate ДО показа контента.
+     */
+    @JavascriptInterface
+    public String setSecureFlag(final boolean enabled) {
+        activity.getSharedPreferences(NATIVE_PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_SECURE_FLAG, enabled).apply();
+        activity.runOnUiThread(() -> {
+            if (enabled) {
+                activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            } else {
+                activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+        });
+        return "ok";
+    }
+
+    /**
+     * Экран блокировки активен (T4.1): системный «Назад» уводит приложение
+     * в фон (moveTaskToBack), экран ПИНа нельзя обойти.
+     */
+    @JavascriptInterface
+    public String setLockGuard(final boolean enabled) {
+        lockGuardEnabled = enabled;
+        return "ok";
     }
 }

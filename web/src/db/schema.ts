@@ -167,6 +167,17 @@ export interface ExchangeRate extends SyncableEntity {
   source: "auto" | "manual";
 }
 
+/**
+ * T4.1 (v2.0.0): секрет ПИНа — ТОЛЬКО соль/хэш/параметры (PBKDF2-SHA256,
+ * Web Crypto). Сам ПИН нигде не хранится; сброс при утере без биометрии —
+ * только очисткой данных приложения. Строго локально, НЕ синхронизируется.
+ */
+export interface PinSecret {
+  salt: string; // base64, 16 случайных байт
+  hash: string; // base64, 256 бит PBKDF2-SHA256
+  iterations: number; // >= 100000
+}
+
 export interface LocalDeviceSettings {
   deviceId: string; // UUIDv4 этого устройства (совпадает с Device.id)
   currentMemberId: string;
@@ -176,6 +187,12 @@ export interface LocalDeviceSettings {
   pinEnabled: boolean;
   biometricEnabled: boolean;
   autoLockSeconds: 0 | 60 | 300;
+  /** T4.1 (v2.0.0): хэш ПИНа (есть только когда ПИН установлен). */
+  pin?: PinSecret;
+  /** T4.1: персистентный счётчик ошибок ПИНа (не сбрасывается перезапуском APK). */
+  pinFailedAttempts?: number;
+  /** T4.1: заблокировано до (UTC ISO) — после 5 ошибок, таймаут нарастающий. */
+  pinLockUntil?: string | null;
   lastUsedAccountByType: Partial<Record<"income" | "expense" | "transfer", string>>;
   lastCursor: string | null;
   firedBudgetAlerts: string[];
