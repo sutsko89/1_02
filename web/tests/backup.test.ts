@@ -2,7 +2,8 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import "fake-indexeddb/auto";
 import { buildBackupJson, canonicalJson, parseBackup, restoreBackup, restoreLegacyV2Dump, validateLegacyV2DumpData, MAX_BACKUP_JSON_BYTES, type ParsedBackup } from "@/domain/backup";
-import { ensureMigrated, getAll, getOne, onDataChanged, openDb, putOne, STORE } from "@/db/db";
+import { ensureMigrated, getAll, getOne, loadFamilySettings, loadLocalSettings, onDataChanged, openDb, outboxEntries, putOne, STORE } from "@/db/db";
+import { LocalDeviceSettings } from "@/db/schema";
 import { saveTransaction, saveCategory, setDb, setRepoContext, deleteTransaction } from "@/db/repo";
 
 async function freshDb(): Promise<IDBDatabase> {
@@ -405,5 +406,103 @@ describe("v2.1.1 (A8) — legacy-дамп v2: строгая валидация 
     const local = await getOne<{ deviceId: string; theme: string; pinEnabled: boolean }>(db, STORE.localSettings, "dev-keep");
     expect(local?.theme).toBe("dark"); // local_device_settings не тронут
     expect(local?.pinEnabled).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v2.1.2 (P1-03): replace при активной синхронизации
+// ---------------------------------------------------------------------------
+
+describe("v2.1.2 (P1-03) — restoreBackup replace при активной синхронизации", () => {
+  it("replace отключает sync, чистит outbox и сохраняет локальную консистентность", async () => {
+    const db = await freshDb();
+    await seed(db);
+    // Активная синхронизация со СТАРЫМИ acked/snapshotN ( stale-состояние) и секретами.
+    await putOne(db, STORE.localSettings, {
+      deviceId: "dev-1",
+      currentMemberId: "member-1",
+      theme: "light",
+      hideAmounts: false,
+      hapticsEnabled: true,
+      pinEnabled: false,
+      biometricEnabled: false,
+      autoLockSeconds: 0,
+      lastUsedAccountByType: {},
+      lastCursor: null,
+      firedBudgetAlerts: [],
+      reminderConfig: { recurringEnabled: false, recurringTime: "20:00", budgetAlertsEnabled: false, eveningEnabled: false, eveningTime: "21:00" },
+      migratedV1: true,
+      migrationSnapshotAt: null,
+      sync: {
+        enabled: true,
+        familyId: "fam-old",
+        webdavLogin: "ivanov",
+        label: "Семья",
+        connectedAt: "2026-12-01T00:00:00.000Z",
+        lastSyncAt: "2026-12-01T00:00:00.000Z",
+        lastOutcome: null,
+        acked: { "dev-9": 42 },
+        snapshotN: 7,
+      },
+      syncSecrets: { familyKey: "stale-key" },
+    } as LocalDeviceSettings);
+    // Мусор в outbox (старая очередь) — должен быть очищен.
+    await putOne(db, STORE.syncOutbox, { seq: 999, entityType: "transactions", entityId: "tx-junk", updatedAt: "2026-12-01T00:00:00.000Z" });
+
+    const parsed = await parseBackup(await buildBackupJson(db, "test"));
+    expect(parsed.integrityOk).toBe(true);
+    // Бэкап сделан на «этом» устройстве: identity передаётся, как в settings.tsx.
+    const result = await restoreBackup(db, parsed.payload, "replace", "autobackup", { deviceId: "dev-1", authorId: "member-1" });
+    expect(result.mode).toBe("replace");
+    expect(result.written).toBeGreaterThan(0);
+
+    // Политика P1-03: sync ЯВНО отключена (раньше оставались старые
+    // acked/snapshotN, и первый же sync молча перезаписал бы семью).
+    const local = await loadLocalSettings(db);
+    expect(local.sync).toBeUndefined();
+    expect(local.syncSecrets).toBeUndefined();
+    // identity устройства сохранена (deviceId/ПИН/тема переживают replace).
+    expect(local.deviceId).toBe("dev-1");
+    // outbox пуст — восстановленные данные НЕ ставятся в очередь.
+    expect(await outboxEntries(db)).toHaveLength(0);
+
+    // Данные восстановлены из бэкапа.
+    const txs = await getAll<{ id: string }>(db, STORE.transactions);
+    expect(txs.some((t) => t.id === "tx-1")).toBe(true);
+
+    // Текущее устройство гарантированно есть в STORE.devices.
+    const devices = await getAll<{ id: string }>(db, STORE.devices);
+    expect(devices.some((d) => d.id === "dev-1")).toBe(true);
+
+    // Читатели после replace не падают.
+    await expect(loadFamilySettings(db)).resolves.toBeTruthy();
+    await expect(loadLocalSettings(db)).resolves.toBeTruthy();
+  });
+
+  it("replace при ВЫКЛЮЧЕННОЙ синхронизации не трогает local_device_settings", async () => {
+    const db = await freshDb();
+    await seed(db);
+    await putOne(db, STORE.localSettings, {
+      deviceId: "dev-1",
+      currentMemberId: "member-1",
+      theme: "dark",
+      hideAmounts: false,
+      hapticsEnabled: true,
+      pinEnabled: false,
+      biometricEnabled: false,
+      autoLockSeconds: 0,
+      lastUsedAccountByType: {},
+      lastCursor: null,
+      firedBudgetAlerts: [],
+      reminderConfig: { recurringEnabled: false, recurringTime: "20:00", budgetAlertsEnabled: false, eveningEnabled: false, eveningTime: "21:00" },
+      migratedV1: true,
+      migrationSnapshotAt: null,
+    } as LocalDeviceSettings);
+    const parsed = await parseBackup(await buildBackupJson(db, "test"));
+    await restoreBackup(db, parsed.payload, "replace", "autobackup", { deviceId: "dev-1", authorId: "member-1" });
+    const local = await loadLocalSettings(db);
+    // sync и не было — ничего не изменилось (кроме данных).
+    expect(local.sync).toBeUndefined();
+    expect(local.theme).toBe("dark");
   });
 });
