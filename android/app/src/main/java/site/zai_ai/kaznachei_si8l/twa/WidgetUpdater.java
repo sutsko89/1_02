@@ -10,7 +10,6 @@ import android.widget.RemoteViews;
 
 import android.appwidget.AppWidgetManager;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -18,7 +17,9 @@ import org.json.JSONObject;
  * Web присылает снимок WidgetState (bridge.updateWidgetData) после старта,
  * мутаций, смены hideAmounts и синка; здесь — хранение в SharedPreferences,
  * суточный пересчёт через WidgetMath и отрисовка RemoteViews:
- *  - «Свободно сегодня» (остаток с вычетом наступивших scheduled);
+ *  - «Свободно сегодня» (freeToSpendMinor из снимка как есть: remainingPlanned
+ *    до конца периода уже вычтен в overview.freeToSpend — B2 v2.0.1,
+ *    без повторного вычитания наступивших scheduled);
  *  - «Остаток бюджета» (≈ safePerDay/день + метка источника);
  *  - кнопка «+» → kaznachei://add?type=expense;
  *  - метка актуальности («обновлено сегодня» / «данные от DD MMM» при > 48 ч);
@@ -75,9 +76,14 @@ public final class WidgetUpdater {
                     amount = context.getString(R.string.widget_period_expired);
                     meta = "Расчётный период закончился";
                 } else {
-                    JSONArray scheduled = o.optJSONArray("scheduled");
-                    long consumed = WidgetMath.scheduledBetween(scheduled, snapshotDate, today);
-                    long remaining = WidgetMath.remaining(free, consumed);
+                    // B2 (v2.0.1): остаток берём из снимка КАК ЕСТЬ. freeToSpendMinor
+                    // уже вычел remainingPlanned за (snapshotDate..periodEnd] на момент
+                    // снимка (overview.freeToSpend); прежнее вычитание
+                    // scheduledBetween(snapshotDate..today] считало те же платежи
+                    // ВТОРОЙ раз и занижало «свободно». Наступившие платежи уже
+                    // учтены в следующем снимке web (после автоплатежа и мутаций).
+                    // Пересчитываем только daysLeft/safePerDay на остаток периода.
+                    long remaining = free;
                     int daysLeft = WidgetMath.daysLeft(periodEndDate, today);
                     long perDay = WidgetMath.safePerDay(remaining, daysLeft);
                     amount = hideAmounts

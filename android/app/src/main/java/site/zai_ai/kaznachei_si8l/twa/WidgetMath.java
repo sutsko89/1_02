@@ -1,15 +1,16 @@
 package site.zai_ai.kaznachei_si8l.twa;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
  * T4.3 (v2.0.0): суточный пересчёт Android-виджета «Свободно сегодня» —
  * ЧИСТЫЕ функции для JVM-тестов (gradle :app:testDebugUnitTest).
  *
- * Правила ТЗ T4.3.3:
- *  - ежедневно (~00:05 WorkManager) вычитаются запланированные регулярные
- *    платежи в интервале (snapshotDate..today];
+ * Правила ТЗ T4.3.3 (с поправкой B2 v2.0.1):
+ *  - остаток берётся из снимка КАК ЕСТЬ: freeToSpendMinor уже вычел
+ *    remainingPlanned за (snapshotDate..periodEnd] на момент снимка;
+ *    повторное вычитание scheduled (snapshotDate..today] было двойным
+ *    учётом и убрано — пересчитываются только daysLeft/safePerDay;
  *  - daysLeft = max(1, diffCalendarDays(today, periodEndDate) + 1);
  *  - safePerDay = floor(remaining / daysLeft);
  *  - today > periodEndDate — период истёк («Откройте для нового периода»);
@@ -22,26 +23,6 @@ import org.json.JSONObject;
 public final class WidgetMath {
 
     private WidgetMath() {
-    }
-
-    /** Сумма запланированных платежей в (snapshotDate..today], минорные. */
-    public static long scheduledBetween(JSONArray scheduled, String snapshotDate, String today) {
-        long sum = 0;
-        if (scheduled == null || snapshotDate == null || today == null) return 0;
-        for (int i = 0; i < scheduled.length(); i++) {
-            JSONObject item = scheduled.optJSONObject(i);
-            if (item == null) continue;
-            String date = item.optString("date", "");
-            if (date.compareTo(snapshotDate) > 0 && date.compareTo(today) <= 0) {
-                sum += item.optLong("amountMinor", 0);
-            }
-        }
-        return sum;
-    }
-
-    /** Остаток: «свободно» минус уже наступившие запланированные платежи. */
-    public static long remaining(long freeToSpendMinor, long consumedScheduled) {
-        return freeToSpendMinor - consumedScheduled;
     }
 
     /** Дней до конца периода ВКЛЮЧАЯ сегодня: max(1, diff + 1). */

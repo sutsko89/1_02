@@ -2,8 +2,9 @@
  * T4.3 (v2.0.0): состояние Android-виджета «Свободно сегодня» (4×1 / 2×2).
  * Web собирает снимок WidgetState после старта, мутаций, смены hideAmounts и
  * синка и передаёт его нативно (bridge.updateWidgetData). Нативный WorkManager
- * (~00:05 ежедневно) вычитает запланированные регулярные платежи за
- * (snapshotDate..today] (WidgetMath) и пересчитывает daysLeft/safePerDay.
+ * (~00:05 ежедневно) берёт freeToSpendMinor из снимка КАК ЕСТЬ —
+ * remainingPlanned до конца периода уже вычтен в overview.freeToSpend
+ * (B2 v2.0.1: без повторного вычитания) — и пересчитывает daysLeft/safePerDay.
  *
  * Все поля строго ЛОКАЛЬНЫЕ — в sync_outbox не попадают.
  */
@@ -33,7 +34,7 @@ export interface WidgetStateJson {
   /** Символ валюты для виджета (₽/$/€…). */
   currencySymbol: string;
   hideAmounts: boolean;
-  /** Подпись режима («по бюджету до 31 дек (12 дн.)» / «по картам и наличным…»). */
+  /** Короткая подпись режима для одной строки виджета: «по бюджету» / «по картам» (B2 v2.0.1). */
   sourceLabel: string;
   /** Суммарно запланировано регулярных до конца периода (базовая валюта). */
   scheduledUntilPeriodEnd: number;
@@ -100,11 +101,21 @@ export function buildWidgetState(input: BuildWidgetStateInput): WidgetStateJson 
     daysLeft: input.freeToSpend ? input.freeToSpend.daysLeft : daysLeftInPeriod(input.period, input.today),
     currencySymbol: currencySymbolOf(input.freeToSpend?.currency ?? input.baseCurrency),
     hideAmounts: input.hideAmounts,
-    sourceLabel: input.freeToSpend?.label ?? "",
+    // B2 (v2.0.1): для виджета метка сокращается до источника — длинная
+    // «по бюджету до 31 дек (12 дн.)» в maxLines="1" обрезала «≈X/день»
+    // и дату обновления.
+    sourceLabel: widgetSourceLabel(input.freeToSpend?.label ?? ""),
     scheduledUntilPeriodEnd,
     scheduled,
     updatedAt: new Date().toISOString(),
   };
+}
+
+/** Короткая подпись источника для строки виджета (B2 v2.0.1). */
+export function widgetSourceLabel(fullLabel: string): string {
+  if (fullLabel.startsWith("по бюджету")) return "по бюджету";
+  if (fullLabel.startsWith("по картам")) return "по картам";
+  return fullLabel;
 }
 
 // ---------------------------------------------------------------------------
