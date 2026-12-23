@@ -94,12 +94,14 @@ export async function putMany(db: IDBDatabase, store: StoreName, items: unknown[
   const os = tx.objectStore(store);
   for (const item of items) os.put(item);
   await txDone(tx);
+  notifyDataChanged();
 }
 
 export async function putOne(db: IDBDatabase, store: StoreName, item: unknown): Promise<void> {
   const tx = db.transaction(store, "readwrite");
   tx.objectStore(store).put(item);
   await txDone(tx);
+  notifyDataChanged();
 }
 
 /**
@@ -179,9 +181,28 @@ export async function outboxEntries(db: IDBDatabase): Promise<SyncOutboxItem[]> 
 /**
  * Событие «данные изменились» (T2.3 триггер синка): ставится после каждой
  * записи в outbox. Слушателя подключает controller.ts (debounce 3 c → sync).
- * Только в браузере (в тестах window может отсутствовать).
+ *
+ * v2.0.0 (B0.2, живой тест v1.8.1): ПОМИМО DOM-события есть синхронный
+ * реестр слушателей onDataChanged() — кэш снимка транзакций (repo.ts)
+ * инвалидируется через него даже в средах без window (vitest/node) и до
+ * любых асинхронных подписок UI.
  */
+type DataChangedListener = () => void;
+const dataChangedListeners: DataChangedListener[] = [];
+
+/** Подписка на синхронное событие «данные изменились» (без DOM). */
+export function onDataChanged(fn: DataChangedListener): void {
+  dataChangedListeners.push(fn);
+}
+
 export function notifyDataChanged(): void {
+  for (const fn of dataChangedListeners) {
+    try {
+      fn();
+    } catch {
+      // слушатель кэша не может ломать запись данных
+    }
+  }
   if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
   try {
     window.dispatchEvent(new Event("kaznachei-data-changed"));
@@ -203,12 +224,14 @@ export async function clearStore(db: IDBDatabase, store: StoreName): Promise<voi
   const tx = db.transaction(store, "readwrite");
   tx.objectStore(store).clear();
   await txDone(tx);
+  notifyDataChanged();
 }
 
 export async function deleteKey(db: IDBDatabase, store: StoreName, key: IDBValidKey): Promise<void> {
   const tx = db.transaction(store, "readwrite");
   tx.objectStore(store).delete(key);
   await txDone(tx);
+  notifyDataChanged();
 }
 
 // ---------------------------------------------------------------------------

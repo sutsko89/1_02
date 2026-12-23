@@ -10,6 +10,7 @@
  */
 import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { useTabDataReload } from "./use-tab-reload";
 import { Select } from "@/components/ui";
 import { useBackClose } from "@/domain/back-close";
 import { SwipeRow } from "@/components/swipe-row";
@@ -86,11 +87,14 @@ export interface OperationsPreset {
 export function OperationsTab({
   preset,
   hideAmounts = false,
+  active = true,
 }: {
   /** Drill-down из «Аналитики» (T3.3.2): предвыставленные фильтры. */
   preset?: OperationsPreset | null;
   /** Маскировка сумм выполняется глобально в fmtMoney (preferences.ts). */
   hideAmounts?: boolean;
+  /** v2.0.0 (B0.2): keep-alive вкладки — true только когда вкладка видима. */
+  active?: boolean;
 } = {}): ReactNode {
   const [transactions, setTransactions] = useState<EnrichedTx[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -164,11 +168,8 @@ export function OperationsTab({
   }, [load]);
 
   // Событие от быстрого ввода (FAB сохраняет операцию с любой вкладки).
-  useEffect(() => {
-    const onDataChanged = () => void load().catch(() => undefined);
-    window.addEventListener("kaznachei-data-changed", onDataChanged);
-    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
-  }, [load]);
+  // v2.0.0 (B0.2): скрытая вкладка не перезагружается — dirtyRef до показа.
+  useTabDataReload(active, load);
 
   // Drill-down (T3.3.2): предвыставленные фильтры периода/типа/категории.
   const presetNonce = preset?.nonce;
@@ -256,7 +257,10 @@ export function OperationsTab({
     return out;
   }, [groups]);
 
-  const VIRTUAL_THRESHOLD = 300;
+  // v2.0.0 (B0.2, живой тест v1.8.1): первичный вывод ленты ограничен —
+  // свыше 100 строк включается виртуализатор (без него тап по вкладке
+  // монтировал сотни DOM-узлов и фризил WebView на бюджетных телефонах).
+  const VIRTUAL_THRESHOLD = 100;
   const useVirtual = rows.length > VIRTUAL_THRESHOLD;
   const virtualizer = useVirtualizer({
     count: rows.length,

@@ -23,6 +23,7 @@ import {
   putMany,
   putOne,
   loadLocalSettings,
+  notifyDataChanged,
 } from "@/db/db";
 import { LocalSyncState, LocalDeviceSettings, SyncableEntity } from "@/db/schema";
 import { decryptFromFamily, encryptForFamily, generateFamilyKey, syncAad, utf8Bytes } from "./crypto";
@@ -826,7 +827,12 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
           };
           tx.objectStore(STORE.localSettings).put({ ...cur, sync: nextSync });
         };
-        tx.oncomplete = () => resolve();
+        tx.oncomplete = () => {
+          resolve();
+          // v2.0.0 (B0.2): pull изменил локальные данные — синхронный сброс
+          // кэша снимка транзакций + событие kaznachei-data-changed для вкладок.
+          notifyDataChanged();
+        };
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);
       });

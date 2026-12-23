@@ -58,6 +58,16 @@ export function App(): ReactNode {
   const [opsPreset, setOpsPreset] = useState<OperationsPreset | null>(null);
   const themeRef = useRef<Theme>("system");
   const [migrationBanner, setMigrationBanner] = useState(false);
+  // v2.0.0 (B0.2, keep-alive вкладок): посещённые вкладки остаются смонтированными
+  // и скрываются через className "hidden" — переключение становится мгновенным,
+  // без повторного монтирования и прохода по БД. Первый маунт — ленивый.
+  const visitedTabsRef = useRef<Set<TabKey>>(new Set(["overview"]));
+  // v2.0.0 (B0.2): программный back() при возврате на «Обзор» — не ждать
+  // асинхронный popstate (при быстрых тапах он «догонял» другую вкладку
+  // и сбрасывал её на «Обзор», вызывая фризы WebView).
+  const expectedPopRef = useRef(false);
+  const tabRef = useRef<TabKey>(tab);
+  tabRef.current = tab;
 
   useEffect(() => {
     let cancelled = false;
@@ -161,6 +171,18 @@ export function App(): ReactNode {
       // здесь (шторки уже закрыты).
       if (!st?.kaznacheiTab && !st?.kaznacheiSheet) {
         tabHistoryEntry = false;
+        if (expectedPopRef.current) {
+          // Программный back() от switchTab("overview"): вкладка уже выставлена
+          // синхронно — popstate только сбрасывает запись. Самолечение стека:
+          // если пользователь успел уйти на другую вкладку, пока back() летел,
+          // восстанавливаем свою history-запись (системный «Назад» работает).
+          expectedPopRef.current = false;
+          if (tabRef.current !== "overview") {
+            tabHistoryEntry = true;
+            window.history.pushState({ kaznacheiTab: `kaznacheiTab:${++tabHistorySeq}` }, "");
+          }
+          return;
+        }
         setTab((prev) => (prev === "overview" ? prev : "overview"));
       }
     };
@@ -168,12 +190,18 @@ export function App(): ReactNode {
     return () => window.removeEventListener("popstate", onPop);
   }, [ready, tab]);
 
-  /** Переход по вкладкам: с не-«Обзор» съедаем свою history-запись. */
+  /**
+   * Переход по вкладкам (v2.0.0, B0.2): setTab СИНХРОННО; свою history-запись
+   * съедаем программно с expectedPopRef — асинхронный popstate не управляет
+   * вкладкой. Быстрые тапы между вкладками не фризят WebView.
+   */
   const switchTab = useCallback((next: TabKey) => {
     if (next === tab) return;
+    visitedTabsRef.current.add(next);
     if (next === "overview" && tabHistoryEntry) {
-      consumeTopHistoryEntry(); // popstate вернёт на «Обзор» (уже цель)
-      return;
+      expectedPopRef.current = true;
+      tabHistoryEntry = false;
+      consumeTopHistoryEntry();
     }
     setTab(next);
   }, [tab]);
@@ -327,14 +355,25 @@ export function App(): ReactNode {
           </div>
         )}
 
+        {/* v2.0.0 (B0.2, keep-alive): посещённые вкладки смонтированы постоянно
+            (скрытые — display:none). Скрытая вкладка не перезагружается по
+            kaznachei-data-changed (useTabDataReload ставит dirtyRef). */}
         <main className="no-scrollbar flex-1 overflow-y-auto pb-24 lg:pb-6">
-          {tab === "overview" && (
-            <OverviewTab hideAmounts={hideAmounts} onToggleHideAmounts={toggleHideAmounts} onNavigate={() => switchTab("operations")} />
-          )}
-          {tab === "operations" && <OperationsTab preset={opsPreset} hideAmounts={hideAmounts} />}
-          {tab === "analytics" && <AnalyticsTab onDrill={drillToOperations} />}
-          {tab === "budgets" && <BudgetsTab />}
-          {tab === "settings" && <SettingsTab />}
+          {(
+            [
+              ["overview", <OverviewTab key="overview" hideAmounts={hideAmounts} onToggleHideAmounts={toggleHideAmounts} onNavigate={() => switchTab("operations")} active={tab === "overview"} />],
+              ["operations", <OperationsTab key="operations" preset={opsPreset} hideAmounts={hideAmounts} active={tab === "operations"} />],
+              ["analytics", <AnalyticsTab key="analytics" onDrill={drillToOperations} active={tab === "analytics"} />],
+              ["budgets", <BudgetsTab key="budgets" active={tab === "budgets"} />],
+              ["settings", <SettingsTab key="settings" />],
+            ] as Array<[TabKey, ReactNode]>
+          )
+            .filter(([key]) => visitedTabsRef.current.has(key))
+            .map(([key, node]) => (
+              <div key={key} className={tab === key ? "block" : "hidden"}>
+                {node}
+              </div>
+            ))}
         </main>
 
         {/* FAB быстрого ввода (T1.3): ввод траты за 2 тапа. На «Настройках» скрыт

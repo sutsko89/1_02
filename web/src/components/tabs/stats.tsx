@@ -37,6 +37,7 @@ import { filterTxByScope } from "@/domain/sync/scope";
 import { listAccounts, listMembers, listTags, listTransactions, listCategories, listExchangeRates } from "@/db/repo";
 import { loadFamilySettings, loadLocalSettings } from "@/db/db";
 import { CalendarTab } from "./calendar-tab";
+import { useTabDataReload } from "./use-tab-reload";
 
 export interface AnalyticsDrillFilter {
   dateFrom?: string;
@@ -60,10 +61,13 @@ type SubTab = "stats" | "calendar";
 
 export function AnalyticsTab({
   onDrill,
+  active = true,
 }: {
   /** Зарезервировано: маскировка выполняется глобально в fmtMoney (preferences.ts). */
   hideAmounts?: boolean;
   onDrill?: (filter: AnalyticsDrillFilter) => void;
+  /** v2.0.0 (B0.2): keep-alive — true только когда вкладка «Аналитика» видима. */
+  active?: boolean;
 }): ReactNode {
   const [subTab, setSubTab] = useState<SubTab>("stats");
   return (
@@ -84,15 +88,19 @@ export function AnalyticsTab({
           </button>
         ))}
       </div>
-      {subTab === "stats" ? <StatisticsSection onDrill={onDrill} /> : <CalendarTab />}
+      {subTab === "stats"
+        ? <StatisticsSection onDrill={onDrill} active={active && subTab === "stats"} />
+        : <CalendarTab active={active && subTab === "calendar"} />}
     </div>
   );
 }
 
 function StatisticsSection({
   onDrill,
+  active,
 }: {
   onDrill?: (filter: AnalyticsDrillFilter) => void;
+  active: boolean;
 }): ReactNode {
   const [period, setPeriod] = useState<AnalyticsPeriod>("budgetMonth");
   const [customFrom, setCustomFrom] = useState("");
@@ -143,11 +151,8 @@ function StatisticsSection({
     load().catch(() => setLoading(false));
   }, [load]);
 
-  useEffect(() => {
-    const onDataChanged = () => void load().catch(() => undefined);
-    window.addEventListener("kaznachei-data-changed", onDataChanged);
-    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
-  }, [load]);
+  // v2.0.0 (B0.2): скрытая вкладка не перезагружается — dirtyRef до показа.
+  useTabDataReload(active, load);
 
   const range = useMemo(() => analyticsRange(period, todayIso(), startDay, { from: customFrom, to: customTo }), [period, startDay, customFrom, customTo]);
 

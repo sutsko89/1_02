@@ -33,6 +33,7 @@ import {
   deleteKey,
   getAll,
   getOne,
+  onDataChanged,
   putMany,
   putOne,
   putManyWithOutbox,
@@ -237,6 +238,52 @@ export async function deleteTag(id: string): Promise<void> {
 // Transactions
 // ---------------------------------------------------------------------------
 
+/**
+ * v2.0.0 (B0.2, живой тест v1.8.1 — подвисания при переключении вкладок):
+ * кэш снимка чтения STORE.transactions. Раньше Обзор за ОДИН тап делал до
+ * 6 полных сканов ленты (2× listTransactions + 2× balancesForAccounts +
+ * 2× listAllTransactionIds), а Календарь/Цели/Статистика — по 2–3 скана.
+ *
+ * Один getAll() → и активные операции, и Set всех id ВКЛЮЧАЯ tombstones
+ * (v1.8.1 P1.4: прогноз без «воскрешения» удалённых автоплатежей), и балансы.
+ * Сброс СТРОГО по notifyDataChanged(): любой put/delete через db.ts,
+ * восстановление бэкапа и синк-пул инвалидируют кэш синхронно (onDataChanged),
+ * поэтому устареть он не может.
+ */
+export interface TxSnapshot {
+  /** Все записи, ВКЛЮЧАЯ tombstones. */
+  all: Transaction[];
+  /** Только активные (deletedAt === null) — в порядке store. */
+  active: Transaction[];
+  /** id ВСЕХ записей, включая tombstones. */
+  allIds: Set<string>;
+}
+
+let txSnapshotCache: TxSnapshot | null = null;
+
+/** Сброс кэша снимка (ручной; основной путь — подписка onDataChanged ниже). */
+export function invalidateTxSnapshot(): void {
+  txSnapshotCache = null;
+}
+
+onDataChanged(() => {
+  txSnapshotCache = null;
+});
+
+/** Единственное чтение ленты операций для всех вкладок (кэш на чтение). */
+export async function loadTxSnapshot(): Promise<TxSnapshot> {
+  if (txSnapshotCache) return txSnapshotCache;
+  const all = await getAll<Transaction>(getDb(), STORE.transactions);
+  const active: Transaction[] = [];
+  const allIds = new Set<string>();
+  for (const t of all) {
+    allIds.add(t.id);
+    if (!t.deletedAt) active.push(t);
+  }
+  txSnapshotCache = { all, active, allIds };
+  return txSnapshotCache;
+}
+
 export interface TxFilter {
   type?: "income" | "expense" | "transfer";
   categoryId?: string | null;
@@ -255,10 +302,11 @@ export interface EnrichedTx extends Transaction {
   authorName: string;
 }
 
-export async function listTransactions(filter: TxFilter = {}): Promise<EnrichedTx[]> {
+export async function listTransactions(filter: TxFilter = {}, snapshot?: TxSnapshot): Promise<EnrichedTx[]> {
   const db = getDb();
-  const [txs, cats, accs, tags, members] = await Promise.all([
-    getAll<Transaction>(db, STORE.transactions),
+  const snap = snapshot ?? (await loadTxSnapshot());
+  const [, cats, accs, tags, members] = await Promise.all([
+    Promise.resolve(snap),
     getAll<Category>(db, STORE.categories),
     getAll<Account>(db, STORE.accounts),
     getAll<Tag>(db, STORE.tags),
@@ -268,7 +316,7 @@ export async function listTransactions(filter: TxFilter = {}): Promise<EnrichedT
   const accLabel = new Map(accs.map((a) => [a.id, `${a.icon} ${a.name}`.trim()]));
   const tagName = new Map(tags.map((t) => [t.id, t.name]));
   const memberName = new Map(members.map((m) => [m.id, m.name]));
-  let items = txs.filter((t) => !t.deletedAt);
+  let items = snap.active.slice();
   if (filter.type) items = items.filter((t) => t.type === filter.type);
   if (filter.categoryId != null) items = items.filter((t) => t.categoryId === filter.categoryId);
   if (filter.accountId != null)
@@ -480,11 +528,22 @@ export function accountBalance(
   return domainAccountBalance(account, txs);
 }
 
-export async function balancesForAccounts(accounts: Account[]): Promise<Map<string, number>> {
-  const txs = await getAll<Transaction>(getDb(), STORE.transactions);
+/**
+ * Балансы по ГОТОВОМУ списку операций (без чтения БД). B0.2: вкладки,
+ * уже держащие снимок (loadTxSnapshot), не делают повторный getAll.
+ */
+export function balancesFromTransactions(
+  accounts: Account[],
+  txs: readonly Transaction[],
+): Map<string, number> {
   const map = new Map<string, number>();
-  for (const a of accounts) map.set(a.id, accountBalance(a, txs));
+  for (const a of accounts) map.set(a.id, accountBalance(a, txs as Transaction[]));
   return map;
+}
+
+export async function balancesForAccounts(accounts: Account[], snapshot?: TxSnapshot): Promise<Map<string, number>> {
+  const snap = snapshot ?? (await loadTxSnapshot());
+  return balancesFromTransactions(accounts, snap.all);
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,10 +1226,11 @@ export async function listExchangeRates(): Promise<ExchangeRate[]> {
  * ВСЕ id операций, включая tombstones (v1.8.1, P1.4): нужен прогнозу
  * (plannedOccurrences/buildMonthGrid), чтобы удалённый автоплатёж с
  * детерминированным id rec:<ruleId>:<date> не «воскресал» в прогнозе.
+ * B0.2: берётся из того же единственного чтения (кэш снимка).
  */
-export async function listAllTransactionIds(): Promise<Set<string>> {
-  const txs = await getAll<Transaction>(getDb(), STORE.transactions);
-  return new Set(txs.map((t) => t.id));
+export async function listAllTransactionIds(snapshot?: TxSnapshot): Promise<Set<string>> {
+  const snap = snapshot ?? (await loadTxSnapshot());
+  return snap.allIds;
 }
 
 /** Ручной курс: детерминированный id "rate:FROM_TO", source "manual", в sync. */
