@@ -7,6 +7,10 @@ on:
   pull_request:
     branches: [master]
 
+# v2.1.0 (C23): явный минимальный уровень прав — токен только на чтение.
+permissions:
+  contents: read
+
 jobs:
   web:
     name: web/ — lint, типы, тесты, сборка

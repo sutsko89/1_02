@@ -31,8 +31,13 @@ export interface EncryptedEnvelope {
 // ---------------------------------------------------------------------------
 
 export function bytesToBase64(bytes: Uint8Array): string {
+  // v2.1.0 (C24): чанковая конвертация — снапшоты/батчи компактации
+  // достигают мегабайт, посимвольная конкатенация растёт по памяти/времени.
+  const CHUNK = 0x8000;
   let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
   return btoa(binary);
 }
 

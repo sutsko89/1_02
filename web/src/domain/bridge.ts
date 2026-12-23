@@ -125,8 +125,13 @@ export function getBridge(): KaznacheiBridge | null {
 
 export function utf8ToBase64(text: string): string {
   const bytes = new TextEncoder().encode(text);
+  // v2.1.0 (C24): чанковая конвертация — для больших бэкапов (до 50 МБ)
+  // посимвольная конкатенация резко росла по памяти/времени.
+  const CHUNK = 0x8000;
   let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
   return btoa(binary);
 }
 
@@ -145,6 +150,8 @@ export function saveOrDownload(filename: string, content: string, mimeType: stri
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  // v2.1.0 (C24): отложенный revoke — мгновенный отзов URL до того, как
+  // браузер в некоторых средах (Firefox/WebView) начал выгрузку файла.
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
   return "browser";
 }

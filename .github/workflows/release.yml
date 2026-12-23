@@ -29,8 +29,15 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Проверка наличия секретов подписи
+        # v2.1.0 (C23): секреты передаются через env: — раньше интерполировались
+        # прямо в скрипт (${{ secrets.* }}), что рискует утечкой в логи/оболочке.
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ] || [ -z "${{ secrets.KEYSTORE_PASSWORD }}" ] || [ -z "${{ secrets.KEY_ALIAS }}" ] || [ -z "${{ secrets.KEY_PASSWORD }}" ]; then
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
             echo "::error::Не заданы секреты подписи: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD (Settings → Secrets → Actions)"
             exit 1
           fi
@@ -165,7 +172,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
         run: |
+          # v2.1.0 (C23): в release notes попадает ТОЛЬКО секция текущей версии —
+          # раньше awk "/^## v${TAG}/,0" тянул в заметки ВСЕ СТАРЫЕ секции ниже.
+          awk -v tag="v${TAG}" '
+            /^## v/ { on = ($0 == "## " tag); next }
+            on { print }
+          ' RELEASE_NOTES.md > release_notes.md
+          if ! grep -q . release_notes.md; then
+            echo "::error::В RELEASE_NOTES.md нет секции '## v${TAG}' — заметки релиза пустые"
+            exit 1
+          fi
           gh release create "v${TAG}" \
             --title "Казначей v${TAG}" \
-            --notes-file <(awk "/^## v${TAG}/,0" RELEASE_NOTES.md) \
+            --notes-file release_notes.md \
             "kaznachei-v${TAG}.apk" checksums.txt
