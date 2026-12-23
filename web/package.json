@@ -1,6 +1,6 @@
 {
   "name": "kaznachei-web",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "Казначей — PWA для учёта личных финансов (Next.js static export)",
   "scripts": {

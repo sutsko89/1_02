@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat;
 
 import java.io.ByteArrayOutputStream;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -117,6 +118,15 @@ public class KaznacheiBridge {
     public static final String CHANNEL_UPDATES = "updates";
 
     static final int REQUEST_WRITE_STORAGE = 2001;
+
+    /**
+     * v2.0.1: непересекающиеся id локальных уведомлений (канал бюджета).
+     * Раньше id = unix-секунды — два порога (80% и 100%), вспыхнувшие в одну
+     * секунду, получали одинаковый id и второй пуш перезаписывал первый.
+     * Диапазон 10 000+ не пересекается с фиксированными id (1001 обновления,
+     * 201 вечернее, 220+ регулярные).
+     */
+    private static final AtomicInteger LOCAL_NOTIF_SEQ = new AtomicInteger(10000);
 
     private final MainActivity activity;
     private PendingSave pendingSave;
@@ -814,7 +824,10 @@ public class KaznacheiBridge {
         try {
             if (Build.VERSION.SDK_INT < 24) return "unsupported";
             BiometricManager manager = BiometricManager.from(activity);
-            int can = manager.canAuthenticate();
+            // v2.0.1: явный класс аутентификаторов (no-arg версия deprecated);
+            // BIOMETRIC_WEAK — отпечаток/лицо, на API < 30 androidx сам
+            // переходит на FingerprintManagerCompat.
+            int can = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK);
             switch (can) {
                 case BiometricManager.BIOMETRIC_SUCCESS:
                     return "available";
@@ -961,7 +974,8 @@ public class KaznacheiBridge {
                 return "Нет разрешения на уведомления (Android 13+)";
             }
             String type = DeepLinkUtil.normalize(deepLink);
-            int id = (int) (System.currentTimeMillis() / 1000L);
+            // v2.0.1: уникальный id на каждый пуш (было — unix-секунды).
+            int id = LOCAL_NOTIF_SEQ.getAndIncrement();
             LocalNotifications.show(activity, LocalNotifications.CHANNEL_BUDGET, id,
                     title, body, type == null ? "" : type);
             return "ok";

@@ -65,6 +65,14 @@ export function LockScreen({
   const lockUntilRef = useRef(initialLockUntil);
   const failedRef = useRef(initialFailedAttempts);
   const bioStartedRef = useRef(false);
+  // v2.0.1: экран размонтирован — цикл опроса биометрии прекращается.
+  const bioCancelledRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      bioCancelledRef.current = true;
+    };
+  }, []);
 
   const nowIso = useCallback((): string => new Date().toISOString(), []);
 
@@ -85,9 +93,15 @@ export function LockScreen({
     if (!bridge || typeof bridge.promptBiometric !== "function") return;
     const res = bridge.promptBiometric();
     if (res !== "ok") return;
+    bioCancelledRef.current = false;
     setBioRunning(true);
-    for (let i = 0; i < 180; i++) {
-      await sleep(1000);
+    // v2.0.1: опрос статуса каждые 250 мс (было 1 с — заметная задержка между
+    // сканом и разблокировкой); суммарное окно ожидания прежнее, 3 мин.
+    // bioCancelledRef: при размонтировании экрана цикл тихо прекращается
+    // (не трогает state и не вызывает unlock).
+    for (let i = 0; i < 720; i++) {
+      await sleep(250);
+      if (bioCancelledRef.current) return;
       const outcome = await biometricOnce();
       if (outcome === "ok") {
         // Биометрия прошла — счётчик ошибок сбрасывается.

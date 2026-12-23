@@ -36,6 +36,8 @@ function budget(partial: Partial<Budget>): Budget {
 function tx(partial: Partial<AlertTxLike>): AlertTxLike {
   return {
     id: partial.id ?? "t1",
+    // B1 (v2.0.1): дата по умолчанию — внутри периода 2026-12-01..31.
+    date: partial.date ?? "2026-12-15",
     type: partial.type ?? "expense",
     amountMinor: partial.amountMinor ?? 1000,
     currency: partial.currency ?? "RUB",
@@ -55,6 +57,8 @@ describe("T4.2 — пороги бюджета 80% / 100%", () => {
     const b = budget({ amountMinor: 100000 });
     const alerts = computeBudgetAlerts({
       monthKey: "2026-12",
+      // B1 (v2.0.1): границы периода передаются явно (включительно с обоих концов).
+      period: { from: "2026-12-01", to: "2026-12-31" },
       budgets: [b],
       txs: [tx({ amountMinor: 85000 })],
       rates: [],
@@ -72,6 +76,8 @@ describe("T4.2 — пороги бюджета 80% / 100%", () => {
     const b = budget({ amountMinor: 100000 });
     const alerts = computeBudgetAlerts({
       monthKey: "2026-12",
+      // B1 (v2.0.1): границы периода передаются явно (включительно с обоих концов).
+      period: { from: "2026-12-01", to: "2026-12-31" },
       budgets: [b],
       txs: [tx({ amountMinor: 105000 })],
       rates: [],
@@ -89,6 +95,8 @@ describe("T4.2 — пороги бюджета 80% / 100%", () => {
     const fired = ["2026-12:cat-1:80", "2026-12:cat-1:100"];
     const alerts = computeBudgetAlerts({
       monthKey: "2026-12",
+      // B1 (v2.0.1): границы периода передаются явно (включительно с обоих концов).
+      period: { from: "2026-12-01", to: "2026-12-31" },
       budgets: [b],
       txs: [tx({ amountMinor: 105000 })],
       rates: [],
@@ -104,6 +112,8 @@ describe("T4.2 — пороги бюджета 80% / 100%", () => {
     const b = budget({ amountMinor: 100000 });
     const alerts = computeBudgetAlerts({
       monthKey: "2026-12",
+      // B1 (v2.0.1): границы периода передаются явно (включительно с обоих концов).
+      period: { from: "2026-12-01", to: "2026-12-31" },
       budgets: [b],
       txs: [tx({ amountMinor: 90000 })],
       rates: [],
@@ -123,6 +133,8 @@ describe("T4.2 — пороги бюджета 80% / 100%", () => {
     const b = budget({ amountMinor: 100000 });
     const alerts = computeBudgetAlerts({
       monthKey: "2026-12",
+      // B1 (v2.0.1): границы периода передаются явно (включительно с обоих концов).
+      period: { from: "2026-12-01", to: "2026-12-31" },
       budgets: [b],
       txs: [
         tx({ amountMinor: 90000, deletedAt: "2026-12-21T00:00:00.000Z" }), // удалена — не считается
@@ -142,6 +154,8 @@ describe("T4.2 — пороги бюджета 80% / 100%", () => {
     const b = budget({ categoryId: "__total__", amountMinor: 100000 });
     const alerts = computeBudgetAlerts({
       monthKey: "2026-12",
+      // B1 (v2.0.1): границы периода передаются явно (включительно с обоих концов).
+      period: { from: "2026-12-01", to: "2026-12-31" },
       budgets: [b],
       txs: [
         tx({ amountMinor: 79000, categoryId: null }),
@@ -156,6 +170,37 @@ describe("T4.2 — пороги бюджета 80% / 100%", () => {
     // 79000 + 1500 (комиссия) = 80500 → 80%
     expect(alerts.length).toBe(1);
     expect(alerts[0].key).toBe("2026-12:__total__:80");
+  });
+
+  it("B1 (v2.0.1): трата прошлого месяца НЕ учитывается в порогах периода", () => {
+    const b = budget({ amountMinor: 100000 });
+    // 85% лимита, но датой в ПРОШЛОМ месяце — пороги не должны сработать.
+    const alerts = computeBudgetAlerts({
+      monthKey: "2026-12",
+      period: { from: "2026-12-01", to: "2026-12-31" },
+      budgets: [b],
+      txs: [tx({ id: "t-old", date: "2026-11-25", amountMinor: 85000 })],
+      rates: [],
+      hideAmounts: false,
+      firedKeys: [],
+      formatMoney: fmt,
+      categoryLabel: () => "Продукты",
+    });
+    expect(alerts.length).toBe(0);
+    // Та же трата датой в текущем периоде — 80% срабатывает.
+    const inPeriod = computeBudgetAlerts({
+      monthKey: "2026-12",
+      period: { from: "2026-12-01", to: "2026-12-31" },
+      budgets: [b],
+      txs: [tx({ id: "t-new", date: "2026-12-05", amountMinor: 85000 })],
+      rates: [],
+      hideAmounts: false,
+      firedKeys: [],
+      formatMoney: fmt,
+      categoryLabel: () => "Продукты",
+    });
+    expect(inPeriod.length).toBe(1);
+    expect(inPeriod[0].key).toBe("2026-12:cat-1:80");
   });
 });
 

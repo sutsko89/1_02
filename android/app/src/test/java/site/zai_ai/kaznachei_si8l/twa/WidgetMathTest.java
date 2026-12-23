@@ -4,49 +4,23 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
 import org.junit.Test;
 
 /**
  * v2.0.0 (T4.3.3): суточный пересчёт виджета — чистые функции WidgetMath.
+ * B2 (v2.0.1): scheduledBetween/remaining удалены — остаток виджета берётся
+ * из снимка как есть (без двойного вычета запланированных), см. freeToSpendAsIs.
  */
 public class WidgetMathTest {
 
-    private static JSONArray scheduled(String... datesAndAmounts) {
-        JSONArray arr = new JSONArray();
-        for (int i = 0; i + 1 < datesAndAmounts.length; i += 2) {
-            JSONObject o = new JSONObject();
-            try {
-                o.put("date", datesAndAmounts[i]);
-                o.put("amountMinor", Long.parseLong(datesAndAmounts[i + 1]));
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-            arr.put(o);
-        }
-        return arr;
-    }
-
     @Test
-    public void scheduledBetween_subtractsOnlyDatesAfterSnapshotUpToToday() {
-        // (snapshotDate..today]: снимок 2026-12-20, сегодня 2026-12-23.
-        JSONArray s = scheduled("2026-12-20", "5000", "2026-12-21", "10000", "2026-12-23", "7000", "2026-12-24", "3000");
-        assertEquals(17000L, WidgetMath.scheduledBetween(s, "2026-12-20", "2026-12-23"));
-    }
-
-    @Test
-    public void scheduledBetween_emptyAndNull() {
-        assertEquals(0L, WidgetMath.scheduledBetween(null, "2026-12-20", "2026-12-23"));
-        assertEquals(0L, WidgetMath.scheduledBetween(new JSONArray(), "2026-12-20", "2026-12-23"));
-    }
-
-    @Test
-    public void remaining_and_safePerDay() {
-        long remaining = WidgetMath.remaining(35000, 5000);
-        assertEquals(30000L, remaining);
-        // 30000 / 9 дней → 3333 в день
-        assertEquals(3333L, WidgetMath.safePerDay(remaining, WidgetMath.daysLeft("2026-12-31", "2026-12-23")));
+    public void freeToSpendAsIs_withoutResubtraction() {
+        // B2 (v2.0.1): freeToSpendMinor УЖЕ вычел remainingPlanned
+        // (snapshotDate..periodEnd] на момент снимка — нативный пересчёт
+        // НЕ вычитает scheduled повторно. Остаток 35000 на 9 дней → 3888/день.
+        long remaining = 35000; // как в снимке WidgetState, без вычитаний
+        assertEquals(9, WidgetMath.daysLeft("2026-12-31", "2026-12-23"));
+        assertEquals(3888L, WidgetMath.safePerDay(remaining, WidgetMath.daysLeft("2026-12-31", "2026-12-23")));
         // Отрицательный остаток — отрицательный safePerDay (перерасход виден)
         assertEquals(-1000L, WidgetMath.safePerDay(-3000, 3));
         // daysLeft <= 0 — защита

@@ -203,9 +203,7 @@ export function App(): ReactNode {
         setHapticsEnabled(local.hapticsEnabled !== false);
         setHideAmounts(local.hideAmounts);
         setHideAmountsState(local.hideAmounts);
-        // v2.0.0 (T4.1): конфиг блокировки + решение об автоблокировке.
-        // Если APK был убит системой в свёрнутом виде, момент скрытия
-        // сохранён в localStorage (LOCK_HIDDEN_AT_KEY) — решаем при старте.
+        // v2.0.0 (T4.1): конфиг блокировки для LockScreen (IndexedDB).
         setLockConfig({
           pin: local.pin ?? null,
           biometricEnabled: local.biometricEnabled === true,
@@ -213,13 +211,22 @@ export function App(): ReactNode {
           failedAttempts: local.pinFailedAttempts ?? 0,
         });
         applySecureFlag(local.pinEnabled === true && !!local.pin);
+        // B3 (v2.0.1): холодный старт при включённом ПИНе — ВСЕГДА на экран
+        // блокировки. Раньше решение принимал shouldLockOnVisible по
+        // LOCK_HIDDEN_AT_KEY (момент скрытия в localStorage): после
+        // перезагрузки / force-stop / убийства WebView до «hidden» ключа
+        // не существовало, shouldLockOnVisible возвращал false — приложение
+        // открывалось без ПИНа. shouldLockOnVisible остаётся только для
+        // visibilitychange (возврат на передний план).
+        if (local.pinEnabled && local.pin) {
+          setLocked(true);
+          lockedOnStart = true;
+        }
+        // LOCK_HIDDEN_AT_KEY — одноразовый маркер прошлого «hidden»; чистим.
         try {
-          const hiddenAtRaw = window.localStorage.getItem(LOCK_HIDDEN_AT_KEY);
-          if (local.pinEnabled && local.pin && shouldLockOnVisible(hiddenAtRaw ? Number(hiddenAtRaw) : null, local.autoLockSeconds ?? 0, Date.now())) {
-            setLocked(true);
-            lockedOnStart = true;
+          if (window.localStorage.getItem(LOCK_HIDDEN_AT_KEY) !== null) {
+            window.localStorage.removeItem(LOCK_HIDDEN_AT_KEY);
           }
-          if (hiddenAtRaw !== null) window.localStorage.removeItem(LOCK_HIDDEN_AT_KEY);
         } catch {
           // localStorage недоступен — автоблокировка работает в рамках сессии
         }

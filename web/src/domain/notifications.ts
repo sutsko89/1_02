@@ -36,6 +36,8 @@ import { nextOccurrence } from "./recurrence";
 /** Операции, нужные расчёту порогов (tombstone отфильтровывается внутри). */
 export interface AlertTxLike {
   id: string;
+  /** "YYYY-MM-DD" — B1 (v2.0.1): пороги считают только траты периода. */
+  date: string;
   type: "income" | "expense" | "transfer";
   amountMinor: number;
   currency: string;
@@ -73,6 +75,8 @@ function nextOccurrenceAfter(rule: RecurringRule, today: string): string | null 
 
 export interface ComputeBudgetAlertsInput {
   monthKey: string;
+  /** Границы расчётного периода бюджета (включительно) — B1 (v2.0.1). */
+  period: { from: string; to: string };
   budgets: readonly Budget[];
   txs: readonly AlertTxLike[];
   rates: readonly RateLike[];
@@ -94,7 +98,13 @@ export function computeBudgetAlerts(input: ComputeBudgetAlertsInput): BudgetAler
   const out: BudgetAlert[] = [];
   for (const budget of input.budgets) {
     if (budget.deletedAt || budget.amountMinor <= 0) continue;
-    const { spent } = spentForBudget(input.txs, budget, input.rates);
+    // B1 (v2.0.1): считаем траты ТОЛЬКО расчётного периода бюджета. Раньше
+    // txs приходил целиком (snapshot.active за всю историю) — порог 80%/100%
+    // срабатывал от расходов прошлых месяцев (ложные уведомления).
+    const inPeriod = input.txs.filter(
+      (t) => t.date >= input.period.from && t.date <= input.period.to,
+    );
+    const { spent } = spentForBudget(inPeriod, budget, input.rates);
     const ratio = spent / budget.amountMinor;
     const percent = Math.floor(ratio * 100);
     const label = budget.categoryId === TOTAL_BUDGET_CATEGORY_ID ? "Общий бюджет" : input.categoryLabel(budget.categoryId);
@@ -282,6 +292,9 @@ export async function checkBudgetAlerts(): Promise<number> {
   const labels = new Map(cats.map((c) => [c.id, c.name]));
   const alerts = computeBudgetAlerts({
     monthKey: period.monthKey,
+    // B1 (v2.0.1): период передаётся явно — computeBudgetAlerts отсекает
+    // траты вне расчётного периода (исторический snapshot.active).
+    period: { from: period.from, to: period.to },
     budgets,
     txs,
     rates,

@@ -67,6 +67,17 @@ public class ReminderStateTest {
     }
 
     @Test
+    public void parse_jsonNullLastTransactionDate_isNullNotString() {
+        // v2.0.1: web присылает lastTransactionDate: null (операций ещё нет).
+        // Раньше optString возвращал литеральную строку "null" — вечернее
+        // напоминание сравнивало today.equals("null") и не совпадало никогда.
+        ReminderState state = ReminderState.parse(
+                "{\"v\":1,\"lastTransactionDate\":null,\"eveningEnabled\":true}");
+        assertNull(state.lastTransactionDate);
+        assertTrue(state.eveningEnabled);
+    }
+
+    @Test
     public void dueOn_returnsOnlyTodayPayments() {
         ReminderState state = ReminderState.parse(stateJson());
         List<ReminderState.UpcomingItem> due = state.dueOn("2026-12-25");

@@ -7,7 +7,7 @@
  *  - истёкший период и символ валюты.
  */
 import { describe, expect, it } from "vitest";
-import { buildWidgetState, currencySymbolOf, type BuildWidgetStateInput } from "@/domain/widget";
+import { buildWidgetState, currencySymbolOf, widgetSourceLabel, type BuildWidgetStateInput } from "@/domain/widget";
 import { getBudgetPeriod } from "@/domain/budgets";
 import { RecurringRule } from "@/db/schema";
 
@@ -81,8 +81,19 @@ describe("T4.3 — buildWidgetState", () => {
     expect(state.periodEndDate).toBe("2026-12-31");
     expect(state.snapshotDate).toBe("2026-12-23");
     expect(state.daysLeft).toBe(9);
-    expect(state.sourceLabel).toContain("по бюджету");
+    // B2 (v2.0.1): короткая метка — «≈X/день» и дата обновления не обрезаются в maxLines="1".
+    expect(state.sourceLabel).toBe("по бюджету");
     expect(state.currencySymbol).toBe("₽");
+  });
+
+  it("B2 (v2.0.1): sourceLabel сокращается до источника (по бюджету / по картам)", () => {
+    expect(widgetSourceLabel("по бюджету до 31 дек (12 дн.)")).toBe("по бюджету");
+    expect(widgetSourceLabel("по картам и наличным до 31 дек (12 дн.)")).toBe("по картам");
+    expect(widgetSourceLabel("")).toBe("");
+    const state = buildWidgetState(
+      input({ freeToSpend: { ...input({}).freeToSpend, label: "по картам и наличным до 31 дек (9 дн.)" } as BuildWidgetStateInput["freeToSpend"] }),
+    );
+    expect(state.sourceLabel).toBe("по картам");
   });
 
   it("применённый автоплатёж (id в allTransactionIds, включая tombstones) не «воскресает»", () => {
