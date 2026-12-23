@@ -2,6 +2,7 @@ package site.zai_ai.kaznachei_si8l.twa;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -585,5 +586,53 @@ public class GoogleDriveClientTest {
             if ("fam-new".equals(e.getValue())) same++;
         }
         assertEquals(1, same);
+    }
+
+    /**
+     * v2.1.1 (A3 регресс): ответ files.list с ЯВНЫМ «nextPageToken»: null
+     * обязан завершать пагинацию — на Android org.json optString(key, null)
+     * возвращает для JSON-null СТРОКУ "null", и старый код уходил в бесконечные
+     * запросы с pageToken="null". Исправленный код проверяет isNull(). На JVM
+     * org.json ведёт себя иначе (возвращает fallback), поэтому тест фиксирует
+     * контракт: ни одного запроса с pageToken=null, пагинация завершается.
+     */
+    @Test
+    public void nextPageToken_null_завершает_пагинацию_без_pageToken_null() throws Exception {
+        api.setDispatcher(new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) throws InterruptedException {
+                try {
+                    MockResponse r = handleApi(request);
+                    String p = request.getPath() == null ? "" : request.getPath();
+                    if (p.startsWith("/drive/v3/files?") && "GET".equals(request.getMethod())) {
+                        // Явный JSON-null nextPageToken в КАЖДОМ ответе списка.
+                        String body = r.getBody() == null ? "{}" : r.getBody().readUtf8();
+                        JSONObject j = new JSONObject(body).put("nextPageToken", JSONObject.NULL);
+                        r.setBody(j.toString());
+                    }
+                    return r;
+                } catch (Exception e) {
+                    return new MockResponse().setResponseCode(500).setBody("{\"error\":\"fake\"}");
+                }
+            }
+        });
+        GoogleDriveClient c = client();
+        // findChild: GET отсутствующего файла разыменовывает путь через files.list.
+        assertEquals(404, new JSONObject(c.request("GET", "Kaznachei/fam-x/nope.json", null)).getInt("status"));
+        // listChildren: PROPFIND каталога идёт через files.list с пагинацией.
+        c.request("PUT", "Kaznachei/fam-x/b1.json", "x".getBytes(StandardCharsets.UTF_8));
+        assertEquals(207, new JSONObject(c.request("PROPFIND", "Kaznachei/fam-x/", null)).getInt("status"));
+        // Ни ОДНОГО запроса с pageToken=null (сигнатура старого бага).
+        RecordedRequest rr;
+        int listRequests = 0;
+        while ((rr = api.takeRequest(200, TimeUnit.MILLISECONDS)) != null) {
+            String p = rr.getPath() == null ? "" : rr.getPath();
+            if (p.startsWith("/drive/v3/files?")) {
+                listRequests++;
+                assertFalse("пагинация не должна продолжаться по pageToken=null: " + p,
+                        p.contains("pageToken=null"));
+            }
+        }
+        assertTrue("files.list вызывались (пагинация прошла)", listRequests > 0);
     }
 }
