@@ -186,6 +186,13 @@ export function App(): ReactNode {
   useEffect(() => {
     let cancelled = false;
     let lockedOnStart = false; // v2.0.0 (T4.3): cold-start deep link при блокировке
+    // v2.1.0 (B17): ресурсы, подлежащие очистке в cleanup, объявлены в области
+    // эффекта (раньше слушатели регистрировались без возможности снять их).
+    let syncController: ReturnType<typeof createSyncController> | null = null;
+    let media: MediaQueryList | null = null;
+    let onMedia: () => void = () => {};
+    let onMemberChanged: () => void = () => {};
+    let onThemeChanged: () => void = () => {};
     void (async () => {
       try {
         const db = await openDb();
@@ -231,30 +238,35 @@ export function App(): ReactNode {
           // localStorage недоступен — автоблокировка работает в рамках сессии
         }
         // Этап 2 (T2.3/T2.6): контроллер синка — старт, триггеры, статус для индикатора.
-        const controller = createSyncController(db, (st) => setSyncStatus(st));
-        setActiveSyncController(controller);
-        controller.start();
+        syncController = createSyncController(db, (st) => setSyncStatus(st));
+        setActiveSyncController(syncController);
+        syncController.start();
         // Смена профиля (T2.4) — перечитываем authorId для контекста репозитория.
-        window.addEventListener("kaznachei-member-changed", () => {
+        // v2.1.0 (B17): baseCurrency перечитывается из FamilySettings — смена
+        // базовой валюты в настройках больше не требует перезапуска приложения.
+        onMemberChanged = () => {
           void (async () => {
             try {
               const fresh = await loadMember(db);
-              setRepoContext({ deviceId: local.deviceId, authorId: fresh.id, baseCurrency: family.baseCurrency });
+              const familyNow = await loadFamilySettings(db);
+              setRepoContext({ deviceId: local.deviceId, authorId: fresh.id, baseCurrency: familyNow.baseCurrency });
             } catch {
               // профиль мог быть удалён — контекст прежний
             }
           })();
-        });
+        };
+        window.addEventListener("kaznachei-member-changed", onMemberChanged);
         themeRef.current = local.theme;
         applyTheme(local.theme);
-        const media = window.matchMedia("(prefers-color-scheme: dark)");
-        const onMedia = () => {
+        media = window.matchMedia("(prefers-color-scheme: dark)");
+        onMedia = () => {
           if (themeRef.current === "system") applyTheme("system");
         };
         media.addEventListener("change", onMedia);
-        window.addEventListener("kaznachei-theme-changed", (() => {
+        onThemeChanged = () => {
           themeRef.current = themeFromStorage();
-        }) as EventListener);
+        };
+        window.addEventListener("kaznachei-theme-changed", onThemeChanged as EventListener);
         // T1.4: пропущенные даты автоплатежей; > 100 — подтверждение.
         let created = 0;
         try {
@@ -311,12 +323,27 @@ export function App(): ReactNode {
     })();
     return () => {
       cancelled = true;
+      // v2.1.0 (B17): cleanup эффекта — снимаются слушатели (раньше жили вечно,
+      // дубль при повторном монтировании) и останавливается контроллер синка.
+      window.removeEventListener("kaznachei-member-changed", onMemberChanged);
+      window.removeEventListener("kaznachei-theme-changed", onThemeChanged as EventListener);
+      media?.removeEventListener("change", onMedia);
+      try {
+        syncController?.dispose();
+      } catch {
+        // контроллер мог не стартовать
+      }
+      setActiveSyncController(null);
     };
     // applySecureFlag стабилен (useCallback []); монтирование — один раз.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
+    // v2.1.0 (B17): Service Worker не регистрируется внутри Android WebView —
+    // там контент подается нативно из assets, SW лишь кэшировал устаревшие
+    // версии и мешал обновлениям.
+    if (getBridge()) return;
     if ("serviceWorker" in navigator && window.location.protocol.startsWith("http")) {
       navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("SW registration failed:", e));
     }
@@ -438,8 +465,13 @@ export function App(): ReactNode {
     })();
   }, [hideAmounts]);
 
+  /**
+   * v2.1.0 (B17): явный dispatch «kaznachei-data-changed» после быстрого ввода
+   * убран — saveTransaction уже уведомляет слушатели (putWithOutbox →
+   * notifyDataChanged), а дублированное событие гоняло лишний цикл синка.
+   */
   const reloadAfterQuickSave = useCallback(() => {
-    window.dispatchEvent(new CustomEvent("kaznachei-data-changed"));
+    // no-op: событие приходит из слоя записи (db.ts notifyDataChanged).
   }, []);
 
   useEffect(() => {
@@ -584,8 +616,10 @@ export function App(): ReactNode {
 
         {/* v2.0.0 (B0.2, keep-alive): посещённые вкладки смонтированы постоянно
             (скрытые — display:none). Скрытая вкладка не перезагружается по
-            kaznachei-data-changed (useTabDataReload ставит dirtyRef). */}
-        <main className="no-scrollbar flex-1 overflow-y-auto pb-24 lg:pb-6">
+            kaznachei-data-changed (useTabDataReload ставит dirtyRef).
+            v2.1.0 (B17): нижний отступ pb-40 — контент не скрывается под FAB
+            (FAB занимает 96..152 px от низа вместе с нижней навигацией). */}
+        <main className="no-scrollbar flex-1 overflow-y-auto pb-40 lg:pb-6">
           {(
             [
               ["overview", <OverviewTab key="overview" hideAmounts={hideAmounts} onToggleHideAmounts={toggleHideAmounts} onNavigate={() => switchTab("operations")} active={tab === "overview"} />],
@@ -609,6 +643,9 @@ export function App(): ReactNode {
           <button
             onClick={() => {
               haptic();
+              // v2.1.0 (B17): FAB всегда открывает РАСХОД — quickType сбрасывается,
+              // иначе после deep link «доход» кнопка «+» продолжала открывать доход.
+              setQuickType("expense");
               setQuickOpen(true);
             }}
             className="fixed bottom-24 left-1/2 z-20 flex h-14 w-14 -translate-x-1/2 items-center justify-center rounded-full bg-emerald-600 text-3xl font-light text-white shadow-lg transition active:bg-emerald-700 lg:bottom-8 lg:left-auto lg:right-8 lg:translate-x-0"
