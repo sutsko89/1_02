@@ -237,6 +237,36 @@ describe("T1.4 — пауза/пропуск/применить сейчас/д�
   });
 });
 
+describe("v2.1.2 (P1-06) — collectDueRecurring пропускает живые автоплатежи", () => {
+  it("уже созданная ЖИВАЯ операция не считается накопленной (не только tombstone)", async () => {
+    const { accountId, categoryId } = await setupAccountAndCategory();
+    const rule = await saveRecurringRule({
+      type: "expense", amountMinor: 90000, currency: "RUB", accountId, categoryId,
+      description: "Аренда", frequency: "monthly", dayOfMonth: 10,
+      startDate: "2026-11-10", isPaused: false,
+    });
+    // Живая операция за 2026-11-10 уже существует (детерминированный id
+    // rec:<ruleId>:<date>), а lastAppliedDate у правила отстаёт (сбой после
+    // записи операций, гонка устройств) — прежний код считал дату
+    // «несозданной» и всплывало ложное подтверждение >100 операций.
+    await saveTransaction(
+      { type: "expense", amountMinor: 90000, currency: "RUB", accountId, categoryId, date: "2026-11-10", description: "Аренда 10 ноября", recurringRuleId: rule.id },
+      `rec:${rule.id}:2026-11-10`,
+    );
+    const due = await collectDueRecurring("2026-12-20");
+    const ruleDue = due.find((d) => d.rule.id === rule.id);
+    // Живая 2026-11-10 исключена; несозданная 2026-12-10 осталась.
+    expect(ruleDue).toBeDefined();
+    expect(ruleDue!.dates).toEqual(["2026-12-10"]);
+    // applyDueRecurring создаёт только недостающую — дубликатов нет.
+    const created = await applyDueRecurring([ruleDue!]);
+    expect(created).toBe(1);
+    const all = await listTransactions();
+    expect(all.filter((t) => t.recurringRuleId === rule.id)).toHaveLength(2);
+    expect(all.filter((t) => t.date === "2026-11-10")).toHaveLength(1);
+  });
+});
+
 describe("v1.5.1 P0-3 — saveRecurringRule сохраняет поля при частичном обновлении", () => {
   it("пауза/возобновление/пропуск не сбрасывают interval и endDate", async () => {
     const { accountId, categoryId } = await setupAccountAndCategory();
