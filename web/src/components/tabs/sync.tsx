@@ -193,7 +193,13 @@ function QrScanner({ onResult, onError }: { onResult: (code: string) => void; on
           audio: false,
         });
         const video = videoRef.current;
-        if (!video) return;
+        // v2.1.0 (B15): после await компонент мог размонтироваться (закрыли
+        // форму) — гасим дорожки камеры, иначе камера остаётся включённой
+        // (cleanup к этому моменту уже отработал с stream = null).
+        if (stopped || !video) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         video.srcObject = stream;
         await video.play();
         const canvas = document.createElement("canvas");
@@ -263,14 +269,31 @@ type GdriveAuthResult = GdriveAuthOk | GdriveAuthFail;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Опрос результата входа Google (нативный код не блокирует мост): до 3 минут,
- * шаг 1.5 с. Отмену и «нет сети» возвращает нативная сторона как error.
+ * Опрос результата входа Google (нативный код не блокирует мост): до 300 с —
+ * v2.1.0 (B15) согласовано с нативным WAIT_TIMEOUT_MS (5 минут; раньше JS
+ * сдавался через 3 минуты, пока пользователь ещё вводил пароль в браузере),
+ * шаг 1.5 с. Отмена — cancelGdriveAuthPoll(); «нет сети»/отмена нативной
+ * стороны возвращаются как error.
  */
+let gdriveAuthPollCancelled = false;
+
+/** v2.1.0 (B15): отмена активного опроса входа Google (закрытие формы/ошибка). */
+export function cancelGdriveAuthPoll(): void {
+  gdriveAuthPollCancelled = true;
+}
+
 async function pollGdriveAuth(): Promise<GdriveAuthResult> {
+  gdriveAuthPollCancelled = false;
   const bridge = getBridge() as unknown as { gdriveAuthPoll?(): string } | null;
-  const deadline = Date.now() + 180_000;
+  const deadline = Date.now() + 300_000;
   while (Date.now() < deadline) {
+    if (gdriveAuthPollCancelled) {
+      return { state: "error", error: "Вход в Google отменён" };
+    }
     await sleep(1500);
+    if (gdriveAuthPollCancelled) {
+      return { state: "error", error: "Вход в Google отменён" };
+    }
     if (!bridge || typeof bridge.gdriveAuthPoll !== "function") {
       return { state: "error", error: "Нативный мост недоступен — обновите приложение" };
     }
@@ -395,7 +418,8 @@ export function SyncSection(): ReactNode {
     try {
       await saveMember({
         id: editMember.id,
-        name: editMember.name,
+        // v2.1.0 (B15): имя без пробелов по краям.
+        name: editMember.name.trim() || "Участник",
         color: editMember.color,
         avatarInitial: (editMember.name.trim()[0] ?? "?").toUpperCase(),
       });
@@ -540,6 +564,8 @@ export function SyncSection(): ReactNode {
           // хранилище недоступно — не мешаем показу ошибки
         }
       }
+      // v2.1.0 (B15): отменяем активный JS-опрос входа + нативное ожидание.
+      cancelGdriveAuthPoll();
       const bridgeNow = getBridge();
       if (bridgeNow && typeof bridgeNow.gdriveAuthCancel === "function") bridgeNow.gdriveAuthCancel();
       toast(e instanceof Error ? e.message : "Не удалось подключить Google Диск", "error", 6000);
@@ -1043,9 +1069,16 @@ export function SyncSection(): ReactNode {
                 <button
                   onClick={() =>
                     void (async () => {
-                      await switchCurrentMember(getDb(), m.id, deviceId);
-                      await load();
-                      toast(`Теперь это устройство ведёт ${m.name}`, "success");
+                      // v2.1.0 (B15): try/catch + lightPush — смена профиля
+                      // уходит на другие устройства сразу (Device в outbox).
+                      try {
+                        await switchCurrentMember(getDb(), m.id, deviceId);
+                        await load();
+                        toast(`Теперь это устройство ведёт ${m.name}`, "success");
+                        void lightPush();
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "Не удалось сменить профиль", "error", 6000);
+                      }
                     })()
                   }
                   className="rounded-lg bg-surface-3 px-2 py-1 text-[11px] font-medium text-main active:opacity-80"
@@ -1087,10 +1120,20 @@ export function SyncSection(): ReactNode {
               <button
                 onClick={() =>
                   void (async () => {
-                    await saveMember(editMember);
-                    setEditMember(null);
-                    await load();
-                    toast("Профиль сохранён", "success");
+                    // v2.1.0 (B15): trim имени, try/catch и lightPush — как в
+                    // saveProfile (инлайн «Мой профиль»).
+                    try {
+                      await saveMember({
+                        ...editMember,
+                        name: editMember.name.trim() || "Участник",
+                      });
+                      setEditMember(null);
+                      await load();
+                      toast("Профиль сохранён", "success");
+                      void lightPush();
+                    } catch (e) {
+                      toast(e instanceof Error ? e.message : "Не удалось сохранить профиль", "error", 6000);
+                    }
                   })()
                 }
                 className={primaryBtn}
