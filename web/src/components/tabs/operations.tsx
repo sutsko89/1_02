@@ -130,6 +130,8 @@ export function OperationsTab({
   const [baseCurrency, setBaseCurrency] = useState("RUB");
   // v2.1.0 (C21): ref на обёртку ленты (скролл-контейнер — <main>, см. ниже).
   const listRef = useRef<HTMLDivElement | null>(null);
+  // v2.1.1: корень вкладки — наблюдается ResizeObserver'ом (см. эффект ниже).
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const debouncer = useRef(debounceSearch((q: string) => setSearch(q), 150));
 
   const range = useMemo(() => periodRange(period, customFrom, customTo), [period, customFrom, customTo]);
@@ -284,15 +286,48 @@ export function OperationsTab({
     const measure = () => {
       const wrap = listRef.current;
       if (!wrap) return;
+      // v2.1.1: скрытая вкладка (keep-alive display:none) даёт нулевые
+      // прямоугольники — измерение бессмысленно и портит scrollMargin.
+      if (!active) return;
       // Смещение ленты относительно скролл-контейнера в потоке документа
       // (константа при скролле — оба прямоугольника сдвигаются вместе).
       const margin = wrap.getBoundingClientRect().top - scrollParent.getBoundingClientRect().top + scrollParent.scrollTop;
       setScrollMargin((prev) => (Math.abs(prev - margin) > 1 ? Math.round(margin) : prev));
     };
+    // v2.1.1: повторное измерение батчится в кадр анимации — ResizeObserver
+    // может сработать несколько раз за один layout-проход.
+    let frame: number | null = null;
+    const schedule = () => {
+      if (typeof requestAnimationFrame === "undefined") {
+        measure();
+        return;
+      }
+      if (frame !== null) return; // измерение уже запланировано в текущий кадр
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        measure();
+      });
+    };
+    // v2.1.1: активация вкладки (active: false → true) и изменение высоты
+    // контента НАД лентой (раскрытие фильтров, сводка, чипы) раньше не
+    // пересчитывали scrollMargin: window resize не ловит ни то, ни другое —
+    // виртуализация начинала рисовать строки со смещением «прыжка».
+    // ResizeObserver на корне вкладки ловит оба случая (высота корня меняется,
+    // а при display:none→block срабатывает 0 → высота).
     measure();
+    if (typeof ResizeObserver !== "undefined" && rootRef.current) {
+      const ro = new ResizeObserver(schedule);
+      ro.observe(rootRef.current);
+      window.addEventListener("resize", schedule);
+      return () => {
+        window.removeEventListener("resize", schedule);
+        ro.disconnect();
+        if (frame !== null && typeof cancelAnimationFrame !== "undefined") cancelAnimationFrame(frame);
+      };
+    }
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [useVirtual, scrollParent, rows.length]);
+  }, [useVirtual, scrollParent, rows.length, active]);
 
   async function exportCsv(): Promise<void> {
     const csv = buildCsv(visibleTxs);
@@ -418,7 +453,9 @@ export function OperationsTab({
   ];
 
   return (
-    <div className="mx-auto max-w-md px-4 py-4">
+    // v2.1.1: ref на корне вкладки — ResizeObserver отслеживает изменение
+    // высоты контента над лентой (раскрытие фильтров) и активацию вкладки.
+    <div ref={rootRef} className="mx-auto max-w-md px-4 py-4">
       {/* Счета */}
       <div className="no-scrollbar mb-3 flex gap-2 overflow-x-auto pb-1">
         <button onClick={() => setAccountFilter("all")} className={accountFilter === "all" ? chipOn : chipOff}>
