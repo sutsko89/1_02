@@ -251,7 +251,15 @@ export function TransactionDialog({
     let amountMinor: number;
     const calc = evaluateExpression(amount);
     if (calc.ok && calc.value != null) {
-      amountMinor = toMinor(String(calc.value));
+      // v2.1.2 (P2): значение калькулятора может быть в научной нотации
+      // (1e-7, 1e+21) — toMinor на такой строке бросает «Некорректная сумма».
+      // Ловим и показываем понятную ошибку вместо необработанного исключения.
+      try {
+        amountMinor = toMinor(String(calc.value));
+      } catch {
+        setError("Сумма вне допустимого диапазона (научная нотация)");
+        return;
+      }
     } else {
       try {
         amountMinor = toMinor(amount);

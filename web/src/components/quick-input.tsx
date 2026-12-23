@@ -246,7 +246,15 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
             setError(f.error || "Некорректная комиссия");
             return;
           }
-          feeMinor = toMinor(String(f.value));
+          // v2.1.2 (P2): значение калькулятора комиссии может быть в научной
+          // нотации (1e-7, 1e+21) — toMinor на такой строке бросает; показываем
+          // понятную ошибку вместо необработанного исключения.
+          try {
+            feeMinor = toMinor(String(f.value));
+          } catch {
+            setError("Комиссия вне допустимого диапазона (научная нотация)");
+            return;
+          }
           if (feeMinor < 0) {
             setError("Комиссия не может быть отрицательной");
             return;
