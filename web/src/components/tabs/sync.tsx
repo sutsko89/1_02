@@ -391,6 +391,14 @@ export function SyncSection(): ReactNode {
     return () => document.removeEventListener("visibilitychange", onHide);
   }, []);
 
+  // v2.1.1: опрос входа Google отменяется при размонтировании секции —
+  // цикл pollGdriveAuth не переживает уход со вкладки (переключение вкладок/
+  // тем), раньше он крутился до 5 минут вхолостую и его результат-тост мог
+  // появиться в другой секции.
+  useEffect(() => {
+    return () => cancelGdriveAuthPoll();
+  }, []);
+
   async function refreshAll(): Promise<void> {
     await load();
     window.dispatchEvent(new Event(DATA_CHANGED_EVENT));

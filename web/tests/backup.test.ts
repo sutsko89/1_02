@@ -1,8 +1,8 @@
 /** T1.7.2/T1.7.3 DoD: бэкап v2 (sha256), валидация zod, восстановление replace/merge, автобэкап. */
 import { describe, expect, it, beforeEach } from "vitest";
 import "fake-indexeddb/auto";
-import { buildBackupJson, canonicalJson, parseBackup, restoreBackup } from "@/domain/backup";
-import { ensureMigrated, getAll, getOne, openDb, STORE } from "@/db/db";
+import { buildBackupJson, canonicalJson, parseBackup, restoreBackup, restoreLegacyV2Dump, validateLegacyV2DumpData, MAX_BACKUP_JSON_BYTES, type ParsedBackup } from "@/domain/backup";
+import { ensureMigrated, getAll, getOne, onDataChanged, openDb, putOne, STORE } from "@/db/db";
 import { saveTransaction, saveCategory, setDb, setRepoContext, deleteTransaction } from "@/db/repo";
 
 async function freshDb(): Promise<IDBDatabase> {
@@ -269,5 +269,141 @@ describe("v1.5.1 — атомарный replace и prebuilt автобэкап",
     expect(txs).toHaveLength(0);
     const fs = await getOne(db, STORE.familySettings, "family_settings");
     expect(fs).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v2.1.1 — хвосты A7 (replace/merge/outbox/50 МБ) и A8 (legacy-дамп v2)
+// ---------------------------------------------------------------------------
+
+function accEntity(p: { id: string; updatedAt: string; deletedAt?: string | null; name?: string }) {
+  return {
+    id: p.id, updatedAt: p.updatedAt, deletedAt: p.deletedAt ?? null,
+    name: p.name ?? "Счёт", type: "debit", currency: "RUB", initialBalanceMinor: 0,
+    deviceId: "dev-1", authorId: "member-1", ownerMemberId: "member-1",
+    visibility: "shared", icon: "💳", color: "#2E7D32", sortOrder: 0,
+    isArchived: false, includeInTotal: true,
+  };
+}
+
+describe("v2.1.1 (A7) — replace уведомляет вкладки, merge пишет в outbox", () => {
+  async function backupWith(data: Record<string, unknown>): Promise<ParsedBackup> {
+    return await parseBackup(JSON.stringify({
+      schemaVersion: 2,
+      exportedAt: "2026-12-23T00:00:00.000Z",
+      appVersion: "2.1.1-test",
+      sha256: await sha256HexTest(canonicalJson(data)),
+      data,
+    }));
+  }
+
+  async function sha256HexTest(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  it("replace: после восстановления срабатывает notifyDataChanged (вкладки видят обновление)", async () => {
+    const db = await freshDb();
+    await seed(db);
+    let changed = 0;
+    onDataChanged(() => { changed += 1; });
+    const parsed = await backupWith({ accounts: [accEntity({ id: "acc-b", updatedAt: "2026-12-01T00:00:00.000Z" })] });
+    await restoreBackup(db, parsed.payload, "replace");
+    expect(changed).toBeGreaterThan(0);
+  });
+
+  it("merge: синхронизируемый store попадает в sync_outbox, локальный (templates) — НЕТ", async () => {
+    const db = await freshDb();
+    await seed(db);
+    const parsed = await backupWith({
+      accounts: [accEntity({ id: "acc-merge", updatedAt: "2026-12-05T00:00:00.000Z" })],
+      templates: [{
+        id: "tpl-1", updatedAt: "2026-12-05T00:00:00.000Z", deletedAt: null,
+        type: "expense", amountMinor: 1000, currency: "RUB", accountId: "acc-x",
+        deviceId: "dev-1", authorId: "member-1", description: "Шаблон",
+      }],
+    });
+    const result = await restoreBackup(db, parsed.payload, "merge");
+    expect(result.written).toBe(2);
+    const outbox = await getAll<{ entityType: string; entityId: string }>(db, STORE.syncOutbox);
+    const accEntry = outbox.find((e) => e.entityType === STORE.accounts);
+    expect(accEntry?.entityId).toBe("acc-merge");
+    expect(outbox.some((e) => e.entityType === STORE.templates)).toBe(false);
+    const tpl = await getOne(db, STORE.templates, "tpl-1");
+    expect(tpl).toBeDefined(); // локальный store записан (просто мимо outbox)
+  });
+
+  it("merge tombstone-aware: свежий tombstone бэкапа удаляет живую локальную запись", async () => {
+    const db = await freshDb();
+    await seed(db);
+    // Локальная живая запись (старое updatedAt).
+    await putOne(db, STORE.accounts, accEntity({ id: "acc-t", updatedAt: "2026-12-01T00:00:00.000Z" }));
+    // В бэкапе — удаление этой записи (tombstone свежее).
+    const parsed = await backupWith({
+      accounts: [accEntity({ id: "acc-t", updatedAt: "2026-12-10T00:00:00.000Z", deletedAt: "2026-12-10T00:00:00.000Z" })],
+    });
+    await restoreBackup(db, parsed.payload, "merge");
+    const acc = await getOne<{ id: string; deletedAt: string | null }>(db, STORE.accounts, "acc-t");
+    expect(acc?.deletedAt).not.toBeNull();
+  });
+
+  it("50 МБ: файл больше лимита отклоняется ДО JSON.parse", async () => {
+    const tooBig = " ".repeat(MAX_BACKUP_JSON_BYTES + 1);
+    await expect(parseBackup(tooBig)).rejects.toThrow(/Файл слишком большой/);
+  });
+});
+
+describe("v2.1.1 (A8) — legacy-дамп v2: строгая валидация и очистка сирот", () => {
+  it("{\"version\":2,\"data\":{}} отклоняется: нет обязательных массивов", () => {
+    expect(() => validateLegacyV2DumpData({})).toThrow(/нет массива/);
+  });
+
+  it("отклоняется, если есть transactions, но нет accounts/categories", () => {
+    expect(() => validateLegacyV2DumpData({ transactions: [], categories: [] })).toThrow(/accounts/);
+    expect(() => validateLegacyV2DumpData({ accounts: [], transactions: [] })).toThrow(/categories/);
+  });
+
+  it("валидный дамп проходит валидацию; запись с пустым id отклоняется", () => {
+    validateLegacyV2DumpData({ accounts: [], categories: [], transactions: [] });
+    validateLegacyV2DumpData({ accounts: [{ id: "a1", updatedAt: "x" }], categories: [], transactions: [] });
+    expect(() =>
+      validateLegacyV2DumpData({ accounts: [{ id: "" }], categories: [], transactions: [] }),
+    ).toThrow(/id/);
+    expect(() => validateLegacyV2DumpData({ accounts: "нет", categories: [], transactions: [] })).toThrow(/не массив|нет массива/);
+    expect(() => validateLegacyV2DumpData({ accounts: [], categories: [], transactions: [], tags: 5 })).toThrow(/tags/);
+  });
+
+  it("restoreLegacyV2Dump: осиротевшие goals/debts/debt_payments/exchange_rates/import_batches очищены, БД заменена", async () => {
+    const db = await freshDb();
+    await seed(db);
+    // «Осиротевшие» записи прошлой жизни базы.
+    await putOne(db, STORE.goals, { id: "g-old", updatedAt: "2026-01-01T00:00:00.000Z" });
+    await putOne(db, STORE.debts, { id: "d-old", updatedAt: "2026-01-01T00:00:00.000Z" });
+    await putOne(db, STORE.debtPayments, { id: "dp-old", updatedAt: "2026-01-01T00:00:00.000Z" });
+    await putOne(db, STORE.exchangeRates, { id: "r-old", updatedAt: "2026-01-01T00:00:00.000Z", source: "manual" });
+    await putOne(db, STORE.importBatches, { id: "ib-old", updatedAt: "2026-01-01T00:00:00.000Z" });
+    // local_device_settings ДОЛЖЕН пережить импорт.
+    await putOne(db, STORE.localSettings, {
+      deviceId: "dev-keep", currentMemberId: "member-1", theme: "dark", pinEnabled: true,
+    });
+
+    const written = await restoreLegacyV2Dump(db, {
+      accounts: [accEntity({ id: "acc-lv", updatedAt: "2026-12-23T00:00:00.000Z" })],
+      categories: [{ id: "cat-lv", updatedAt: "2026-12-23T00:00:00.000Z", name: "Еда", type: "expense" }],
+      transactions: [],
+    }, { deviceId: "dev-keep", authorId: "member-1" });
+
+    expect(written).toBe(3); // 1 счёт + 1 категория + 1 fallback family_settings
+    expect((await getAll(db, STORE.accounts)).map((a) => (a as { id: string }).id)).toEqual(["acc-lv"]);
+    expect((await getAll(db, STORE.transactions))).toHaveLength(0); // старые 2 операции заменены
+    for (const orphan of [STORE.goals, STORE.debts, STORE.debtPayments, STORE.exchangeRates, STORE.importBatches]) {
+      expect(await getAll(db, orphan)).toHaveLength(0);
+    }
+    const fs = await getOne<{ baseCurrency: string; deviceId: string }>(db, STORE.familySettings, "family_settings");
+    expect(fs?.baseCurrency).toBe("RUB");
+    expect(fs?.deviceId).toBe("dev-keep");
+    const local = await getOne<{ deviceId: string; theme: string; pinEnabled: boolean }>(db, STORE.localSettings, "dev-keep");
+    expect(local?.theme).toBe("dark"); // local_device_settings не тронут
+    expect(local?.pinEnabled).toBe(true);
   });
 });

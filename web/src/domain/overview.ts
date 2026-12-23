@@ -192,6 +192,7 @@ export function freeToSpend(input: FreeToSpendInput): FreeToSpendResult {
     const primaryBudget = totalBudget ?? categoryBudgets[0];
     const budgetCurrency = primaryBudget.currency;
     let totalLimit = 0;
+    let skippedWithoutRate = 0;
     if (totalBudget) {
       totalLimit = totalBudget.amountMinor;
     } else {
@@ -202,6 +203,8 @@ export function freeToSpend(input: FreeToSpendInput): FreeToSpendResult {
         if (converted === null) {
           // v2.1.0 (C18): бюджет без курса ПРОПУСКАЕТСЯ — раньше складывался
           // 1:1, смешивая валюты лимита и завышая «свободно до зарплаты».
+          // v2.1.1: пропуск виден и в счётчике «N без курса».
+          skippedWithoutRate++;
           continue;
         }
         totalLimit += converted;
@@ -209,7 +212,6 @@ export function freeToSpend(input: FreeToSpendInput): FreeToSpendResult {
     }
 
     let spentSoFar = 0;
-    let skippedWithoutRate = 0;
     for (const t of transactions) {
       if (t.deletedAt || t.type !== "expense") continue;
       if (t.debtId != null) continue; // долги/возвраты — вне обычных расходов

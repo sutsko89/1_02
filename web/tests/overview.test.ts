@@ -401,3 +401,59 @@ describe("v1.8.1: allTransactionIds без воскрешения (P1.4)", () =>
     expect(fixed.remainingPlanned).toBe(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// v2.1.1 — хвосты C18 (обзор): бюджет без курса пропускается,
+// remainingPlanned fallback-режима по ScopeFilter
+// ---------------------------------------------------------------------------
+
+describe("v2.1.1 (C18): лимиты без курса пропускаются, remainingPlanned по scope", () => {
+  it("режим бюджета: категория без курса НЕ складывается 1:1 (пропуск + счётчик)", () => {
+    // Два бюджета периода: RUB 10000 и USD 5000; курса USD→RUB НЕТ.
+    const usdBudget: Budget = { ...budget("cat-usd", 5000), currency: "USD" };
+    const result = freeToSpend(
+      input({ budgets: [budget("cat-rub", 10000), usdBudget] }),
+    );
+    expect(result.mode).toBe("budget");
+    // Раньше: 10000 + 5000 = 15000 (смешение валют). Теперь USD-лимит пропущен.
+    expect(result.totalLimit).toBe(10000);
+    expect(result.skippedWithoutRate).toBe(1);
+    expect(result.currency).toBe("RUB");
+    // С курсом лимит складывается по курсу, счётчик пуст.
+    const withRate = freeToSpend(
+      input({
+        budgets: [budget("cat-rub", 10000), usdBudget],
+        rates: [{ fromCurrency: "USD", toCurrency: "RUB", rate: 90, source: "manual" }],
+      }),
+    );
+    expect(withRate.totalLimit).toBe(10000 + 5000 * 90);
+    expect(withRate.skippedWithoutRate).toBe(0);
+  });
+
+  it("fallback: remainingPlanned фильтруется по ScopeFilter (чужой личный автоплатёж)", () => {
+    const foreignAcc = account({
+      id: "acc-foreign-r", type: "debit", initialBalanceMinor: 0,
+      visibility: "personal", ownerMemberId: "member-2",
+    });
+    const accounts = [ACC.cash(), foreignAcc];
+    const balances = new Map([["acc-cash", 25000], ["acc-foreign-r", 0]]);
+    const foreignRule = rule({
+      id: "r-foreign", amountMinor: 7000, startDate: "2026-01-28", dayOfMonth: 28,
+      accountId: "acc-foreign-r",
+    });
+    // mine_only: чужой личный автоплатёж НЕ вычитается из «моего» остатка.
+    const mine = freeToSpend(input({ accounts, balances, rules: [foreignRule], scope: "mine_only" as ScopeFilter }));
+    expect(mine.mode).toBe("liquid");
+    expect(mine.totalLimit).toBe(25000);
+    expect(mine.remainingPlanned).toBe(0);
+    expect(mine.freeToSpend).toBe(25000);
+    // all_family: автоплатёж виден и вычитается.
+    const family = freeToSpend(input({ accounts, balances, rules: [foreignRule], scope: "all_family" as ScopeFilter }));
+    expect(family.remainingPlanned).toBe(7000);
+    expect(family.freeToSpend).toBe(18000);
+    // Правило на СВОЁМ личном счёте при mine_only остаётся в прогнозе.
+    const ownRule = rule({ id: "r-own", amountMinor: 2000, startDate: "2026-01-28", dayOfMonth: 28, accountId: "acc-cash" });
+    const own = freeToSpend(input({ accounts, balances, rules: [ownRule], scope: "mine_only" as ScopeFilter }));
+    expect(own.remainingPlanned).toBe(2000);
+  });
+});
