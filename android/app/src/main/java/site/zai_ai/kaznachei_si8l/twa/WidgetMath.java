@@ -14,7 +14,8 @@ import org.json.JSONObject;
  *  - daysLeft = max(1, diffCalendarDays(today, periodEndDate) + 1);
  *  - safePerDay = floor(remaining / daysLeft);
  *  - today > periodEndDate — период истёк («Откройте для нового периода»);
- *  - снимок старше 48 ч — «данные от DD MMM»;
+ *  - v2.1.0 (C21): снимок старше 1 СУТОК — «данные от DD MMM» (раньше 48 ч —
+ *    вчерашний снимок выглядел «свежим» без даты);
  *  - hideAmounts — «•••» вместо сумм (проверяется в WidgetUpdater).
  *
  * Без java.time (minSdk 24): календарная разница через java.util.Calendar
@@ -42,10 +43,10 @@ public final class WidgetMath {
         return today.compareTo(periodEndDate) > 0;
     }
 
-    /** Снимок старше 48 ч (две и более календарных даты назад). */
+    /** Снимок старше 1 суток (вчерашний и более — v2.1.0 C21, было 48 ч / >= 2 дат). */
     public static boolean stale(String snapshotDate, String today) {
         if (snapshotDate == null || today == null) return true;
-        return diffCalendarDays(snapshotDate, today) >= 2;
+        return diffCalendarDays(snapshotDate, today) >= 1;
     }
 
     /** Календарная разница (to − from) в днях, без java.time (minSdk 24). */
