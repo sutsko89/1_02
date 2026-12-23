@@ -22,12 +22,13 @@ import { Account, Category, Tag, Transaction } from "@/db/schema";
 import {
   listAccounts,
   listCategories,
+  listExchangeRates,
   listTags,
   listTransactions,
   saveLastUsedAccount,
   saveTransaction,
 } from "@/db/repo";
-import { getAll, loadLocalSettings, STORE } from "@/db/db";
+import { loadLocalSettings } from "@/db/db";
 
 type QuickType = "expense" | "income" | "transfer";
 
@@ -109,6 +110,10 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
   // Загрузка данных + автоподстановка счёта (T1.3.2).
   useEffect(() => {
     if (!open) return;
+    // v2.1.2 (P1 ревью v2.1.1): флаг cancelled — поздний ответ (медленная БД,
+    // гонка с закрытием шторки или сменой defaultType) больше не применяет
+    // setState после размонтирования эффекта.
+    let cancelled = false;
     setError("");
     setType(defaultType);
     void (async () => {
@@ -119,6 +124,7 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
           listTags(),
           loadLocalSettings(getDb()),
         ]);
+        if (cancelled) return;
         setAccounts(accs);
         setTags(tagList);
         setCategoryId(null);
@@ -133,9 +139,12 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
         setDescription("");
         setSelectedTagIds([]);
         const txs = await listTransactions();
+        if (cancelled) return;
         setRecentTxs(txs.slice(0, 500));
         // Курсы для превью кросс-валютного перевода (v1.5.1).
-        setRates(await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates));
+        // v2.1.2 (P1 ревью v2.1.1): listExchangeRates() отбрасывает tombstones —
+        // удалённый ручной курс больше не участвует в превью/сохранении.
+        setRates(await listExchangeRates());
         // Сетка категорий по частоте за последние 30 дней (T1.3.1).
         const since = new Date();
         since.setDate(since.getDate() - 30);
@@ -148,12 +157,16 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
         const sorted = [...cats].sort(
           (a, b) => (freq.get(b.id) ?? 0) - (freq.get(a.id) ?? 0) || a.name.localeCompare(b.name),
         );
+        if (cancelled) return;
         setCategories(sorted);
         setCategoryId(sorted[0]?.id ?? null);
       } catch (e) {
-        setError(e instanceof Error ? e.message : "Ошибка загрузки");
+        if (!cancelled) setError(e instanceof Error ? e.message : "Ошибка загрузки");
       }
     })();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, defaultType]);
 
@@ -247,7 +260,9 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
       let toAmountMinor: number | null = null;
       let currency = fromAcc?.currency ?? "RUB";
       if (type === "transfer" && fromAcc && toAcc && fromAcc.currency !== toAcc.currency) {
-        const ratesNow = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates);
+        // v2.1.2 (P1 ревью v2.1.1): listExchangeRates() отбрасывает tombstones —
+        // удалённый ручной курс больше не выбирается pickRate при сохранении.
+        const ratesNow = await listExchangeRates();
         const rate = pickRate(ratesNow, fromAcc.currency, toAcc.currency);
         if (rate === null) {
           // v1.5.1: явное согласие на 1:1 вместо молчаливой конвертации.

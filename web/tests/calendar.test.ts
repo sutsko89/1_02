@@ -4,8 +4,9 @@
  * автоплатёж = факт, не прогноз); нейтральная «0 трат»; forecast не дублирует
  * рекуррентную логику (использует plannedOccurrences/recurrence.ts).
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import { buildMonthGrid, dayFacts, type CalendarFactTx } from "@/domain/calendar";
+import { localTodayIso } from "@/domain/format";
 import { RecurringRule } from "@/db/schema";
 
 const baseMeta = {
@@ -194,5 +195,27 @@ describe("v1.8.1: прогноз без воскрешения + cross-currency 
     });
     const cells = buildMonthGrid("2026-12", "2026-12-20", [t], [], "USD", []);
     expect(cells.find((c) => c.date === "2026-12-05")!.expense).toBe(500); // было 45000 (баг)
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v2.1.2 (P1-09): стартовый месяц календаря — по локальной дате устройства
+// ---------------------------------------------------------------------------
+
+describe("v2.1.2 (P1-09) — стартовый месяц календаря по локальному времени", () => {
+  const prevTz = process.env.TZ;
+  afterEach(() => {
+    process.env.TZ = prevTz;
+    vi.useRealTimers();
+  });
+
+  it("2026-02-28T14:30:00Z при UTC+10 (= 2026-03-01 00:30 local): стартовый месяц 2026-03", () => {
+    process.env.TZ = "Asia/Vladivostok";
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-28T14:30:00Z"));
+    // Новый код calendar-tab.tsx: useState(() => localTodayIso().slice(0, 7)).
+    expect(localTodayIso().slice(0, 7)).toBe("2026-03");
+    // Прежний баг — toISOString().slice(0, 7) давал UTC-месяц «2026-02».
+    expect(new Date().toISOString().slice(0, 7)).toBe("2026-02");
   });
 });

@@ -323,3 +323,27 @@ describe("смена базовой валюты (T3.6.3)", () => {
     expect(prev[0].amountMinor).toBe(70000);
   });
 });
+
+// ---------------------------------------------------------------------------
+// v2.1.2 (P1-04): удалённый ручной курс (tombstone) игнорируется при выборе
+// ---------------------------------------------------------------------------
+
+describe("v2.1.2 (P1-04) — tombstone ручного курса не выбирается", () => {
+  it("listExchangeRates() отбрасывает tombstone; pickRate по живому списку берёт auto", async () => {
+    // Живой авто-курс USD→RUB = 90 (локальный кэш).
+    await saveAutoRates([{ from: "USD", to: "RUB", rate: 90 }]);
+    // Ручной курс 100, затем сброшен в «Авто» → tombstone в том же store.
+    await saveManualRate("USD", "RUB", 100);
+    await resetRateToAuto("USD", "RUB");
+    // Tombstone реально лежит в store (getAll его возвращает — раньше UI
+    // читал прямо getAll, и pickRate выбирал УДАЛЁННЫЙ manual 100).
+    const raw = await getAll<ExchangeRate>(globalThis.__kaznacheiDb!, STORE.exchangeRates);
+    expect(raw.some((r) => r.source === "manual" && r.deletedAt && r.fromCurrency === "USD")).toBe(true);
+    // listExchangeRates() (хелпер, который теперь используют все 4 места UI)
+    // tombstone отбрасывает.
+    const rates = await listExchangeRates();
+    expect(rates.some((r) => r.source === "manual" && r.fromCurrency === "USD")).toBe(false);
+    // Выбор курса: живой auto 90, а не удалённый manual 100.
+    expect(pickRate(rates, "USD", "RUB")).toBe(90);
+  });
+});

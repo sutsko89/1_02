@@ -713,11 +713,15 @@ export async function collectDueRecurring(today: string, capPerRule = 200): Prom
   const out: DueRecurring[] = [];
   for (const rule of rules) {
     const dates = dueDates(rule, today, capPerRule);
-    // Отфильтровываем уже созданные (включая удалённые tombstones).
+    // Отфильтровываем даты, для которых запись УЖЕ существует — ЛЮБАЯ:
+    // и живая, и tombstone (v2.1.2, P1 ревью v2.1.1: раньше tombstone
+    // отфильтровывался, а живой автоплатёж считался «несозданным», и при
+    // >100 накопленных дат всплывало ложное подтверждение; applyDueRecurring
+    // и так не пересоздаёт существующую запись — см. дедуп ниже).
     const pending: string[] = [];
     for (const date of dates) {
       const existing = await getOne<Transaction>(getDb(), STORE.transactions, recurringTxId(rule.id, date));
-      if (!existing || !existing.deletedAt) pending.push(date);
+      if (!existing) pending.push(date);
     }
     if (pending.length > 0) out.push({ rule, dates: pending });
   }

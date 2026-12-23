@@ -14,6 +14,7 @@ import {
   STORE,
   ensureMigrated,
   getAll,
+  getOne,
   loadLocalSettings,
   openDb,
   outboxEntries,
@@ -35,9 +36,9 @@ import {
   setDb,
   setRepoContext,
 } from "@/db/repo";
-import { Account, Transaction } from "@/db/schema";
-import { encryptForFamily, syncAad, utf8Bytes } from "@/domain/sync/crypto";
-import { pointerPath } from "@/domain/sync/batches";
+import { Account, FamilySettings, Transaction } from "@/db/schema";
+import { decryptFromFamily, encryptForFamily, generateFamilyKey, syncAad, utf8Bytes } from "@/domain/sync/crypto";
+import { batchPath, parseBatchFile, pointerPath, snapshotPath } from "@/domain/sync/batches";
 import { SyncTransport, TransportResponse } from "@/domain/sync/webdav";
 import {
   COMPACT_AFTER_BATCHES,
@@ -1064,4 +1065,200 @@ describe("v1.7.1 connectNewFamily (gdrive): порядок привязки па
     const local = await loadLocalSettings(a.db);
     expect(local.sync?.enabled ?? false).toBe(false);
   });
+});
+
+// ---------------------------------------------------------------------------
+// v2.1.2 (P1 ревью v2.1.1) — регресс-тесты
+// ---------------------------------------------------------------------------
+
+/** Транзакция для прямой записи в БД/батчи/снапшоты (без repo-слоя). */
+function rawTx(p: {
+  id: string;
+  updatedAt: string;
+  deviceId: string;
+  authorId?: string;
+  amountMinor?: number;
+  description?: string;
+  accountId?: string;
+  deletedAt?: string | null;
+}): Transaction {
+  return {
+    id: p.id,
+    type: "expense",
+    amountMinor: p.amountMinor ?? 1000,
+    currency: "RUB",
+    baseCurrencyCode: "RUB",
+    exchangeRateToBase: 1,
+    accountId: p.accountId ?? "acc-raw",
+    toAccountId: null,
+    toAmountMinor: null,
+    feeMinor: 0,
+    categoryId: null,
+    date: "2026-06-01",
+    description: p.description ?? "",
+    tagIds: [],
+    recurringRuleId: null,
+    debtId: null,
+    debtAction: null,
+    importBatchId: null,
+    createdAt: "2026-06-01T00:00:00.000Z",
+    receiptId: null,
+    updatedAt: p.updatedAt,
+    deletedAt: p.deletedAt ?? null,
+    deviceId: p.deviceId,
+    authorId: p.authorId ?? "member-raw",
+  };
+}
+
+describe("v2.1.2 (P1 ревью v2.1.1)", () => {
+  it("P1-01: снапшот (E 12:00) не затирается нескомпактированным батчем (E 11:00)", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Устройство А");
+    const familyId = "fam-p1-01";
+    const familyKey = generateFamilyKey();
+    await a.secrets.set(SECRET_FAMILY_KEY, familyKey);
+
+    // Локально: E (10:00) — прямая запись мимо outbox (создано раньше).
+    applyDevice(a);
+    await putOne(a.db, STORE.transactions, rawTx({ id: "tx-e", updatedAt: "2026-06-01T10:00:00.000Z", deviceId: a.deviceId, amountMinor: 1000, description: "E 10:00" }));
+
+    // Снапшот на «Диске» (после компактации устройства dev-other): E (12:00).
+    const snapRel = snapshotPath(1);
+    const snapshot = {
+      v: 1,
+      kind: "snapshot",
+      snapshotN: 1,
+      createdAt: "2026-06-01T12:05:00.000Z",
+      covered: { "dev-other": 5 },
+      entities: { transactions: [rawTx({ id: "tx-e", updatedAt: "2026-06-01T12:00:00.000Z", deviceId: "dev-other", amountMinor: 3000, description: "E 12:00" })] },
+    };
+    const snapEnvelope = await encryptForFamily(familyKey, JSON.stringify(snapshot), syncAad(familyId, snapRel));
+    await disk.transport.request("PUT", `Kaznachei/${familyId}/${snapRel}`, utf8Bytes(JSON.stringify(snapEnvelope)));
+
+    // Нескомпактированный батч dev-other: E (11:00) — СТАРЕЕ снапшота.
+    const batchRel = batchPath("dev-other", 6);
+    const batch = {
+      v: 1,
+      kind: "batch",
+      batchId: "6",
+      deviceId: "dev-other",
+      createdAt: "2026-06-01T11:01:00.000Z",
+      changes: [{ store: "transactions", entity: rawTx({ id: "tx-e", updatedAt: "2026-06-01T11:00:00.000Z", deviceId: "dev-other", amountMinor: 2000, description: "E 11:00" }) }],
+    };
+    const batchEnvelope = await encryptForFamily(familyKey, JSON.stringify(batch), syncAad(familyId, batchRel));
+    await disk.transport.request("PUT", `Kaznachei/${familyId}/${batchRel}`, utf8Bytes(JSON.stringify(batchEnvelope)));
+
+    // Один цикл: push (outbox пуст) → pull снапшота → pull батча.
+    const res = await runSync(runDeps(a, disk, familyId));
+    expect(res.status).toBe("ok");
+    expect(res.pulled).toBeGreaterThanOrEqual(1);
+
+    // В БД осталась свежая запись ИЗ СНАПШОТА (12:00). Раньше localMap после
+    // снапшота не обновлялся, и батч (11:00) «выигрывал» у устаревшей
+    // локальной копии (10:00) — в БД оказывалась запись 11:00.
+    applyDevice(a);
+    const tx = (await getAll<Transaction>(a.db, STORE.transactions)).find((t) => t.id === "tx-e");
+    expect(tx).toBeDefined();
+    expect(tx!.amountMinor).toBe(3000);
+    expect(tx!.updatedAt).toBe("2026-06-01T12:00:00.000Z");
+  }, 30000);
+
+  it("P1-02: ошибка первого runSync при joinFamily — ошибка наружу, семейные family_settings не перезаписываются", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Первый");
+    const familyId = await setupFamily(disk, [a]);
+    await sync(a, disk, familyId); // данные семьи (в т.ч. family_settings RUB) на облаке
+
+    // Устройство B: уникальные локальные family_settings (USD) до подключения.
+    const b = await makeDevice(disk, "Второй");
+    const fsB = await getOne<FamilySettings>(b.db, STORE.familySettings, "family_settings");
+    await putOne(b.db, STORE.familySettings, { ...fsB, baseCurrency: "USD", updatedAt: "2026-06-01T00:00:00.000Z" });
+
+    // Транспорт ломает ТОЛЬКО PROPFIND каталога семьи (первый runSync падает
+    // на pull), пропуская probeTransport/ensureDirs/подсчёт устройств.
+    const dir = `Kaznachei/${familyId}`;
+    const flaky: SyncTransport = {
+      request: async (method, path, body) => {
+        if (method === "PROPFIND" && (path === `${dir}/` || path === `${dir}`)) {
+          return { status: 500, dateMs: Date.now() };
+        }
+        return disk.transport.request(method, path, body);
+      },
+    };
+
+    const familyKey = await a.secrets.get("sync:family_key");
+    const code = buildConnectionCode({ v: 1, familyId, familyKey: familyKey!, webdavLogin: "ivanov", webdavPassword: "app-password", label: "Наша семья" });
+    await expect(
+      joinFamily(
+        { db: b.db, transport: flaky, secrets: b.secrets, identity: { deviceId: b.deviceId, memberId: b.memberId }, webdavLogin: "ivanov", webdavPassword: "app-password", label: "Наша семья" },
+        code,
+      ),
+    ).rejects.toThrow(/Первичная загрузка семьи не удалась/);
+
+    // Ничего не поставлено в outbox — локальные данные Б не уедут в семью.
+    expect(await outboxEntries(b.db)).toHaveLength(0);
+    // Локальные family_settings Б не перезаписаны.
+    const fsAfter = await getOne<FamilySettings>(b.db, STORE.familySettings, "family_settings");
+    expect(fsAfter?.baseCurrency).toBe("USD");
+    // Семейные данные на облаке не тронуты: А видит свою базовую валюту.
+    applyDevice(a);
+    await sync(a, disk, familyId);
+    const fsA = await getOne<FamilySettings>(a.db, STORE.familySettings, "family_settings");
+    expect(fsA?.baseCurrency).toBe("RUB");
+  }, 30000);
+
+  it("P1-02b: успешный joinFamily — скачанные сущности не перевыгружаются, уникальные локальные догружаются", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Первый");
+    applyDevice(a);
+    const catA = await saveCategory({ name: "Семейная категория", type: "expense", icon: "F", color: "#1976D2" });
+    const accA = await saveAccount({ name: "Семейный счёт", type: "cash", currency: "RUB" });
+    const txA = await saveTransaction({ type: "expense", amountMinor: 5000, currency: "RUB", accountId: accA.id, categoryId: catA.id, date: "2026-06-01", description: "семейная операция" });
+    const familyId = await setupFamily(disk, [a]);
+    await sync(a, disk, familyId); // данные семьи на облаке
+
+    // Устройство B до подключения: уникальные локальные счёт/категория/операция.
+    const b = await makeDevice(disk, "Второй");
+    applyDevice(b);
+    const catB = await saveCategory({ name: "Локальная категория Б", type: "expense", icon: "B", color: "#F9A825" });
+    const accB = await saveAccount({ name: "Уникальный счёт Б", type: "cash", currency: "RUB" });
+    const txB = await saveTransaction({ type: "expense", amountMinor: 777, currency: "RUB", accountId: accB.id, categoryId: catB.id, date: "2026-06-02", description: "локальная операция Б" });
+    // Запоминаем, что существовало ДО pull (для проверки «не перевыгружаются»).
+    const prePullIds = new Set<string>([accB.id, catB.id, txB.id]);
+
+    const familyKey = await a.secrets.get("sync:family_key");
+    const code = buildConnectionCode({ v: 1, familyId, familyKey: familyKey!, webdavLogin: "ivanov", webdavPassword: "app-password", label: "Наша семья" });
+    await joinFamily(
+      { db: b.db, transport: disk.transport, secrets: b.secrets, identity: { deviceId: b.deviceId, memberId: b.memberId }, webdavLogin: "ivanov", webdavPassword: "app-password", label: "Наша семья" },
+      code,
+    );
+
+    // B получил семейные данные (первый pull).
+    const bAccs = await getAll<Account>(b.db, STORE.accounts);
+    expect(bAccs.some((x) => x.id === accA.id)).toBe(true);
+
+    // Первичный батч Б на «Диске»: только записи, существовавшие локально
+    // до pull. Скачанные из облака (accA/txA/catA) повторно НЕ выгружаются —
+    // раньше enqueueAllForSync ставил в outbox ВСЮ семью.
+    const prefix = `Kaznachei/${familyId}/batches/${encodeURIComponent(b.deviceId)}/`;
+    const pushedIds = new Set<string>();
+    for (const key of disk.files.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      const rel = key.slice(`Kaznachei/${familyId}/`.length);
+      const file = disk.files.get(key)!;
+      const text = await decryptFromFamily(familyKey!, JSON.parse(new TextDecoder().decode(file)), syncAad(familyId, rel));
+      for (const c of parseBatchFile(rel, text).changes) pushedIds.add(c.entity.id);
+    }
+    expect(pushedIds.size).toBeGreaterThan(0);
+    for (const id of prePullIds) expect(pushedIds.has(id)).toBe(true);
+    expect(pushedIds.has(accA.id)).toBe(false);
+    expect(pushedIds.has(txA.id)).toBe(false);
+    expect(pushedIds.has(catA.id)).toBe(false);
+
+    // Уникальные данные Б догрузились в семью.
+    applyDevice(a);
+    await sync(a, disk, familyId);
+    const aAccs = await getAll<Account>(a.db, STORE.accounts);
+    expect(aAccs.some((x) => x.id === accB.id)).toBe(true);
+  }, 30000);
 });

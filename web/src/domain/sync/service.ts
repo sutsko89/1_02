@@ -432,8 +432,21 @@ export async function joinFamily(deps: ConnectDeps, code: string): Promise<void>
   };
   await saveSyncConfig(deps.db, config, {}, 0);
   // Сначала PULL (семья адаптирует локальные данные), затем первичный PUSH.
-  await runSync({ ...deps, config });
-  await enqueueAllForSync(deps.db);
+  // v2.1.2 (P1 ревью v2.1.1): статус первого runSync ОБЯЗАТЕЛЬНО проверяется,
+  // а снимок локальных записей берётся ДО pull. Раньше ошибка первого pull
+  // игнорировалась: enqueueAllForSync ставил в outbox ВСЕ локальные данные
+  // (включая family_settings ЭТОГО устройства), и второй sync отправлял их в
+  // семью — семейные family_settings и чужие правки молча перезаписывались.
+  const prePull = await localEntitySnapshot(deps.db);
+  const first = await runSync({ ...deps, config });
+  if (first.status !== "ok") {
+    throw new Error(
+      `Первичная загрузка семьи не удалась${first.error ? `: ${first.error}` : ""}. Данные семьи не изменены — проверьте сеть и повторите подключение.`,
+    );
+  }
+  // В outbox — только уникальные локальные записи (существовали до подключения
+  // и не были перезаписаны pull); скачанные из облака повторно не выгружаются.
+  await enqueueAllForSync(deps.db, prePull);
   await runSync({ ...deps, config });
 }
 
@@ -539,8 +552,18 @@ export async function disconnectSync(db: IDBDatabase, secrets: SecretStore): Pro
   } as LocalDeviceSettings);
 }
 
-/** Все сущности синхронизируемых store — в outbox (первичный дамп / bootstrap). */
-export async function enqueueAllForSync(db: IDBDatabase): Promise<number> {
+/**
+ * Все сущности синхронизируемых store — в outbox (первичный дамп / bootstrap).
+ *
+ * v2.1.2 (P1 ревью v2.1.1): опциональный prePull — снимок Map<"store:id", updatedAt>,
+ * собранный в joinFamily ДО первого pull. В режиме prePull в outbox ставятся
+ * ТОЛЬКО записи, существовавшие локально до подключения и не перезаписанные
+ * pull (updatedAt не изменился — в том числе не затянутые tombstone'ом):
+ * уникальные локальные данные второго устройства догружаются в семью, а
+ * скачанные из облака сущности повторно не выгружаются (раньше
+ * enqueueAllForSync после первого runSync ставил в outbox ВСЮ семью).
+ */
+export async function enqueueAllForSync(db: IDBDatabase, prePull?: ReadonlyMap<string, string>): Promise<number> {
   let count = 0;
   const now = new Date().toISOString();
   const existing = new Set((await outboxEntries(db)).map((e) => `${e.entityType}:${e.entityId}`));
@@ -552,6 +575,13 @@ export async function enqueueAllForSync(db: IDBDatabase): Promise<number> {
       const src = (item as { source?: unknown }).source;
       if (store === STORE.exchangeRates && src !== "manual") continue;
       const key = `${store}:${item.id}`;
+      if (prePull) {
+        // Режим joinFamily: только записи, существовавшие ДО pull и НЕ
+        // перезаписанные им (pull меняет updatedAt и при записи, и при
+        // удалении tombstone'ом — такие записи повторно не выгружаем).
+        const before = prePull.get(key);
+        if (before === undefined || (item.updatedAt ?? "") !== before) continue;
+      }
       if (existing.has(key)) continue;
       outbox.put({ entityType: store, entityId: item.id, updatedAt: item.updatedAt ?? now });
       count += 1;
@@ -563,6 +593,19 @@ export async function enqueueAllForSync(db: IDBDatabase): Promise<number> {
     });
   }
   return count;
+}
+
+/**
+ * Снимок локальных сущностей ДО первого pull в joinFamily: Map<"store:id", updatedAt>
+ * для enqueueAllForSync (режим prePull, v2.1.2 — см. комментарий там).
+ */
+async function localEntitySnapshot(db: IDBDatabase): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (const store of SYNCED_STORES) {
+    const items = await getAll<SyncableEntity>(db, store);
+    for (const item of items) out.set(`${store}:${item.id}`, item.updatedAt ?? "");
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -738,7 +781,15 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
         if (!SYNCED_STORES.includes(store as SyncedStore)) continue;
         const localMap = localByStore.get(store as StoreName)!;
         const { toWrite } = mergeRemoteChanges(localMap, entities as SyncableEntity[]);
-        for (const e of toWrite) addWinner(store, e);
+        for (const e of toWrite) {
+          addWinner(store, e);
+          // v2.1.2 (P1 ревью v2.1.1): как и в батчах (A1) — локальный контекст
+          // обновляет ТОЛЬКО выигравшая запись. Раньше снапшот не обновлял
+          // localMap, и следующий нескомпактированный батч (например, 11:00)
+          // «выигрывал» у устаревшей локальной копии (10:00) из контекста,
+          // затирая свежую запись из снапшота (12:00) уже в самой БД.
+          localMap.set(e.id, e);
+        }
       }
       Object.assign(covered, snapshot.covered);
       snapshotN = maxSnapshotN;

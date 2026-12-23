@@ -109,7 +109,9 @@ describe("spentForBudget (T1.5.3)", () => {
   });
 
   it("нет курса — операция пропускается (skipped), без смешения валют", () => {
-    const txs = [tx({ id: "a", amountMinor: 90000, baseCurrencyCode: "KZT" })];
+    // v2.1.2 (P1): операция в валюте БЮДЖЕТА больше не попадает в skipped
+    // (даже с устаревшим baseCurrencyCode) — здесь KZT ≠ RUB и курса нет.
+    const txs = [tx({ id: "a", amountMinor: 90000, currency: "KZT", baseCurrencyCode: "KZT" })];
     const res = spentForBudget(txs, { categoryId: "cat-1", currency: "RUB" }, []);
     expect(res.spent).toBe(0);
     expect(res.skipped).toBe(1);
@@ -141,7 +143,9 @@ describe("spentForBudget: фильтр по категории (v1.5.1 P0)", () 
   });
 
   it("__total__: комиссия перевода без курса учитывается в skipped (v1.5.1)", () => {
-    const txs = [tx({ id: "a", type: "transfer", amountMinor: 100000, feeMinor: 500, baseCurrencyCode: "KZT" })];
+    // v2.1.2 (P1): комиссия в валюте бюджета учитывается напрямую (см.
+    // P1-05) — для skipped берём перевод в чужой валюте без курса.
+    const txs = [tx({ id: "a", type: "transfer", amountMinor: 100000, feeMinor: 500, currency: "KZT", baseCurrencyCode: "KZT" })];
     const res = spentForBudget(txs, { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: "RUB" }, []);
     expect(res.spent).toBe(0);
     expect(res.skipped).toBe(1);
@@ -190,5 +194,46 @@ describe("isPeriodLocked (T1.5.2)", () => {
     expect(isPeriodLocked("2026-10", "2026-11")).toBe(true);
     expect(isPeriodLocked("2026-11", "2026-11")).toBe(false);
     expect(isPeriodLocked("2026-12", "2026-11")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v2.1.2 (P1-05): смена базовой валюты — операции/комиссии в валюте бюджета
+// не искажаются и не уходят в skipped
+// ---------------------------------------------------------------------------
+
+describe("v2.1.2 (P1-05) — spentForBudget после смены базовой валюты", () => {
+  it("операция уже в валюте бюджета (устаревший baseCurrencyCode) — без искажения", () => {
+    // База была USD, затем сменилась на RUB; бюджет в RUB. Операция 10 000 RUB
+    // с устаревшим снимком курса. Раньше: 1000000 × 0.011 × 90 = 990 000 (искажение).
+    const txs = [tx({ id: "a", amountMinor: 1000000, currency: "RUB", baseCurrencyCode: "USD", exchangeRateToBase: 0.011 })];
+    const rates = [{ fromCurrency: "USD", toCurrency: "RUB", rate: 90, source: "manual" as const }];
+    const res = spentForBudget(txs, { categoryId: "cat-1", currency: "RUB" }, rates);
+    expect(res.spent).toBe(1000000);
+    expect(res.skipped).toBe(0);
+  });
+
+  it("операция в валюте бюджета без курса base→budget — не skipped", () => {
+    const txs = [tx({ id: "a", amountMinor: 500000, currency: "RUB", baseCurrencyCode: "USD", exchangeRateToBase: 0.011 })];
+    const res = spentForBudget(txs, { categoryId: "cat-1", currency: "RUB" }, []);
+    expect(res.spent).toBe(500000);
+    expect(res.skipped).toBe(0);
+  });
+
+  it("__total__: комиссия перевода в валюте бюджета — напрямую, без старого курса", () => {
+    // Раньше: 30000 × 0.011 × 90 = 29 700 вместо 30 000 (300 ₽ комиссии).
+    const txs = [tx({ id: "f", type: "transfer", amountMinor: 100000, feeMinor: 30000, currency: "RUB", baseCurrencyCode: "USD", exchangeRateToBase: 0.011 })];
+    const rates = [{ fromCurrency: "USD", toCurrency: "RUB", rate: 90, source: "manual" as const }];
+    const res = spentForBudget(txs, { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: "RUB" }, rates);
+    expect(res.spent).toBe(30000);
+    expect(res.skipped).toBe(0);
+  });
+
+  it("комиссия в чужой валюте по-прежнему конвертируется по курсу (ветка сохранена)", () => {
+    const txs = [tx({ id: "f", type: "transfer", amountMinor: 1000, feeMinor: 100, currency: "USD", baseCurrencyCode: "USD", exchangeRateToBase: 1 })];
+    const rates = [{ fromCurrency: "USD", toCurrency: "RUB", rate: 90, source: "manual" as const }];
+    const res = spentForBudget(txs, { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: "RUB" }, rates);
+    expect(res.spent).toBe(9000);
+    expect(res.skipped).toBe(0);
   });
 });

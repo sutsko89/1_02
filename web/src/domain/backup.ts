@@ -19,8 +19,8 @@
  *  - автобэкап можно передать уже собранным (UI сохраняет файл до записи).
  */
 import { z } from "zod";
-import { STORE, StoreName, getAll, notifyDataChanged, putMany, putManyWithOutbox } from "@/db/db";
-import { FamilySettings } from "@/db/schema";
+import { STORE, StoreName, getAll, notifyDataChanged, putMany, putManyWithOutbox, putOne } from "@/db/db";
+import { FamilySettings, LocalDeviceSettings } from "@/db/schema";
 import { APP_VERSION } from "./updates";
 // v2.1.0 (A7): LWW-правило переиспользуется из sync/merge — tombstone-aware
 // (эффективное время tombstone = max(updatedAt, deletedAt), старая запись
@@ -331,15 +331,36 @@ export async function restoreBackup(
     // Заменить всё (v1.5.1: ОДНА readwrite-транзакция на очистку и запись —
     // сбой посреди восстановления больше не оставляет БД наполовину
     // очищенной; раньше каждый store чистился/писался своей транзакцией).
-    // local_device_settings не трогается; sync_outbox чистится — данные
-    // заменены целиком.
-    const storesInTx: StoreName[] = [...allStores, STORE.syncOutbox];
+    //
+    // v2.1.2 (P1 ревью v2.1.1) — ПОЛИТИКА при активной синхронизации:
+    // «Заменить всё» восстанавливает ЛОКАЛЬНЫЙ набор данных, не связанный
+    // с семейным облаком, поэтому синхронизация ЯВНО отключается (как
+    // disconnectSync: sync = undefined, syncSecrets = undefined), а
+    // sync_outbox очищается. Восстановленные данные НЕ ставятся в outbox —
+    // иначе первый же sync молча перезаписал бы семейные данные бэкапом
+    // (в том числе семейные family_settings со старыми acked/snapshotN).
+    // UI предупреждает об отключении синка до запуска (settings.tsx).
+    // local_device_settings в остальном сохраняется: deviceId, ПИН, тема.
+    // family_settings при отсутствии в бэкапе пишется дефолт с identity —
+    // loadFamilySettings() после replace не падает; localSettings пишется
+    // в той же транзакции — loadLocalSettings() не падает.
+    // v2.1.2 (P1): чтение localSettings толерантно к «сырой» БД без
+    // ensureMigrated (restoreBackup может вызываться в тестах и до
+    // инициализации) — нет записи → синхронизация считается выключенной.
+    const locals = await getAll<LocalDeviceSettings>(db, STORE.localSettings);
+    const local = locals[0];
+    const syncWasEnabled = local?.sync?.enabled === true;
+    const storesInTx: StoreName[] = [...allStores, STORE.syncOutbox, STORE.localSettings];
     const fsItems = (data[STORE.familySettings] ?? []) as FamilySettings[];
     let written = 0;
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(storesInTx, "readwrite");
       const os = (store: StoreName) => tx.objectStore(store);
-      for (const store of storesInTx) os(store).clear();
+      for (const store of storesInTx) {
+        // local_device_settings НЕ очищается (identity, ПИН, тема) —
+        // очищаются только данные и outbox.
+        if (store !== STORE.localSettings) os(store).clear();
+      }
       for (const store of allStores) {
         const items = (data[store] ?? []) as Record<string, unknown>[];
         for (const item of items) os(store).put(item);
@@ -362,10 +383,48 @@ export async function restoreBackup(
         } satisfies FamilySettings);
         written += 1;
       }
+      // v2.1.2 (P1): replace при активной синхронизации отключает её
+      // (политика выше). Если sync уже выключен/отсутствует —
+      // localSettings не трогаем.
+      if (syncWasEnabled) {
+        const localReq = os(STORE.localSettings).get(local.deviceId);
+        localReq.onsuccess = () => {
+          const cur = localReq.result as LocalDeviceSettings | undefined;
+          if (!cur) return;
+          os(STORE.localSettings).put({
+            ...cur,
+            sync: undefined,
+            syncSecrets: undefined,
+          } as LocalDeviceSettings);
+        };
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
     });
+    // v2.1.2 (P1): после replace гарантируем запись ТЕКУЩЕГО устройства в
+    // STORE.devices — бэкап мог быть сделан на другом устройстве, и без
+    // записи устройство исчезало со вкладки «Устройства». Запись идёт мимо
+    // outbox (sync уже отключён — ничего не выгружаем); метка/участник
+    // обновятся UI при повторном подключении к семье.
+    if (identity?.deviceId) {
+      const devices = await getAll<{ id?: string }>(db, STORE.devices);
+      if (!devices.some((d) => d.id === identity.deviceId)) {
+        const nowIso = new Date().toISOString();
+        await putOne(db, STORE.devices, {
+          id: identity.deviceId,
+          memberId: identity.authorId ?? "",
+          label: "Устройство",
+          // platform без navigator: в домене мост недоступен — платформу
+          // уточнит saveDevice при повторном подключении (sync.tsx).
+          platform: "web",
+          lastSeenAt: nowIso,
+          isRevoked: false,
+          updatedAt: nowIso,
+          deletedAt: null,
+        });
+      }
+    }
     // v2.1.0 (A7): replace пишет store напрямую мимо putMany/putWithOutbox —
     // без события вкладки и кэш снимка транзакций оставались на старых данных.
     notifyDataChanged();

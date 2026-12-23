@@ -13,7 +13,7 @@ import { TransactionDialog } from "@/components/dialogs";
 import { useBackClose } from "@/domain/back-close";
 import { EnrichedTx, Account } from "@/types-ui";
 import { fmtMoney } from "@/domain/preferences";
-import { monthLabel } from "@/domain/format";
+import { monthLabel, localTodayIso } from "@/domain/format";
 import { buildMonthGrid, dayFacts, type CalendarDayCell } from "@/domain/calendar";
 import { toRateLike } from "@/domain/rates";
 import { listAccounts, listAllTransactionIds, listExchangeRates, listRecurringRules, listTransactions } from "@/db/repo";
@@ -32,7 +32,11 @@ function monthKeyShift(monthKey: string, delta: number): string {
 }
 
 export function CalendarTab({ active = true }: { active?: boolean }): ReactNode {
-  const [monthKey, setMonthKey] = useState(new Date().toISOString().slice(0, 7));
+  // v2.1.2 (P1 ревью v2.1.1): стартовый месяц — по ЛОКАЛЬНОЙ дате устройства.
+  // toISOString() даёт UTC: во Владивостоке (UTC+10) при системном времени
+  // 2026-02-28T14:30Z (= 2026-03-01 00:30 local) календарь открывался на
+  // «2026-02» вместо «2026-03» (тот же класс бага, что в v1.5.1 P1).
+  const [monthKey, setMonthKey] = useState(() => localTodayIso().slice(0, 7));
   const [loading, setLoading] = useState(true);
   const [txs, setTxs] = useState<EnrichedTx[]>([]);
   const [rules, setRules] = useState<RecurringRule[]>([]);
