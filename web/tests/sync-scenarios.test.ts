@@ -23,6 +23,7 @@ import {
   applyDueRecurring,
   collectDueRecurring,
   deleteTransaction,
+  invalidateTxSnapshot,
   listDevices,
   listTransactions,
   revokeDevice,
@@ -348,6 +349,55 @@ describe("T2.7 сценарии синхронизации", () => {
     expect(bTx).toBeDefined();
     expect(bTx!.amountMinor).toBe(20000);
     expect(aTx!.updatedAt).toBe(bTx!.updatedAt);
+  }, 30000);
+
+  it("2a. A1-регресс: батч-1 (10:00) проиграл локальным 12:00 — батч-2 (11:00) НЕ затирает 12:00", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Муж");
+    const b = await makeDevice(disk, "Жена");
+    const familyId = await setupFamily(disk, [a, b]);
+
+    // 09:00 — муж создаёт операцию, устройства сходятся.
+    applyDevice(a);
+    const acc = await firstAccount(a);
+    const tx = await saveTransaction({ type: "expense", amountMinor: 1000, currency: "RUB", accountId: acc.id, date: "2026-06-01", description: "кофе" });
+    await sync(a, disk, familyId);
+    await sync(b, disk, familyId);
+
+    // Жена правит дважды, оба батча копятся на Диске, пока муж офлайн.
+    await sleep2();
+    applyDevice(b);
+    await saveTransaction({ type: "expense", amountMinor: 2000, currency: "RUB", accountId: acc.id, date: "2026-06-01", description: "кофе 10:00" }, tx.id);
+    await sync(b, disk, familyId); // батч-1 = 10:00
+    await sleep2();
+    await saveTransaction({ type: "expense", amountMinor: 3000, currency: "RUB", accountId: acc.id, date: "2026-06-01", description: "кофе 11:00" }, tx.id);
+    await sync(b, disk, familyId); // батч-2 = 11:00
+
+    // Муж офлайн правит ту же операцию — самая свежая версия (12:00).
+    await sleep2();
+    applyDevice(a);
+    await saveTransaction({ type: "expense", amountMinor: 4000, currency: "RUB", accountId: acc.id, date: "2026-06-01", description: "кофе 12:00" }, tx.id);
+
+    // Один цикл: push своей правки + pull ОБОИХ батчей жены.
+    const res = await sync(a, disk, familyId);
+    expect(res.pulled).toBeGreaterThanOrEqual(2);
+
+    applyDevice(a);
+    invalidateTxSnapshot(); // кэш снимка глобальный — после смены БД устройства сбрасываем
+    const aTx = (await listTransactions({})).find((t) => t.id === tx.id);
+    expect(aTx).toBeDefined();
+    // A1-регресс: раньше батч-1 (10:00), проиграв локальным 12:00, всё равно
+    // подменял локальный контекст в merge-карте, и батч-2 (11:00) ложным
+    // образом «выигрывал» у подставленной 10:00 — свежая правка 12:00
+    // затиралась версией 11:00.
+    expect(aTx!.amountMinor).toBe(4000);
+    expect(aTx!.description).toBe("кофе 12:00");
+
+    // Версия жены не изменилась (правка мужа ещё не оттянулась к ней).
+    applyDevice(b);
+    invalidateTxSnapshot();
+    const bTx = (await listTransactions({})).find((t) => t.id === tx.id);
+    expect(bTx!.amountMinor).toBe(3000);
   }, 30000);
 
   it("3. Регулярный платёж: правило синхронизировано, аренда применена дважды офлайн — осталась одна", async () => {

@@ -800,9 +800,15 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       for (const c of changes) {
         const localMap = localByStore.get(c.store as StoreName)!;
         const { toWrite } = mergeRemoteChanges(localMap, [c.entity as SyncableEntity]);
-        for (const e of toWrite) addWinner(c.store, e);
-        // Свежая запись становится локальным контекстом для последующих батчей.
-        localMap.set((c.entity as SyncableEntity).id, c.entity as SyncableEntity);
+        for (const e of toWrite) {
+          addWinner(c.store, e);
+          // v2.1.0 (A1): локальный контекст обновляет ТОЛЬКО выигравшая запись.
+          // Раньше remote-сущность попадала в localMap даже когда проигрывала
+          // (toWrite пуст): батч-1 (10:00) затирал свежую локальную правку
+          // (12:00) в контексте, и батч-2 (11:00) ложным образом «выигрывал»
+          // у подставленной 10:00 — в БД затиралась правка 12:00.
+          localMap.set(e.id, e);
+        }
       }
       acked[info.deviceId] = Math.max(acked[info.deviceId] ?? 0, info.seq);
       pulled += changes.length;
