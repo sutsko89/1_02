@@ -73,10 +73,16 @@ export function GoalsSection({ active = true }: { active?: boolean }): ReactNode
         confirmLabel: "Удалить",
       })
     ) {
-      await deleteGoal(goal.id);
-      haptic();
-      await load();
-      toast("Цель удалена", "success");
+      // v2.1.2 (P2): async-мутации БД в try/catch — сбой показывает toast,
+      // а не молча прерывает обработчик.
+      try {
+        await deleteGoal(goal.id);
+        haptic();
+        await load();
+        toast("Цель удалена", "success");
+      } catch (e) {
+        toast(e instanceof Error ? e.message : "Не удалось удалить цель", "error");
+      }
     }
   }
 
@@ -110,6 +116,9 @@ export function GoalsSection({ active = true }: { active?: boolean }): ReactNode
         goals.map((g) => {
           const acc = accounts.find((a) => a.id === g.linkedAccountId);
           const balanceInGoal = acc ? goalBalanceInGoalCurrency(balances.get(acc.id) ?? 0, acc.currency, g, rates.map(toRateLike)) : null;
+          // v2.1.2 (P2): нет курса счёт → цель — явное предупреждение вместо
+          // молчаливых 0% (баланс в валюте цели не считается).
+          const rateMissing = acc !== undefined && acc.currency !== g.currency && balanceInGoal === null;
           const current = balanceInGoal ?? 0;
           const percent = goalPercent(current, g);
           const plan = goalMonthlyPlan(g, current, localTodayIso());
@@ -143,20 +152,30 @@ export function GoalsSection({ active = true }: { active?: boolean }): ReactNode
                   style={{ width: `${Math.min(100, Math.max(3, percent))}%` }}
                 />
               </div>
-              {plan && percent < 100 && (
+              {rateMissing && (
+                <p className="mt-1.5 text-xs font-medium text-amber-600">
+                  Нет курса {acc?.currency} → {g.currency} — задайте его в Настройках → Валюты
+                </p>
+              )}
+              {plan && percent < 100 && !rateMissing && (
                 <p className="mt-1.5 text-xs text-muted">
                   Откладывать ≈ <span className="font-semibold tabular-nums text-main">{fmtMoney(plan.perMonth, g.currency)}</span> в месяц ({plan.monthsLeft} мес.)
                 </p>
               )}
-              {percent >= 100 && !g.isCompleted && (
+              {percent >= 100 && !g.isCompleted && !rateMissing && (
                 <div className="mt-1.5 flex items-center justify-between">
                   <p className="text-xs font-medium text-emerald-600">🎉 Цель достигнута!</p>
                   <button
                     onClick={() => void (async () => {
-                      await saveGoal({ id: g.id, isCompleted: true });
-                      haptic();
-                      await load();
-                      toast("Цель закрыта", "success");
+                      // v2.1.2 (P2): async-мутация в try/catch с toast-ошибкой.
+                      try {
+                        await saveGoal({ id: g.id, isCompleted: true });
+                        haptic();
+                        await load();
+                        toast("Цель закрыта", "success");
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "Не удалось закрыть цель", "error");
+                      }
                     })()}
                     className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white active:bg-emerald-700"
                   >
