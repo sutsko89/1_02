@@ -1,6 +1,6 @@
 // Service Worker для PWA "Казначей".
 // Стратегия: cache-first для статики, network-first для навигационных запросов.
-const CACHE_NAME = "kaznachei-v2-1-0";
+const CACHE_NAME = "kaznachei-v2-1-1";
 const STATIC_ASSETS = ["/", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
