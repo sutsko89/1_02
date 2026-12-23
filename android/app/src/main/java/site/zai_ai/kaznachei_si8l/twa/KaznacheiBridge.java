@@ -798,7 +798,8 @@ public class KaznacheiBridge {
         byte[] b = (actual == null ? "" : actual).getBytes(StandardCharsets.US_ASCII);
         return MessageDigest.isEqual(a, b);
     }
-}    // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
     // v2.0.0 (T4.1): JS-мост — биометрия, FLAG_SECURE, lockGuard
     // ------------------------------------------------------------------
 
