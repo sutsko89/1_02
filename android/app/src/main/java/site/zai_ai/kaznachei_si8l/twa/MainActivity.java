@@ -62,6 +62,9 @@ public class MainActivity extends androidx.fragment.app.FragmentActivity {
     static final int REQUEST_FILE_CHOOSER = 1001;
     static final int REQUEST_CAMERA = 2002;
 
+    /** T4.3: type deep link kaznachei://add?type=... (из уведомления/виджета/шортката). */
+    public static final String EXTRA_DEEP_LINK_TYPE = "kaznacheiDeepLinkType";
+
     private WebView webView;
     private KaznacheiBridge bridge;
     private android.webkit.ValueCallback<Uri[]> pendingFileChooser;
@@ -139,6 +142,52 @@ public class MainActivity extends androidx.fragment.app.FragmentActivity {
         }
 
         webView.loadUrl(START_URL);
+
+        // T4.3: deep link kaznachei://add?type=... (холодный старт из шортката/виджета).
+        handleDeepLink(getIntent());
+    }
+
+    /** T4.3: тёплый старт — deep link из виджета/шортката/уведомления. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleDeepLink(intent);
+    }
+
+    /**
+     * Deep links: только kaznachei://add с type ИЗ БЕЛОГО СПИСКА
+     * (expense|income|transfer) — DeepLinkUtil. Разбитый type молча
+     * игнорируется. Ссылка кладётся в pending моста (web потребляет после
+     * разблокировки ПИНа) и сразу доставляется событием в WebView.
+     */
+    private void handleDeepLink(Intent intent) {
+        if (intent == null || bridge == null) return;
+        String type = null;
+        Uri data = intent.getData();
+        if (data != null) {
+            if (!"kaznachei".equals(data.getScheme())) return;
+            if (!"add".equals(data.getHost())) return;
+            type = DeepLinkUtil.normalize(data.getQueryParameter("type"));
+        } else {
+            String extra = intent.getStringExtra(EXTRA_DEEP_LINK_TYPE);
+            type = DeepLinkUtil.normalize(extra);
+        }
+        if (type == null) return; // белый список type (T4.3.5)
+        bridge.offerPendingDeepLink(type);
+        deliverDeepLinkToWeb(type);
+    }
+
+    /** Доставка deep link в web-приложение событием kaznachei-deeplink. */
+    private void deliverDeepLinkToWeb(String type) {
+        // type уже нормализован белым списком — инъекция в JS невозможна.
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('kaznachei-deeplink',{detail:{type:'" + type + "'}}));",
+                        null);
+            }
+        });
     }
 
     private boolean isNightMode() {

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- T4.3.4 (v2.0.0): App Shortcuts — быстрый ввод. type из белого списка
+     DeepLinkUtil (expense|income|transfer). -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="add_expense"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_expense"
+        android:shortcutLongLabel="@string/shortcut_expense">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="site.zai_ai.kaznachei_si8l.twa"
+            android:targetClass="site.zai_ai.kaznachei_si8l.twa.MainActivity"
+            android:data="kaznachei://add?type=expense" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="add_income"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_income"
+        android:shortcutLongLabel="@string/shortcut_income">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="site.zai_ai.kaznachei_si8l.twa"
+            android:targetClass="site.zai_ai.kaznachei_si8l.twa.MainActivity"
+            android:data="kaznachei://add?type=income" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="add_transfer"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_transfer"
+        android:shortcutLongLabel="@string/shortcut_transfer">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="site.zai_ai.kaznachei_si8l.twa"
+            android:targetClass="site.zai_ai.kaznachei_si8l.twa.MainActivity"
+            android:data="kaznachei://add?type=transfer" />
+    </shortcut>
+</shortcuts>

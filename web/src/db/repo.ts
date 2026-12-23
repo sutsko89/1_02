@@ -46,6 +46,10 @@ import { localTodayIso } from "@/domain/format";
 import { pickRate, toRateLike, refreshAutoRatesFromCbr, RateFetchResult } from "@/domain/rates";
 import { debtActionFor, debtRemaining, debtTxType, isDebtClosed } from "@/domain/debts";
 import { matchesSearch } from "@/domain/search";
+// v2.0.0 (T4.2/T4.3): после мутаций операции/бюджета — пороги 80%/100%,
+// ReminderState, WidgetState (строго локально; циклический импорт безопасен —
+// вызовы только внутри функций).
+import { notifyAfterDataChange } from "@/domain/notifications";
 
 export interface RepoContext {
   deviceId: string;
@@ -439,6 +443,7 @@ export async function saveTransaction(input: TxInput, existingId?: string): Prom
   } as Transaction) as Transaction;
   const savedTx = stamp(tx) as unknown as Transaction;
   await putWithOutbox(getDb(), STORE.transactions, savedTx, savedTx.id, savedTx.updatedAt);
+  notifyAfterDataChange(); // T4.2: пороги бюджета / ReminderState / WidgetState
   return savedTx;
 }
 
@@ -476,6 +481,7 @@ export async function saveManyTransactions(items: TxInput[]): Promise<Transactio
   }
   const stamped = txs.map((t) => stamp(t) as unknown as Transaction);
   await putManyWithOutbox(getDb(), STORE.transactions, stamped, (item) => (item as Transaction).updatedAt);
+  notifyAfterDataChange(); // T4.2
   return stamped;
 }
 
@@ -485,6 +491,7 @@ export async function deleteTransaction(id: string): Promise<void> {
   if (!existing) return;
   const tombstoneTx = stamp(existing, true);
   await putWithOutbox(getDb(), STORE.transactions, tombstoneTx, tombstoneTx.id, tombstoneTx.updatedAt);
+  notifyAfterDataChange(); // T4.2: пересчёт порогов после удаления
 }
 
 /** Отмена мягкого удаления (Undo свайпа, T1.6.3). */
@@ -493,6 +500,7 @@ export async function restoreTransaction(id: string): Promise<void> {
   if (!existing) return;
   const restoredTx = stamp({ ...existing }, false);
   await putWithOutbox(getDb(), STORE.transactions, restoredTx, restoredTx.id, restoredTx.updatedAt);
+  notifyAfterDataChange(); // T4.2: пересчёт порогов после Undo
 }
 
 /** Дублирование операции на сегодня (свайп вправо, T1.6.3). */
@@ -851,6 +859,7 @@ export async function upsertBudget(
   } as Budget) as Budget;
   const savedBudget = stamp(budget) as unknown as Budget;
   await putWithOutbox(db, STORE.budgets, savedBudget, savedBudget.id, savedBudget.updatedAt);
+  notifyAfterDataChange(); // T4.2: пересчёт порогов после смены лимита
 }
 
 // ---------------------------------------------------------------------------

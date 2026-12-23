@@ -29,6 +29,8 @@ import { buildBackupJson, parseBackup, restoreBackup, type RestoreMode } from "@
 import { localTodayIso } from "@/domain/format";
 import { getBridge, saveOrDownload } from "@/domain/bridge";
 import { createPinSecret, validatePinFormat } from "@/domain/pin";
+import { pushReminderState, scheduleNotificationsPass } from "@/domain/notifications";
+import type { LocalDeviceSettings } from "@/db/schema";
 import { CATEGORY_COLORS } from "@/domain/category-visuals";
 import {
   balancesForAccounts,
@@ -104,6 +106,8 @@ export function SettingsTab(): ReactNode {
   const [pin1, setPin1] = useState("");
   const [pin2, setPin2] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
+  // v2.0.0 (T4.2): «Уведомления» — двухканальные локальные уведомления.
+  const [reminderCfg, setReminderCfg] = useState<LocalDeviceSettings["reminderConfig"] | null>(null);
   const [manualFrom, setManualFrom] = useState("USD");
   const [manualTo, setManualTo] = useState("RUB");
   const [manualRate, setManualRate] = useState("");
@@ -133,6 +137,7 @@ export function SettingsTab(): ReactNode {
     setHasPin(!!local.pin);
     setBiometricOn(local.biometricEnabled === true);
     setAutoLockSec((local.autoLockSeconds ?? 0) as 0 | 60 | 300);
+    setReminderCfg(local.reminderConfig ?? null);
     const bridge = getBridge();
     if (bridge && typeof bridge.isBiometricAvailable === "function") {
       try {
@@ -415,6 +420,38 @@ export function SettingsTab(): ReactNode {
     if (next) toast("Биометрия включена — при входе достаточно отпечатка", "success");
   }
 
+  // --- v2.0.0 (T4.2): Уведомления (строго локальные тумблеры, по умолчанию ВЫКЛ) ---
+
+  async function updateReminderConfig(
+    patch: Partial<NonNullable<LocalDeviceSettings["reminderConfig"]>>,
+  ): Promise<void> {
+    if (!reminderCfg) return;
+    const next = { ...reminderCfg, ...patch };
+    setReminderCfg(next);
+    await saveLocalSettings({ reminderConfig: next });
+    const bridge = getBridge();
+    const anyOn = next.budgetAlertsEnabled || next.eveningEnabled || next.recurringEnabled;
+    if (anyOn) {
+      // POST_NOTIFICATIONS (API 33+) — запрашивается при включении ПЕРВОГО тумблера.
+      if (bridge && typeof bridge.ensureNotificationsPermission === "function") {
+        try {
+          bridge.ensureNotificationsPermission();
+        } catch {
+          // старая обёртка — уведомления не критичны
+        }
+      }
+      scheduleNotificationsPass(); // T4.2/T4.3: сразу синхронизировать ReminderState/WidgetState
+    } else {
+      // Все тумблеры выключены — нативная сторона отменяет задачи WorkManager.
+      try {
+        await pushReminderState();
+      } catch {
+        // не критично
+      }
+    }
+    toast("Настройки уведомлений сохранены", "success");
+  }
+
   const sectionCls = "rounded-xl bg-surface p-4 shadow-sm";
   const inputCls =
     "w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none";
@@ -597,6 +634,78 @@ export function SettingsTab(): ReactNode {
               />
             </label>
           </>
+        )}
+      </section>
+
+      {/* v2.0.0 (T4.2): Уведомления — локальные, двухканальные (пороги бюджета
+          мгновенно через мост; вечернее/регулярные — нативный WorkManager).
+          Все тумблеры по умолчанию ВЫКЛ; в sync_outbox не кладутся. */}
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">🔔 Уведомления</h2>
+        <p className="mb-3 text-xs text-muted">
+          Действуют только на этом устройстве и не синхронизируются. Пороги бюджета приходят
+          сразу при трате; напоминания — по расписанию через систему Android.
+        </p>
+        {reminderCfg ? (
+          <div className="space-y-3">
+            <label className="flex items-center justify-between text-sm text-main">
+              <span>
+                Пороги бюджета 80% / 100%
+                <span className="block text-xs text-muted">уведомление при приближении к лимиту и перерасходе</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={reminderCfg.budgetAlertsEnabled === true}
+                onChange={(e) => void updateReminderConfig({ budgetAlertsEnabled: e.target.checked })}
+                className="h-5 w-5 accent-emerald-600"
+              />
+            </label>
+            <label className="flex items-center justify-between text-sm text-main">
+              <span>
+                Вечернее напоминание
+                <span className="block text-xs text-muted">«запишите траты за день», если операций не было</span>
+              </span>
+              <span className="flex shrink-0 items-center gap-2">
+                <input
+                  type="time"
+                  value={reminderCfg.eveningTime || "21:00"}
+                  onChange={(e) => void updateReminderConfig({ eveningTime: e.target.value })}
+                  className="rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-sm tabular-nums text-main"
+                />
+                <input
+                  type="checkbox"
+                  checked={reminderCfg.eveningEnabled === true}
+                  onChange={(e) => void updateReminderConfig({ eveningEnabled: e.target.checked })}
+                  className="h-5 w-5 accent-emerald-600"
+                />
+              </span>
+            </label>
+            <label className="flex items-center justify-between text-sm text-main">
+              <span>
+                Регулярные платежи
+                <span className="block text-xs text-muted">напоминание о ближайших автоплатежах (горизонт 30 дней)</span>
+              </span>
+              <span className="flex shrink-0 items-center gap-2">
+                <input
+                  type="time"
+                  value={reminderCfg.recurringTime || "10:00"}
+                  onChange={(e) => void updateReminderConfig({ recurringTime: e.target.value })}
+                  className="rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-sm tabular-nums text-main"
+                />
+                <input
+                  type="checkbox"
+                  checked={reminderCfg.recurringEnabled === true}
+                  onChange={(e) => void updateReminderConfig({ recurringEnabled: e.target.checked })}
+                  className="h-5 w-5 accent-emerald-600"
+                />
+              </span>
+            </label>
+            <p className="text-[10px] text-faint">
+              Разрешение на уведомления Android 13+ запрашивается при включении первого тумблера.
+            </p>
+          </div>
+        ) : (
+          <p className="text-xs text-faint">Настройки уведомлений недоступны до инициализации устройства.</p>
         )}
       </section>
 

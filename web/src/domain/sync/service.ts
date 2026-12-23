@@ -25,6 +25,7 @@ import {
   loadLocalSettings,
   notifyDataChanged,
 } from "@/db/db";
+import { notifyAfterDataChange } from "@/domain/notifications";
 import { LocalSyncState, LocalDeviceSettings, SyncableEntity } from "@/db/schema";
 import { decryptFromFamily, encryptForFamily, generateFamilyKey, syncAad, utf8Bytes } from "./crypto";
 import {
@@ -832,6 +833,13 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
           // v2.0.0 (B0.2): pull изменил локальные данные — синхронный сброс
           // кэша снимка транзакций + событие kaznachei-data-changed для вкладок.
           notifyDataChanged();
+          // v2.0.0 (T4.2/T4.3): после pull — пороги бюджета 80%/100%,
+          // ReminderState и WidgetState (строго локальные снимки).
+          try {
+            notifyAfterDataChange();
+          } catch {
+            // уведомления не критичны для целостности синка
+          }
         };
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);

@@ -77,6 +77,8 @@ export function App(): ReactNode {
   tabRef.current = tab;
   // v2.0.0 (T4.1): экран блокировки (ПИН/биометрия) — строго локальная защита.
   const [locked, setLocked] = useState(false);
+  // v2.0.0 (T4.3): deep link kaznachei://add?type=... — быстрый ввод нужного типа.
+  const [quickType, setQuickType] = useState<"expense" | "income" | "transfer">("expense");
   const [lockConfig, setLockConfig] = useState<{
     pin: PinSecret | null;
     biometricEnabled: boolean;
@@ -84,10 +86,57 @@ export function App(): ReactNode {
     failedAttempts: number;
   } | null>(null);
 
-  /** Разблокировка: сброс счётчика уже сделан на экране ПИНа. */
+  /** Быстрый ввод из deep link (виджет/шорткат/уведомление, T4.3). */
+  const openQuick = useCallback((type: "expense" | "income" | "transfer") => {
+    haptic();
+    setQuickType(type);
+    setQuickOpen(true);
+  }, []);
+
+  /** Разблокировка: сброс счётчика уже сделан на экране ПИНа; затем — pending deep link. */
   const unlockApp = useCallback(() => {
     setLocked(false);
-  }, []);
+    try {
+      const bridge = getBridge();
+      if (bridge && typeof bridge.consumePendingDeepLink === "function") {
+        const pending = bridge.consumePendingDeepLink();
+        if (pending === "expense" || pending === "income" || pending === "transfer") {
+          setTimeout(() => openQuick(pending), 150);
+        }
+      }
+    } catch {
+      // мост отсутствует — deep link недоступен
+    }
+  }, [openQuick]);
+
+  const lockedRef = useRef(false);
+  useEffect(() => {
+    lockedRef.current = locked;
+  }, [locked]);
+
+  // T4.3: deep link доставляется нативно событием kaznachei-deeplink
+  // (onCreate/onNewIntent). Пока экран ПИНа активен — игнорируем: pending
+  // останется в мосте и откроется после разблокировки.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onDeeplink = (e: Event) => {
+      const detail = (e as CustomEvent<{ type?: string }>).detail;
+      const type = detail?.type;
+      if (type !== "expense" && type !== "income" && type !== "transfer") return;
+      if (lockedRef.current) return;
+      const bridge = getBridge();
+      if (bridge && typeof bridge.consumePendingDeepLink === "function") {
+        try {
+          bridge.consumePendingDeepLink();
+        } catch {
+          // не критично
+        }
+      }
+      openQuick(type);
+    };
+    window.addEventListener("kaznachei-deeplink", onDeeplink);
+    return () => window.removeEventListener("kaznachei-deeplink", onDeeplink);
+  }, [openQuick]);
 
   // T4.1: FLAG_SECURE — запрет скриншотов/превью при включённой блокировке;
   // восстановление на старте до показа контента (нативно читает pref).
@@ -136,6 +185,7 @@ export function App(): ReactNode {
 
   useEffect(() => {
     let cancelled = false;
+    let lockedOnStart = false; // v2.0.0 (T4.3): cold-start deep link при блокировке
     void (async () => {
       try {
         const db = await openDb();
@@ -167,6 +217,7 @@ export function App(): ReactNode {
           const hiddenAtRaw = window.localStorage.getItem(LOCK_HIDDEN_AT_KEY);
           if (local.pinEnabled && local.pin && shouldLockOnVisible(hiddenAtRaw ? Number(hiddenAtRaw) : null, local.autoLockSeconds ?? 0, Date.now())) {
             setLocked(true);
+            lockedOnStart = true;
           }
           if (hiddenAtRaw !== null) window.localStorage.removeItem(LOCK_HIDDEN_AT_KEY);
         } catch {
@@ -218,6 +269,29 @@ export function App(): ReactNode {
           console.warn("recurring processing failed:", e);
         }
         if (cancelled) return;
+        // v2.0.0 (T4.2/T4.3): после старта — пороги бюджета, ReminderState,
+        // WidgetState (строго локальные снимки на нативную сторону).
+        try {
+          const { runNotificationsPass } = await import("@/domain/notifications");
+          void runNotificationsPass();
+        } catch {
+          // не критично
+        }
+        // v2.0.0 (T4.3): холодный старт из шортката/виджета — pending deep link.
+        // При автоблокировке НЕ потребляем: ссылка откроется после разблокировки.
+        if (!lockedOnStart) {
+          try {
+            const bridge = getBridge();
+            if (bridge && typeof bridge.consumePendingDeepLink === "function") {
+              const pending = bridge.consumePendingDeepLink();
+              if (pending === "expense" || pending === "income" || pending === "transfer") {
+                setTimeout(() => openQuick(pending), 400);
+              }
+            }
+          } catch {
+            // не критично
+          }
+        }
         setRecurringCreated(created);
         setSnapshotAvailable(migration.snapshotAvailable);
         setMigrationBanner(migration.migrated);
@@ -347,6 +421,9 @@ export function App(): ReactNode {
       try {
         const { saveLocalSettings } = await import("@/db/repo");
         await saveLocalSettings({ hideAmounts: next });
+        // v2.0.0 (T4.2/T4.3): hideAmounts влияет на тексты пушей и виджета.
+        const { scheduleNotificationsPass } = await import("@/domain/notifications");
+        scheduleNotificationsPass();
       } catch {
         // настройка не критична для данных
       }
@@ -549,7 +626,7 @@ export function App(): ReactNode {
           ))}
         </nav>
       </div>
-      <QuickInputSheet open={quickOpen} onClose={() => setQuickOpen(false)} onSaved={reloadAfterQuickSave} />
+      <QuickInputSheet key={quickType} open={quickOpen} onClose={() => setQuickOpen(false)} onSaved={reloadAfterQuickSave} defaultType={quickType} />
       <ConfirmHost />
       <ChoiceHost />
       <ToastHost />

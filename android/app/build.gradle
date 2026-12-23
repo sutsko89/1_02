@@ -90,6 +90,10 @@ dependencies {
     // v2.0.0 (T4.1): BiometricPrompt для API 24+ (отпечаток/лицо при разблокировке
     // приложения; аккуратный fallback на PIN/графический ключ устройства — API 30+).
     implementation 'androidx.biometric:biometric:1.1.0'
+    // v2.0.0 (T4.2/T4.3): WorkManager — напоминания и суточный пересчёт виджета
+    // (WorkManager не видит IndexedDB — снимки ReminderState/WidgetState приходят
+    // через мост и хранятся в SharedPreferences).
+    implementation 'androidx.work:work-runtime:2.9.1'
     // v1.6.1: JVM-тесты WebDavClient (реальные HTTP-методы на локальном сервере).
     testImplementation 'junit:junit:4.13.2'
     // Настоящий org.json для JVM-тестов (android.jar содержит только заглушки).

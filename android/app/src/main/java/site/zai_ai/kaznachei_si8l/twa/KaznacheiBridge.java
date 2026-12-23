@@ -131,6 +131,13 @@ public class KaznacheiBridge {
 
     /** Пока true — системный «Назад» уводит приложение в фон (экран ПИНа нельзя обойти). */
     private volatile boolean lockGuardEnabled;
+    /** T4.3: невыданный deep link type ("expense"|"income"|"transfer" или ""). */
+    private volatile String pendingDeepLink = "";
+
+    /** Вызывается нативно из MainActivity при kaznachei://add?type=... (белый список уже проверен). */
+    void offerPendingDeepLink(String type) {
+        pendingDeepLink = type == null ? "" : type;
+    }
     /** Состояние BiometricPrompt: pending | ok | failed | error (для biometricPoll). */
     private volatile String biometricState = "pending";
     private volatile String biometricError;
@@ -924,5 +931,114 @@ public class KaznacheiBridge {
     public String setLockGuard(final boolean enabled) {
         lockGuardEnabled = enabled;
         return "ok";
+    }
+
+    // ------------------------------------------------------------------
+    // v2.0.0 (T4.2): локальные уведомления (двухканальная архитектура)
+    // ------------------------------------------------------------------
+
+    /**
+     * Мгновенное локальное уведомление (пороги бюджета 80%/100% после мутаций
+     * и синк-пула). deepLink — type kaznachei://add (пустая строка — просто
+     * открыть приложение). При hideAmounts web присылает текст БЕЗ сумм.
+     * Возвращает "ok" или текст ошибки (нет разрешения POST_NOTIFICATIONS).
+     */
+    @JavascriptInterface
+    public String showLocalNotification(String title, String body, String deepLink) {
+        if (title == null || body == null) return "Некорректные параметры уведомления";
+        try {
+            if (!LocalNotifications.canPost(activity)) {
+                return "Нет разрешения на уведомления (Android 13+)";
+            }
+            String type = DeepLinkUtil.normalize(deepLink);
+            int id = (int) (System.currentTimeMillis() / 1000L);
+            LocalNotifications.show(activity, LocalNotifications.CHANNEL_BUDGET, id,
+                    title, body, type == null ? "" : type);
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка уведомления: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Разрешение POST_NOTIFICATIONS (API 33+) — вызывается web при включении
+     * ПЕРВОГО тумблера уведомлений. Возвращает "granted" | "requested" | "unavailable".
+     */
+    @JavascriptInterface
+    public String ensureNotificationsPermission() {
+        try {
+            if (Build.VERSION.SDK_INT < 33) return "granted";
+            if (ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return "granted";
+            }
+            activity.runOnUiThread(() ->
+                    activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2003));
+            return "requested";
+        } catch (Exception e) {
+            return "unavailable";
+        }
+    }
+
+    /**
+     * Снимок ReminderState (T4.2 канал 2) → SharedPreferences + расписание
+     * WorkManager (вечернее напоминание, регулярные платежи). Выключенные
+     * тумблеры отменяют соответствующие задачи. Строго локально.
+     */
+    @JavascriptInterface
+    public String syncReminderState(String json) {
+        try {
+            if (json == null || json.isEmpty()) {
+                androidx.work.WorkManager.getInstance(activity).cancelUniqueWork(ReminderScheduler.WORK_EVENING);
+                androidx.work.WorkManager.getInstance(activity).cancelUniqueWork(ReminderScheduler.WORK_RECURRING);
+                return "ok";
+            }
+            ReminderScheduler.apply(activity, json);
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка ReminderState: " + e.getMessage();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v2.0.0 (T4.3): виджет и deep links
+    // ------------------------------------------------------------------
+
+    /**
+     * Снимок WidgetState → SharedPreferences + перерисовка виджета.
+     * WorkManager не видит IndexedDB — данные приходят только через мост.
+     */
+    @JavascriptInterface
+    public String updateWidgetData(String json) {
+        if (json == null) return "Некорректный WidgetState";
+        try {
+            WidgetUpdater.storeAndRender(activity, json);
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка WidgetState: " + e.getMessage();
+        }
+    }
+
+    /** Принудительная перерисовка виджета из сохранённого снимка (для отладки). */
+    @JavascriptInterface
+    public String refreshWidget() {
+        try {
+            WidgetUpdater.recalcAndUpdate(activity);
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка WidgetState: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Невыданный deep link kaznachei://add?type=... — читающий ПОТРЕБЛЯЕТ
+     * ссылку. Пустая строка — нет ссылки. Пока экран ПИНа активен, web не
+     * читает pending (ссылка откроет форму только после разблокировки).
+     */
+    @JavascriptInterface
+    public String consumePendingDeepLink() {
+        String type = pendingDeepLink;
+        pendingDeepLink = "";
+        return type;
     }
 }
