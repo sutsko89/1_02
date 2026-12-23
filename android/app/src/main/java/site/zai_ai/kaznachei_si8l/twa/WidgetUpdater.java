@@ -159,9 +159,11 @@ public final class WidgetUpdater {
         return " · данные от " + snapshotDate;
     }
 
-    /** 12340 → "123,40"? Нет: виджет показывает целые (123 ₽) — минорные / 100. */
+    /** 12340 → "123" (виджет показывает целые — минорные / 100).
+     *  v2.1.1: усечение К НУЛЮ (minor / 100), а не floorDiv: −50 копеек — это
+     *  «0», а не «−1» (floorDiv(-50, 100) = −1 показывал ложный долг). */
     static String formatMinor(long minor) {
-        long major = Math.floorDiv(minor, 100);
+        long major = minor / 100;
         String digits = Long.toString(Math.abs(major));
         StringBuilder grouped = new StringBuilder();
         for (int i = 0; i < digits.length(); i++) {

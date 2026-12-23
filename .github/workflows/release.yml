@@ -79,14 +79,20 @@ jobs:
         run: gradle :app:testDebugUnitTest --no-daemon
 
       # Keystore разворачивается во $RUNNER_TEMP (вне репозитория). Пароли/алиас
-      # НЕ записываются в $GITHUB_ENV — передаются напрямую через env: шага Gradle.
+      # НЕ записываются в $GITHUB_ENV; v2.1.1: секреты этого шага тоже передаются
+      # через env: — без интерполяции ${{ secrets.* }} в bash-скрипт (интерполяция
+      # раскрыла бы значения в скрипте и логах runner'а при ошибках/трейсах).
       - name: Развёртывание keystore из секрета
         id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/kaznachei-release.jks"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/kaznachei-release.jks"
           echo "path=$RUNNER_TEMP/kaznachei-release.jks" >> "$GITHUB_OUTPUT"
           FP=$("$JAVA_HOME/bin/keytool" -list -v -keystore "$RUNNER_TEMP/kaznachei-release.jks" \
-                -alias "${{ secrets.KEY_ALIAS }}" -storepass "${{ secrets.KEYSTORE_PASSWORD }}" \
+                -alias "$KEY_ALIAS" -storepass "$KEYSTORE_PASSWORD" \
                 | grep -i "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ' :' | tr 'a-f' 'A-F')
           if [ -z "$FP" ]; then
             echo "::error::Не удалось извлечь отпечаток сертификата из keystore"
