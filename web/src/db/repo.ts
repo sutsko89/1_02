@@ -853,6 +853,38 @@ export async function saveMember(input: Partial<Member> & { id?: string }): Prom
   return member;
 }
 
+/**
+ * v2.0.0 (B0.1): удаление ЛИШНЕГО участника (дубль «Я» после QR-подключения)
+ * — мягкий tombstone в sync. Защита:
+ *  - нельзя удалить СВОЙ текущий профиль (LocalDeviceSettings.currentMemberId);
+ *  - нельзя удалить ПОСЛЕДНЕГО активного участника семьи;
+ *  - нельзя удалить участника, на которого привязано АКТИВНОЕ устройство
+ *    (Device.memberId === id, !deletedAt, !isRevoked) — сначала отключите
+ *    устройство или переведите его на другой профиль.
+ */
+export async function deleteMember(id: string): Promise<void> {
+  const db = getDb();
+  const existing = await getOne<Member>(db, STORE.members, id);
+  if (!existing || existing.deletedAt) return;
+  if (ctx && id === ctx.authorId) {
+    throw new Error("Нельзя удалить текущий профиль этого устройства — сначала выберите другой");
+  }
+  const [members, devices] = await Promise.all([
+    getAll<Member>(db, STORE.members),
+    getAll<Device>(db, STORE.devices),
+  ]);
+  const activeMembers = members.filter((m) => !m.deletedAt);
+  if (activeMembers.length <= 1) {
+    throw new Error("Нельзя удалить последнего участника семьи");
+  }
+  const boundDevice = devices.find((d) => d.memberId === id && !d.deletedAt && !d.isRevoked);
+  if (boundDevice) {
+    throw new Error(`На участнике «${existing.name}» есть активное устройство «${boundDevice.label}» — отключите его или переведите на другой профиль`);
+  }
+  const tombstone = stamp(existing, true);
+  await putWithOutbox(db, STORE.members, tombstone, tombstone.id, tombstone.updatedAt);
+}
+
 export async function listDevices(): Promise<Device[]> {
   const all = await getAll<Device>(getDb(), STORE.devices);
   return all.filter((d) => !d.deletedAt);

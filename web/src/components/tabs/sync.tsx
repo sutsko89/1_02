@@ -38,12 +38,14 @@ import {
   credsBase64,
   disconnectSync,
   enqueueAllForSync,
+  initialJoinMemberChoice,
+  joinNameHint,
   joinFamily,
   parseConnectionCode,
   resetLocalSyncState,
 } from "@/domain/sync/service";
 import { getActiveSyncController } from "@/domain/sync/controller";
-import { listDevices, listMembers, revokeDevice, saveDevice, saveMember } from "@/db/repo";
+import { deleteMember, listDevices, listMembers, revokeDevice, saveDevice, saveMember } from "@/db/repo";
 import { loadLocalSettings } from "@/db/db";
 import QRCode from "qrcode";
 import jsQR from "jsqr";
@@ -330,6 +332,10 @@ export function SyncSection(): ReactNode {
   // Экран QR / участники
   const [qrCode, setQrCode] = useState<string | null>(null);
   const [editMember, setEditMember] = useState<Member | null>(null);
+  // v2.0.0 (B0.1): подсказка на экране выбора профиля (дубли «Я») +
+  // инлайн-редактирование «Мой профиль» на главном экране секции.
+  const [joinHint, setJoinHint] = useState<string | null>(null);
+  const [profileEditing, setProfileEditing] = useState(false);
 
   const status = useSyncStatus();
 
@@ -365,6 +371,76 @@ export function SyncSection(): ReactNode {
   async function refreshAll(): Promise<void> {
     await load();
     window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
+  }
+
+  /**
+   * v2.0.0 (B0.1): «лёгкий push» после переименования устройства/участника:
+   * синк только при наличии сети, ошибки молча (без спама тостами) —
+   * outbox всё равно отправится при следующем плановом цикле.
+   */
+  async function lightPush(): Promise<void> {
+    const controller = getActiveSyncController();
+    if (!controller) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    try {
+      await controller.syncNow();
+    } catch {
+      // офлайн/ошибка — не мешаем пользователю, outbox уйдёт позже
+    }
+  }
+
+  /** Сохранение имени/цвета участника (инлайн, «Мой профиль» и «Участники»). */
+  async function saveProfile(): Promise<void> {
+    if (!editMember) return;
+    try {
+      await saveMember({
+        id: editMember.id,
+        name: editMember.name,
+        color: editMember.color,
+        avatarInitial: (editMember.name.trim()[0] ?? "?").toUpperCase(),
+      });
+      setEditMember(null);
+      setProfileEditing(false);
+      await load();
+      toast("Профиль сохранён — лента пометит операции новым именем", "success");
+      void lightPush();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось сохранить профиль", "error", 6000);
+    }
+  }
+
+  /** Переименование ЛЮБОГО активного устройства семьи (B0.1). */
+  async function saveDeviceLabel(id: string, label: string): Promise<void> {
+    if (!label.trim()) return;
+    try {
+      await saveDevice({ id, label: label.trim() });
+      setEditingDeviceId(null);
+      await load();
+      toast("Название устройства обновлено", "success");
+      void lightPush();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось переименовать устройство", "error", 6000);
+    }
+  }
+
+  /** Удаление лишнего профиля (дубль «Я») — мягкий tombstone (B0.1). */
+  async function doDeleteMember(m: Member): Promise<void> {
+    if (
+      !(await confirmRequest({
+        title: `Удалить профиль «${m.name}»?`,
+        message: "Профиль исчезнет у всех устройств семьи. Операции сохранятся. Нельзя удалить свой текущий профиль, последнего участника или профиль с активным устройством.",
+        danger: true,
+      }))
+    )
+      return;
+    try {
+      await deleteMember(m.id);
+      await load();
+      toast("Профиль удалён", "success");
+      void lightPush();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Не удалось удалить профиль", "error", 6000);
+    }
   }
 
   // --- Создание семейной группы (первое устройство) — Яндекс.Диск (доп. вариант) ---
@@ -523,8 +599,13 @@ export function SyncSection(): ReactNode {
       setPendingCode(rawCode);
       const ms = await listMembers();
       setMembers(ms);
-      const own = ms.find((m) => m.id === local.currentMemberId);
-      setJoinMemberId(own ? own.id : "__new__");
+      // v2.0.0 (B0.1, живой тест v1.8.1): НЕ выбираем молча локального «Я» —
+      // если в семье уже есть другие участники, предлагаем ввести своё имя
+      // или явно выбрать существующий профиль.
+      const localMember = ms.find((m) => m.id === local.currentMemberId) ?? null;
+      const choice = initialJoinMemberChoice(ms, localMember);
+      setJoinMemberId(choice.selectedId);
+      setJoinHint(choice.hint);
       setNewMemberName("");
       setView("member-select");
     } catch (e) {
@@ -842,10 +923,18 @@ export function SyncSection(): ReactNode {
   }
 
   if (view === "member-select") {
+    // v2.0.0 (B0.1): живая подсказка пока имя пустое или дублируется с существующим.
+    const hint = joinNameHint(members, joinMemberId, newMemberName) ?? joinHint;
+    const confirmDisabled = busy !== null || (joinMemberId === "__new__" && !newMemberName.trim());
     return (
       <section className={sectionCls}>
         <h2 className="mb-1 text-base font-semibold text-main">Кто будет пользоваться этим устройством?</h2>
         <p className="mb-3 text-xs text-muted">Выберите свой профиль из семьи или создайте новый — так операции будут помечаться вашими цветами.</p>
+        {hint && (
+          <p className="mb-3 rounded-lg bg-amber-500/10 p-2 text-[11px] text-amber-600">
+            ⚠️ {hint}
+          </p>
+        )}
         <div className="space-y-2">
           {members.map((m) => (
             <button
@@ -870,9 +959,12 @@ export function SyncSection(): ReactNode {
             <input className={inputCls} value={newMemberName} onChange={(e) => setNewMemberName(e.target.value)} placeholder="Имя, например «Жена»" />
           )}
           <input className={inputCls} value={deviceLabel} onChange={(e) => setDeviceLabel(e.target.value)} placeholder="Название устройства, например «Телефон жены»" />
-          <button onClick={() => void confirmJoin()} disabled={busy !== null} className={primaryBtn}>
+          <button onClick={() => void confirmJoin()} disabled={confirmDisabled} className={primaryBtn}>
             {busy ?? "Завершить подключение"}
           </button>
+          {joinMemberId === "__new__" && !newMemberName.trim() && (
+            <p className="text-center text-[11px] text-faint">Введите имя профиля, чтобы завершить подключение</p>
+          )}
         </div>
       </section>
     );
@@ -928,10 +1020,15 @@ export function SyncSection(): ReactNode {
   // Подключено: статус (T2.6), устройства, участники
   // -------------------------------------------------------------------------
   if (view === "members") {
+    // v2.0.0 (B0.1): подсказка о дублирующихся именах (два «Я» — плохо).
+    const duplicateHint = joinNameHint(members, currentMemberId, "");
     return (
       <section className={sectionCls}>
         <h2 className="mb-1 text-base font-semibold text-main">👨‍👩‍👧 Участники семьи</h2>
         <p className="mb-3 text-xs text-muted">Профиль помечает ваши операции цветным бейджем в общей ленте.</p>
+        {duplicateHint && (
+          <p className="mb-3 rounded-lg bg-amber-500/10 p-2 text-[11px] text-amber-600">⚠️ {duplicateHint}</p>
+        )}
         <div className="space-y-2">
           {members.map((m) => (
             <div key={m.id} className="flex items-center gap-3 rounded-lg bg-surface-2 px-3 py-2">
@@ -954,6 +1051,14 @@ export function SyncSection(): ReactNode {
                   className="rounded-lg bg-surface-3 px-2 py-1 text-[11px] font-medium text-main active:opacity-80"
                 >
                   Это я
+                </button>
+              )}
+              {/* v2.0.0 (B0.1): удаление лишнего профиля (дубль «Я») — tombstone.
+                  Свой текущий профиль не удаляется (кнопка скрыта); остальные
+                  проверки (последний участник / активное устройство) — в deleteMember. */}
+              {m.id !== currentMemberId && (
+                <button onClick={() => void doDeleteMember(m)} className="p-1 text-faint active:text-red-500" title="Удалить профиль">
+                  🗑
                 </button>
               )}
               <button onClick={() => setEditMember({ ...m })} className="p-1 text-faint active:text-muted" title="Изменить">
@@ -1004,6 +1109,10 @@ export function SyncSection(): ReactNode {
 
   // view === "home"
   const phase = status?.phase ?? "idle";
+  // v2.0.0 (B0.1): свой профиль и своё устройство — раздельные блоки, чтобы
+  // имя участника не путали с названием телефона.
+  const myMember = members.find((m) => m.id === currentMemberId) ?? null;
+  const myDevice = devices.find((d) => d.id === deviceId) ?? null;
   return (
     <section className={sectionCls}>
       <div className="mb-3 flex items-center justify-between">
@@ -1037,6 +1146,114 @@ export function SyncSection(): ReactNode {
         </button>
       </div>
 
+      {/* v2.0.0 (B0.1): «Мой профиль» — имя/цвет участника (не название телефона).
+          ✏️ меняет имя и букву/цвет текущего Member без захода в подэкран. */}
+      <div className="mb-2 rounded-lg bg-surface-2 p-3">
+        <div className="flex items-center justify-between">
+          <p className="text-xs font-semibold text-muted">Мой профиль</p>
+          {myMember && !profileEditing && (
+            <button
+              onClick={() => {
+                setEditMember({ ...myMember });
+                setProfileEditing(true);
+              }}
+              className="p-1 text-faint active:text-muted"
+              title="Изменить имя и цвет"
+            >
+              ✏️
+            </button>
+          )}
+        </div>
+        {profileEditing && editMember ? (
+          <div className="mt-2 space-y-2">
+            <input
+              className={inputCls}
+              value={editMember.name}
+              onChange={(e) => setEditMember({ ...editMember, name: e.target.value, avatarInitial: (e.target.value.trim()[0] ?? "?").toUpperCase() })}
+              placeholder="Имя участника"
+            />
+            <div className="flex flex-wrap gap-2">
+              {MEMBER_COLORS.map((c) => (
+                <button
+                  key={c}
+                  onClick={() => setEditMember({ ...editMember, color: c })}
+                  className={`h-7 w-7 rounded-full ${editMember.color === c ? "ring-2 ring-main ring-offset-1" : ""}`}
+                  style={{ backgroundColor: c }}
+                />
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => void saveProfile()} className={primaryBtn}>
+                Сохранить профиль
+              </button>
+              <button
+                onClick={() => {
+                  setProfileEditing(false);
+                  setEditMember(null);
+                }}
+                className="rounded-lg bg-surface-3 px-3 py-2 text-sm font-medium text-muted active:opacity-80"
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="mt-1 flex items-center gap-2">
+            {myMember && (
+              <>
+                <span className="flex h-7 w-7 items-center justify-center rounded-full text-xs font-bold text-white" style={{ backgroundColor: myMember.color }}>
+                  {myMember.avatarInitial}
+                </span>
+                <span className="flex-1 text-sm text-main">{myMember.name}</span>
+              </>
+            )}
+          </div>
+        )}
+        <p className="mt-1 text-[10px] text-faint">Имя помечает операции бейджем в ленте — это не название телефона.</p>
+      </div>
+
+      {/* v2.0.0 (B0.1): «Это устройство» — название телефона (Device.label). */}
+      {myDevice && (
+        <div className="mb-2 rounded-lg bg-surface-2 p-3">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-semibold text-muted">Это устройство</p>
+            {editingDeviceId !== myDevice.id && (
+              <button
+                onClick={() => {
+                  setEditingDeviceId(myDevice.id);
+                  setDeviceLabelDraft(myDevice.label);
+                }}
+                className="p-1 text-faint active:text-muted"
+                title="Переименовать устройство"
+              >
+                ✏️
+              </button>
+            )}
+          </div>
+          {editingDeviceId === myDevice.id ? (
+            <div className="mt-2 flex items-center gap-2">
+              <input
+                className="min-w-0 flex-1 rounded-lg border border-line bg-surface-3 px-2 py-1 text-sm text-main"
+                value={deviceLabelDraft}
+                onChange={(e) => setDeviceLabelDraft(e.target.value)}
+                placeholder="Название телефона"
+              />
+              <button onClick={() => void saveDeviceLabel(myDevice.id, deviceLabelDraft)} className="shrink-0 rounded-lg bg-emerald-600 px-2 py-1 text-xs font-semibold text-white">
+                ОК
+              </button>
+              <button onClick={() => setEditingDeviceId(null)} className="shrink-0 rounded-lg bg-surface-3 px-2 py-1 text-xs font-medium text-muted">
+                Отмена
+              </button>
+            </div>
+          ) : (
+            <p className="mt-1 text-sm text-main">
+              {myDevice.platform === "android" ? "📱" : "💻"} {myDevice.label}
+            </p>
+          )}
+          <p className="mt-1 text-[10px] text-faint">Название телефона видно остальным в списке устройств семьи.</p>
+        </div>
+      )}
+
       {/* Устройства семьи (T2.6 п.2) */}
       <p className="mb-1 text-xs font-semibold text-muted">Устройства семьи ({devices.filter((d) => !d.isRevoked).length}/{MAX_ACTIVE_DEVICES})</p>
       <div className="space-y-2">
@@ -1056,7 +1273,7 @@ export function SyncSection(): ReactNode {
                   {d.isRevoked ? " · отключено" : ""}
                 </p>
               </div>
-              {!d.isRevoked && d.id === deviceId && editingDeviceId !== d.id && (
+              {!d.isRevoked && editingDeviceId !== d.id && (
                 <button
                   onClick={() => {
                     setEditingDeviceId(d.id);
@@ -1083,16 +1300,7 @@ export function SyncSection(): ReactNode {
                   placeholder="Название устройства"
                 />
                 <button
-                  onClick={() =>
-                    void (async () => {
-                      if (deviceLabelDraft.trim()) {
-                        await saveDevice({ id: d.id, label: deviceLabelDraft.trim() });
-                        toast("Название обновлено", "success");
-                      }
-                      setEditingDeviceId(null);
-                      await load();
-                    })()
-                  }
+                  onClick={() => void saveDeviceLabel(d.id, deviceLabelDraft)}
                   className="shrink-0 rounded-lg bg-emerald-600 px-2 py-1 text-xs font-semibold text-white"
                 >
                   ОК
