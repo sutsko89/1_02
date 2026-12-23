@@ -104,12 +104,16 @@ export function LockScreen({
       if (bioCancelledRef.current) return;
       const outcome = await biometricOnce();
       if (outcome === "ok") {
+        // v2.1.0 (C21): после await компонент мог размонтироваться —
+        // не трогаем state и не разблокируем.
+        if (bioCancelledRef.current) return;
         // Биометрия прошла — счётчик ошибок сбрасывается.
         await saveLocalSettings({ pinFailedAttempts: 0, pinLockUntil: null }).catch(() => undefined);
         setBioRunning(false);
         unlock();
         return;
       }
+      if (bioCancelledRef.current) return;
       if (outcome === "failed") {
         setBioRunning(false);
         setError("Биометрия не пройдена — введите ПИН");
@@ -178,10 +182,13 @@ export function LockScreen({
   const locked = lockLeft > 0;
 
   return (
-    <div className="flex h-dvh flex-col items-center justify-center bg-bg px-6">
-      <div className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-600/10 text-3xl">🔒</div>
-      <h1 className="mt-3 text-lg font-semibold text-main">Казначей заблокирован</h1>
-      <p className="mt-1 text-xs text-muted">Введите ПИН (4–6 цифр)</p>
+    // v2.1.0 (C21): overflow-y-auto + my-auto — на низких экранах (клавиатура
+    // в ландшафте) содержимое экрана блокировки прокручивается вместо обрезки.
+    <div className="flex h-dvh flex-col overflow-y-auto bg-bg px-6 py-6">
+      <div className="my-auto flex w-full max-w-[320px] flex-col items-center self-center">
+        <div className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-600/10 text-3xl">🔒</div>
+        <h1 className="mt-3 text-lg font-semibold text-main">Казначей заблокирован</h1>
+        <p className="mt-1 text-xs text-muted">Введите ПИН (4–6 цифр)</p>
 
       {/* Индикатор введённых цифр (позиции 4–6). */}
       <div className="mt-5 flex gap-2" aria-label="Введено цифр">
@@ -250,6 +257,7 @@ export function LockScreen({
         При утере ПИНа (если биометрия не настроена) восстановить доступ можно
         только очисткой данных приложения.
       </p>
+      </div>
     </div>
   );
 }

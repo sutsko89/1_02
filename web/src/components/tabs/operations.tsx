@@ -128,6 +128,7 @@ export function OperationsTab({
   const [accOpen, setAccOpen] = useState(false);
   const [accEditing, setAccEditing] = useState<Account | null>(null);
   const [baseCurrency, setBaseCurrency] = useState("RUB");
+  // v2.1.0 (C21): ref на обёртку ленты (скролл-контейнер — <main>, см. ниже).
   const listRef = useRef<HTMLDivElement | null>(null);
   const debouncer = useRef(debounceSearch((q: string) => setSearch(q), 150));
 
@@ -261,14 +262,37 @@ export function OperationsTab({
   // свыше 100 строк включается виртуализатор (без него тап по вкладке
   // монтировал сотни DOM-узлов и фризил WebView на бюджетных телефонах).
   const VIRTUAL_THRESHOLD = 100;
-  const useVirtual = rows.length > VIRTUAL_THRESHOLD;
+  // v2.1.0 (C21): скролл-контейнер ленты — СТРАНИЦА (<main>), а не вложенный
+  // div: раньше было два вложенных скролла (внутренний max-h + внешний main).
+  // scrollMargin — смещение ленты от начала <main>, измеряется после монтирования.
+  const [scrollParent] = useState<HTMLElement | null>(() =>
+    typeof document !== "undefined" ? (document.querySelector("main") as HTMLElement | null) : null,
+  );
+  const [scrollMargin, setScrollMargin] = useState(0);
+  const useVirtual = rows.length > VIRTUAL_THRESHOLD && scrollParent !== null;
   const virtualizer = useVirtualizer({
     count: rows.length,
-    getScrollElement: () => listRef.current,
+    getScrollElement: () => scrollParent,
     estimateSize: (i) => (rows[i].kind === "header" ? 30 : 66),
     overscan: 12,
     enabled: useVirtual,
+    scrollMargin,
   });
+
+  useEffect(() => {
+    if (!useVirtual || !listRef.current || !scrollParent) return;
+    const measure = () => {
+      const wrap = listRef.current;
+      if (!wrap) return;
+      // Смещение ленты относительно скролл-контейнера в потоке документа
+      // (константа при скролле — оба прямоугольника сдвигаются вместе).
+      const margin = wrap.getBoundingClientRect().top - scrollParent.getBoundingClientRect().top + scrollParent.scrollTop;
+      setScrollMargin((prev) => (Math.abs(prev - margin) > 1 ? Math.round(margin) : prev));
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [useVirtual, scrollParent, rows.length]);
 
   async function exportCsv(): Promise<void> {
     const csv = buildCsv(visibleTxs);
@@ -279,7 +303,13 @@ export function OperationsTab({
 
   function swipeDelete(tx: EnrichedTx): void {
     void (async () => {
-      await deleteTransaction(tx.id);
+      // v2.1.0 (C21): ошибка удаления не остаётся необработанным rejection.
+      try {
+        await deleteTransaction(tx.id);
+      } catch (e) {
+        toast(e instanceof Error ? e.message : "Не удалось удалить операцию", "error", 5000);
+        return;
+      }
       haptic();
       await load();
       // T1.6.3: тост с «Отменить» — 1 тап полностью восстанавливает запись.
@@ -295,7 +325,13 @@ export function OperationsTab({
 
   function swipeDuplicate(tx: EnrichedTx): void {
     void (async () => {
-      await duplicateTransactionToday(tx.id);
+      // v2.1.0 (C21): try/catch — ошибка копирования не остаётся без тоста.
+      try {
+        await duplicateTransactionToday(tx.id);
+      } catch (e) {
+        toast(e instanceof Error ? e.message : "Не удалось скопировать операцию", "error", 5000);
+        return;
+      }
       haptic();
       await load();
       toast("Скопировано на сегодня", "success");
@@ -606,21 +642,24 @@ export function OperationsTab({
         </button>
       </div>
 
-      {/* Лента: виртуализация при > 300 строк */}
+      {/* Лента: виртуализация при > 300 строк. v2.1.0 (C21): скролл единый
+          (<main>), высоты строк измеряются (measureElement + data-index). */}
       {useVirtual ? (
-        <div ref={listRef} className="max-h-[70dvh] overflow-y-auto pr-1">
+        <div ref={listRef}>
           <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
             {virtualizer.getVirtualItems().map((vRow) => {
               const row = rows[vRow.index];
               return (
                 <div
                   key={row.kind === "header" ? `h-${row.date}` : row.tx.id}
+                  data-index={vRow.index}
+                  ref={virtualizer.measureElement}
                   style={{
                     position: "absolute",
                     top: 0,
                     left: 0,
                     width: "100%",
-                    transform: `translateY(${vRow.start}px)`,
+                    transform: `translateY(${vRow.start - scrollMargin}px)`,
                   }}
                 >
                   {row.kind === "header" ? (
@@ -633,7 +672,7 @@ export function OperationsTab({
                       </p>
                     </div>
                   ) : (
-                    <div className="mb-2">
+                    <div className="pb-2">
                       <SwipeRow
                         onSwipeLeft={() => swipeDelete(row.tx)}
                         onSwipeRight={() => swipeDuplicate(row.tx)}

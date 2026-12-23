@@ -17,6 +17,7 @@ import { todayIso } from "@/domain/format";
 import { TOTAL_BUDGET_CATEGORY_ID, budgetTier, effectiveLimit, getBudgetPeriod, isPeriodLocked, periodFromMonthKey, spentForBudget } from "@/domain/budgets";
 import { TRANSFER_FEE_CATEGORY_ID } from "@/domain/balance";
 import { categoryIcon } from "@/domain/category-visuals";
+import { useBackClose } from "@/domain/back-close";
 import { filterTxByScope } from "@/domain/sync/scope";
 import { ScopeFilter } from "@/db/schema";
 import { deleteCategory, listAccounts, listCategories, listTransactions, upsertBudget } from "@/db/repo";
@@ -78,6 +79,9 @@ function LimitsSection({ active = true }: { active?: boolean }): ReactNode {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<Category | null>(null);
   const [totalEditOpen, setTotalEditOpen] = useState(false);
+  // v2.1.0 (C21): системный «Назад» закрывает диалог общего бюджета (как
+  // шторки быстрого ввода) — раньше диалог нельзя было закрыть «Назад».
+  useBackClose(totalEditOpen, () => setTotalEditOpen(false));
   const [totalInput, setTotalInput] = useState("");
   const [accOpen, setAccOpen] = useState(false);
   const [accEditing, setAccEditing] = useState<Account | null>(null);
