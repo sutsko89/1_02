@@ -17,7 +17,7 @@ import { dayLabel, localTodayIso } from "@/domain/format";
 import { freeToSpend, type FreeToSpendResult } from "@/domain/overview";
 import { getBudgetPeriod } from "@/domain/budgets";
 import { pickRate, toRateLike } from "@/domain/rates";
-import { isAccountVisible } from "@/domain/sync/scope";
+import { filterTxByScope, isAccountVisible } from "@/domain/sync/scope";
 import { Account } from "@/db/schema";
 import {
   balancesForAccounts,
@@ -165,13 +165,10 @@ export function OverviewTab({
   // Последние 5 операций в выбранной области счетов.
   const recent = useMemo(() => {
     const eff = scope === "" ? "shared_and_mine" : scope;
-    const mine = eff === "all_family" ? txs : txs.filter((t) => {
-      const acc = accounts.find((a) => a.id === t.accountId || a.id === t.toAccountId);
-      if (!acc) return false;
-      if (eff === "shared_only") return acc.visibility === "shared";
-      if (eff === "mine_only") return acc.ownerMemberId === currentMemberId;
-      return acc.visibility === "shared" || acc.ownerMemberId === currentMemberId;
-    });
+    // v2.1.0 (C18): общий filterTxByScope — единое правило видимости со всеми
+    // списками (раньше здесь был собственный фильтр, расходившийся с лентой
+    // в edge-случаях переводов между своими счетами).
+    const mine = eff === "all_family" ? txs : filterTxByScope(txs, accounts, currentMemberId, eff);
     return mine.slice(0, 5);
   }, [txs, accounts, scope, currentMemberId]);
 
