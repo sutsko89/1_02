@@ -157,3 +157,42 @@ describe("dayFacts (T3.2.3)", () => {
     expect(facts.map((f) => f.id)).toEqual(["1"]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// v1.8.1 регрессия (P1.4/P1.5)
+// ---------------------------------------------------------------------------
+describe("v1.8.1: прогноз без воскрешения + cross-currency (P1.4/P1.5)", () => {
+  it("удалённый автоплатёж (tombstone в existingTxIds) НЕ воскресает в прогнозе", () => {
+    const rules = [rule({ id: "r1", amountMinor: 5000, startDate: "2026-01-25", dayOfMonth: 25 })];
+    // Как было (баг): id только из факта listTransactions({}) — tombstone потерян,
+    // удалённый автоплатёж 25 декабря «воскресает» как прогноз.
+    const factOnly = new Set<string>();
+    const cellsOld = buildMonthGrid("2026-12", "2026-12-20", [], rules, "RUB", [], factOnly);
+    expect(cellsOld.find((c) => c.date === "2026-12-25")!.forecast).toHaveLength(1);
+    // Как стало (фикс): listAllTransactionIds() отдаёт ВСЕ id, включая tombstone
+    // rec:r1:2026-12-25 — прогноз пуст.
+    const withTombstones = new Set(["rec:r1:2026-12-25", "tx-some-tombstone"]);
+    const cellsNew = buildMonthGrid("2026-12", "2026-12-20", [], rules, "RUB", [], withTombstones);
+    expect(cellsNew.find((c) => c.date === "2026-12-25")!.forecast).toHaveLength(0);
+    // Дублей нет: применённый (не удалённый) автоплатёж показывается как факт.
+    const applied = buildMonthGrid("2026-12", "2026-12-20", [tx({ id: "rec:r1:2026-12-25", date: "2026-12-25", type: "expense", amountMinor: 5000 })], rules, "RUB", [], new Set(["rec:r1:2026-12-25"]));
+    expect(applied.find((c) => c.date === "2026-12-25")!.forecast).toHaveLength(0);
+    expect(applied.find((c) => c.date === "2026-12-25")!.expense).toBe(5000);
+  });
+
+  it("t.currency === baseCurrency → amountMinor БЕЗ умножения на старый exchangeRateToBase", () => {
+    // База сменилась RUB→USD: операция в USD с историческим снимком
+    // baseCurrencyCode=RUB и exchangeRateToBase=90 (1 USD = 90 RUB).
+    const t = tx({
+      id: "t1",
+      date: "2026-12-05",
+      type: "expense",
+      amountMinor: 500,
+      currency: "USD",
+      baseCurrencyCode: "RUB",
+      exchangeRateToBase: 90,
+    });
+    const cells = buildMonthGrid("2026-12", "2026-12-20", [t], [], "USD", []);
+    expect(cells.find((c) => c.date === "2026-12-05")!.expense).toBe(500); // было 45000 (баг)
+  });
+});

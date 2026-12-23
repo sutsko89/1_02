@@ -22,9 +22,19 @@ export function recurringTxId(ruleId: string, date: string): string {
   return `rec:${ruleId}:${date}`;
 }
 
-/** Детерминированный ID курса: rate:<FROM>_<TO>. */
+/** Детерминированный ID РУЧНОГО курса: rate:<FROM>_<TO> (синхронизируется). */
 export function exchangeRateId(from: string, to: string): string {
   return `rate:${from}_${to}`;
+}
+
+/**
+ * Детерминированный ID АВТО-курса (v1.8.1): rate:auto:<FROM>_<TO>.
+ * Отдельный id от ручного курса: tombstone ручного курса при сбросе в «Авто»
+ * больше не перезаписывается локальным авто-курсом и гарантированно уходит
+ * в sync на другие устройства.
+ */
+export function autoExchangeRateId(from: string, to: string): string {
+  return `rate:auto:${from}_${to}`;
 }
 
 export const FAMILY_SETTINGS_ID = "family_settings";

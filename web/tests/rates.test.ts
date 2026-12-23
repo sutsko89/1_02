@@ -21,6 +21,7 @@ import {
   budgetsForMonth,
 } from "@/db/repo";
 import { openDb, ensureMigrated, deleteDatabase, getAll, outboxEntries, putOne, STORE } from "@/db/db";
+import { ExchangeRate } from "@/db/schema";
 
 beforeEach(async () => {
   await deleteDatabase();
@@ -57,9 +58,19 @@ describe("parseCbrRates (T3.6.1)", () => {
     const rub = parseCbrRates(CBR_SAMPLE, "RUB");
     expect(rub).toContainEqual({ from: "USD", to: "RUB", rate: 92.5 });
     expect(rub).toContainEqual({ from: "CNY", to: "RUB", rate: 12.74 }); // 127.4 за 10
+    // v1.8.1: RUB→RUB не сохраняем (курс 1, pickRate возвращает 1 сам)
+    expect(rub).not.toContainEqual({ from: "RUB", to: "RUB", rate: 1 });
     const eur = parseCbrRates(CBR_SAMPLE, "EUR");
     expect(eur).toContainEqual({ from: "USD", to: "EUR", rate: 92.5 / 100.2 });
+    // v1.8.1 (P0.1): RUB отсутствует в Valute — обратная пара добавляется явно
+    expect(eur).toContainEqual({ from: "RUB", to: "EUR", rate: 1 / 100.2 });
     expect(eur).not.toContainEqual(expect.objectContaining({ from: "EUR" }));
+  });
+
+  it("v1.8.1: base USD содержит пару RUB→USD (1 / 92.5)", () => {
+    const usd = parseCbrRates(CBR_SAMPLE, "USD");
+    expect(usd).toContainEqual({ from: "RUB", to: "USD", rate: 1 / 92.5 });
+    expect(usd).toContainEqual({ from: "EUR", to: "USD", rate: 100.2 / 92.5 });
   });
 
   it("битый JSON не падает наверх", () => {
@@ -155,23 +166,58 @@ describe("manual-курс: синк + приоритет (T3.6.2)", () => {
     expect(pickRate(rates.map(toRateLike), "USD", "RUB")).toBe(100);
   });
 
-  it("auto-обновление НЕ перезаписывает ручной курс", async () => {
+  it("auto-обновление пишется под ОТДЕЛЬНЫМ id и не мешает приоритету manual (v1.8.1)", async () => {
     await saveManualRate("USD", "RUB", 100);
     const n = await saveAutoRates([{ from: "USD", to: "RUB", rate: 92.5 }]);
-    expect(n).toBe(0); // пара занята manual — auto пропущен
+    // v1.8.1: auto сохраняется как кэш под rate:auto:USD_RUB (раньше молча пропускался);
+    // приоритет выбирает pickRate в момент конвертации.
+    expect(n).toBe(1);
     const rates = await listExchangeRates();
-    expect(rates).toHaveLength(1);
-    expect(rates[0].source).toBe("manual");
-    expect(rates[0].rate).toBe(100);
+    expect(rates).toHaveLength(2);
+    const manual = rates.find((r) => r.id === "rate:USD_RUB");
+    const auto = rates.find((r) => r.id === "rate:auto:USD_RUB");
+    expect(manual?.source).toBe("manual");
+    expect(manual?.rate).toBe(100);
+    expect(auto?.source).toBe("auto");
+    expect(auto?.rate).toBe(92.5);
+    // Приоритет manual > auto:
+    expect(pickRate(rates.map(toRateLike), "USD", "RUB")).toBe(100);
   });
 
-  it("сброс в «Авто»: tombstone manual (в sync) + обновление auto локально", async () => {
+  it("сброс в «Авто»: tombstone manual живёт (в sync), auto — под отдельным id (v1.8.1, P0.1)", async () => {
     await saveManualRate("USD", "RUB", 100);
-    // Сброс без сети (fetch отклонён, моста нет): tombstone manual уже в outbox,
-    // авто-обновление честно вернёт ошибку и НЕ затрёт tombstone
+    // Сброс с сетью (fetch стабится на CBR_SAMPLE): tombstone manual + авто-курсы
+    // под rate:auto:... — tombstone НЕ перезаписывается (баг v1.8.0).
+    fetchMock.mockResolvedValue({ ok: true, text: async () => CBR_SAMPLE });
+    await resetRateToAuto("USD", "RUB");
+    // Читаем raw store: tombstone manual должен остаться в базе...
+    const raw = await getAll<ExchangeRate>(db(), STORE.exchangeRates);
+    const manual = raw.find((r) => r.id === "rate:USD_RUB");
+    expect(manual?.deletedAt ?? null).not.toBeNull();
+    expect(manual?.source).toBe("manual");
+    // ...а авто-курс — под отдельным id:
+    const auto = raw.find((r) => r.id === "rate:auto:USD_RUB");
+    expect(auto?.deletedAt ?? null).toBeNull();
+    expect(auto?.rate).toBe(92.5);
+    // Tombstone в outbox и ПРОХОДИТ фильтр isSyncableEntity (push не отбрасывает):
+    const outbox = await outboxEntries(db());
+    expect(outbox.some((e) => e.entityType === "exchange_rates" && e.entityId === "rate:USD_RUB")).toBe(true);
+    const { isSyncableEntity, filterBatchChanges } = await import("@/domain/sync/batches");
+    expect(isSyncableEntity(STORE.exchangeRates, manual as unknown as Record<string, unknown>)).toBe(true);
+    const kept = filterBatchChanges([{ store: STORE.exchangeRates, entity: manual as unknown as import("@/db/schema").SyncableEntity }]);
+    expect(kept).toHaveLength(1);
+    // listExchangeRates tombstone скрыл: pickRate больше не видит manual (100):
+    const live = await listExchangeRates();
+    expect(live.find((r) => r.id === "rate:USD_RUB")).toBeUndefined();
+    expect(pickRate(live.map(toRateLike), "USD", "RUB")).toBe(92.5);
+  });
+
+  it("сброс в «Авто» офлайн: tombstone сохраняется, авто-обновление честно падает", async () => {
+    await saveManualRate("USD", "RUB", 100);
+    fetchMock.mockRejectedValue(new Error("offline"));
     await resetRateToAuto("USD", "RUB").catch(() => undefined);
-    const rates = await listExchangeRates();
-    const manual = rates.find((r) => r.id === "rate:USD_RUB");
+    const raw = await getAll<ExchangeRate>(db(), STORE.exchangeRates);
+    const manual = raw.find((r) => r.id === "rate:USD_RUB");
     expect(manual?.deletedAt ?? null).not.toBeNull();
     const outbox = await outboxEntries(db());
     expect(outbox.some((e) => e.entityType === "exchange_rates")).toBe(true);
@@ -222,12 +268,58 @@ describe("смена базовой валюты (T3.6.3)", () => {
       authorId: "member-1",
     });
     const count = await recalcCurrentPeriodBudgets("RUB", "USD", 1 / 90); // 100000 ₽ ≈ 1111.11 $ → 111111 коп
-    expect(count).toBe(1); // только текущий период
+    expect(count).toBe(1); // только текущий период (isLocked прошлого и другие валюты не тронуты)
     const current = await budgetsForMonth(monthKey);
     expect(current[0].currency).toBe("USD");
     expect(current[0].amountMinor).toBe(Math.round(100000 / 90));
     const prev = await budgetsForMonth(prevMonthKey);
     expect(prev[0].currency).toBe("RUB"); // прошлый период не тронут
     expect(prev[0].amountMinor).toBe(50000);
+  });
+
+  it("v1.8.1 (P1.5): isLocked и лимиты ДРУГОЙ валюты не пересчитываются", async () => {
+    const { upsertBudget, currentBudgetMonthKey } = await import("@/db/repo");
+    const monthKey = await currentBudgetMonthKey();
+    await upsertBudget("__total__", monthKey, 100000); // RUB
+    // Бюджет другой валюты в ТОМ ЖЕ периоде — не трогается:
+    await putOne(db(), STORE.budgets, {
+      id: "b-usd-same-period",
+      categoryId: "cat-food",
+      amountMinor: 50000,
+      currency: "USD",
+      periodStartDay: 1,
+      monthKey,
+      rolloverEnabled: false,
+      isLocked: false,
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      deletedAt: null,
+      deviceId: "dev-1",
+      authorId: "member-1",
+    });
+    // Незакрытый бюджет старой валюты в прошлый период (isLocked) — не трогается:
+    const prevMonthKey = (() => {
+      const y = Number(monthKey.slice(0, 4));
+      const m = Number(monthKey.slice(5, 7)) - 1;
+      return `${m === 0 ? y - 1 : y}-${String(m === 0 ? 12 : m).padStart(2, "0")}`;
+    })();
+    await putOne(db(), STORE.budgets, {
+      id: "b-prev-unlocked",
+      categoryId: "cat-transport",
+      amountMinor: 70000,
+      currency: "RUB",
+      periodStartDay: 1,
+      monthKey: prevMonthKey,
+      rolloverEnabled: false,
+      isLocked: true,
+      updatedAt: "2026-11-01T00:00:00.000Z",
+      deletedAt: null,
+      deviceId: "dev-1",
+      authorId: "member-1",
+    });
+    const count = await recalcCurrentPeriodBudgets("RUB", "USD", 1 / 90);
+    expect(count).toBe(1); // только __total__ текущего периода
+    const prev = await budgetsForMonth(prevMonthKey);
+    expect(prev[0].currency).toBe("RUB"); // isLocked не пересчитан
+    expect(prev[0].amountMinor).toBe(70000);
   });
 });

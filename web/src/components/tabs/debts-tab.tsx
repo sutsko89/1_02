@@ -15,11 +15,13 @@
 import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { confirmRequest, toast } from "@/components/feedback";
 import { Account, Debt, DebtPayment } from "@/types-ui";
+import { useBackClose } from "@/domain/back-close";
 import { fmtMoney, haptic } from "@/domain/preferences";
+import { CURRENCIES, toMinor } from "@/domain/money";
 import { localTodayIso } from "@/domain/format";
-import { toMinor } from "@/domain/money";
 import { debtPrincipalTotal, debtRemaining, debtRepaidTotal } from "@/domain/debts";
 import { deleteDebt, listDebtPayments, listDebts, saveDebt, saveDebtPayment } from "@/db/repo";
+import { loadFamilySettings } from "@/db/db";
 
 const DIRECTION_LABELS: Record<Debt["direction"], string> = {
   owed_to_me: "Мне должны",
@@ -31,15 +33,23 @@ export function DebtsSection(): ReactNode {
   const [debts, setDebts] = useState<Debt[]>([]);
   const [payments, setPayments] = useState<DebtPayment[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [baseCurrency, setBaseCurrency] = useState("RUB");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<Debt | null>(null);
   const [paymentFor, setPaymentFor] = useState<{ debt: Debt; kind: DebtPayment["kind"] } | null>(null);
 
   const load = useCallback(async () => {
-    const [debtList, paymentList, accList] = await Promise.all([listDebts(), listDebtPayments(), import("@/db/repo").then((m) => m.listAccounts())]);
+    const db = getDb();
+    const [debtList, paymentList, accList, fs] = await Promise.all([
+      listDebts(),
+      listDebtPayments(),
+      import("@/db/repo").then((m) => m.listAccounts()),
+      loadFamilySettings(db),
+    ]);
     setDebts(debtList);
     setPayments(paymentList);
     setAccounts(accList);
+    setBaseCurrency(fs.baseCurrency || "RUB"); // v1.8.1: дефолт валюты нового долга
     setLoading(false);
   }, []);
 
@@ -124,6 +134,7 @@ export function DebtsSection(): ReactNode {
         onClose={() => setDialogOpen(false)}
         debt={editing}
         accounts={accounts}
+        defaultCurrency={baseCurrency}
         onSaved={() => {
           setDialogOpen(false);
           void load();
@@ -146,6 +157,11 @@ export function DebtsSection(): ReactNode {
   );
 }
 
+function getDb(): IDBDatabase {
+  if (!globalThis.__kaznacheiDb) throw new Error("БД не открыта");
+  return globalThis.__kaznacheiDb;
+}
+
 function DebtGroup({
   title,
   subtitle,
@@ -166,7 +182,11 @@ function DebtGroup({
   onRemove: (debt: Debt) => void;
 }): ReactNode {
   if (rows.length === 0) return null;
-  const total = rows.filter((r) => !r.debt.isClosed).reduce((acc, r) => acc + r.remaining, 0);
+  // v1.8.1 (P2): остатки разных валют НЕ складываются — итог показываем
+  // только когда все открытые долги в одной валюте.
+  const openRows = rows.filter((r) => !r.debt.isClosed);
+  const currencies = new Set(openRows.map((r) => r.debt.currency));
+  const total = currencies.size === 1 ? openRows.reduce((acc, r) => acc + r.remaining, 0) : null;
   return (
     <div className="rounded-xl bg-surface p-4 shadow-sm">
       <div className="mb-2 flex items-baseline justify-between">
@@ -174,7 +194,13 @@ function DebtGroup({
           <h3 className="text-sm font-semibold text-main">{title}</h3>
           <p className="text-[11px] text-muted">{subtitle}</p>
         </div>
-        <p className="text-sm font-semibold tabular-nums text-main">{fmtMoney(total, rows[0]?.debt.currency ?? "RUB")}</p>
+        <p className="text-sm font-semibold tabular-nums text-main">
+          {total !== null
+            ? fmtMoney(total, [...currencies][0])
+            : currencies.size > 1
+              ? "несколько валют"
+              : ""}
+        </p>
       </div>
       <div className="space-y-2">
         {rows.map(({ debt, remaining, principal, repaid }) => {
@@ -222,7 +248,7 @@ function DebtGroup({
                   <button onClick={() => onPay(debt, "repayment")} className="rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white active:bg-emerald-700">
                     Погасить
                   </button>
-                  <button onClick={() => onPay(debt, "increase")} className="rounded-lg bg-surface-2 py-2 text-xs font-medium text-main active:bg-surface-3">
+                  <button onClick={() => onPay(debt, "increase")} className="rounded-lg bg-amber-600 py-2 text-xs font-semibold text-white active:bg-amber-700">
                     Увеличить долг
                   </button>
                 </div>
@@ -240,12 +266,15 @@ function DebtDialog({
   onClose,
   debt,
   accounts,
+  defaultCurrency,
   onSaved,
 }: {
   open: boolean;
   onClose: () => void;
   debt: Debt | null;
   accounts: Account[];
+  /** Валюта по умолчанию для нового долга (базовая валюта семьи, v1.8.1). */
+  defaultCurrency: string;
   onSaved: () => void;
 }): ReactNode {
   const [direction, setDirection] = useState<Debt["direction"]>("i_owe");
@@ -259,18 +288,21 @@ function DebtDialog({
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
+  // v1.8.1 (P1.6): системный «Назад» закрывает диалог до выхода из приложения.
+  useBackClose(open, onClose);
+
   useEffect(() => {
     if (!open) return;
     setError("");
     setDirection(debt?.direction ?? "i_owe");
     setCounterparty(debt?.counterparty ?? "");
     setAmount(debt ? String(debt.principalMinor / 100) : "");
-    setCurrency(debt?.currency ?? "RUB");
+    setCurrency(debt?.currency ?? defaultCurrency);
     setAccountId(debt?.accountId ?? "null");
     setDueDate(debt?.dueDate ?? "");
     setDescription(debt?.description ?? "");
     setCreateOpenTx(true);
-  }, [open, debt]);
+  }, [open, debt, defaultCurrency]);
 
   async function save(): Promise<void> {
     if (!counterparty.trim()) {
@@ -302,7 +334,7 @@ function DebtDialog({
           dueDate: dueDate || null,
           description: description.trim(),
         },
-        { createOpenTx: accountIdValue !== null },
+        { createOpenTx: accountIdValue !== null && createOpenTx }, // v1.8.1 (P0.3): чекбокс реально работает
       );
       haptic();
       onSaved();
@@ -338,6 +370,15 @@ function DebtDialog({
         <input value={counterparty} onChange={(e) => setCounterparty(e.target.value)} placeholder="Иван / Банк" className="mb-3 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none" />
         <label className="mb-1 block text-xs font-medium text-muted">Сумма ({DIRECTION_LABELS[direction].toLowerCase()} — в {currency})</label>
         <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" placeholder="10000" className="mb-3 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm tabular-nums text-main focus:border-emerald-500 focus:outline-none" />
+        {/* v1.8.1 (P2): выбор валюты долга (по умолчанию — базовая) */}
+        <label className="mb-1 block text-xs font-medium text-muted">Валюта долга</label>
+        <select value={currency} onChange={(e) => setCurrency(e.target.value)} className="mb-3 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none">
+          {CURRENCIES.map((c) => (
+            <option key={c.code} value={c.code}>
+              {c.code} {c.symbol !== c.code ? `(${c.symbol})` : ""}
+            </option>
+          ))}
+        </select>
         <label className="mb-1 block text-xs font-medium text-muted">Счёт (пусто = устный/наличный долг)</label>
         <select value={accountId} onChange={(e) => setAccountId(e.target.value)} className="mb-3 w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none">
           <option value="null">Без счёта (устный долг)</option>
@@ -390,6 +431,8 @@ function PaymentDialog({
     setNote("");
     setError("");
   }, [open]);
+  // v1.8.1 (P1.6): системный «Назад» закрывает диалог до выхода из приложения.
+  useBackClose(open, onClose);
 
   async function save(): Promise<void> {
     let amountMinor = 0;
