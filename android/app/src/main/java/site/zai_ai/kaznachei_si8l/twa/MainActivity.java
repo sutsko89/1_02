@@ -3,6 +3,7 @@ package site.zai_ai.kaznachei_si8l.twa;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.net.Uri;
@@ -16,6 +17,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.view.WindowManager;
 
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -43,7 +45,12 @@ import java.util.Locale;
  *  - Origin WebView (https://appassets.androidplatform.net) совпадает с v1.4.0 —
  *    данные IndexedDB пользователей сохраняются при обновлении поверх.
  */
-public class MainActivity extends Activity {
+/**
+ * v2.0.0 (T4.1): базовый класс сменён Activity → FragmentActivity —
+ * androidx.biometric.BiometricPrompt принимает только FragmentActivity.
+ * Поведение WebView-обёртки не меняется (без AppCompat-темы, без фрагментов).
+ */
+public class MainActivity extends androidx.fragment.app.FragmentActivity {
 
     /** Хост локального контента (совпадает с v1.4.0 — критично для IndexedDB). */
     public static final String LOCAL_HOST = "appassets.androidplatform.net";
@@ -54,6 +61,9 @@ public class MainActivity extends Activity {
 
     static final int REQUEST_FILE_CHOOSER = 1001;
     static final int REQUEST_CAMERA = 2002;
+
+    /** T4.3: type deep link kaznachei://add?type=... (из уведомления/виджета/шортката). */
+    public static final String EXTRA_DEEP_LINK_TYPE = "kaznacheiDeepLinkType";
 
     private WebView webView;
     private KaznacheiBridge bridge;
@@ -123,7 +133,61 @@ public class MainActivity extends Activity {
         // Канал уведомлений об обновлениях (API 26+; T0.2).
         KaznacheiBridge.ensureNotificationChannel(this);
 
+        // v2.0.0 (T4.1): FLAG_SECURE восстанавливается ДО показа контента —
+        // превью приложения в списке задач не показывает данные даже в момент
+        // холодного старта (web выставляет/снимает флаг через мост).
+        SharedPreferences nativePrefs = getSharedPreferences(KaznacheiBridge.NATIVE_PREFS, MODE_PRIVATE);
+        if (nativePrefs.getBoolean(KaznacheiBridge.KEY_SECURE_FLAG, false)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+
         webView.loadUrl(START_URL);
+
+        // T4.3: deep link kaznachei://add?type=... (холодный старт из шортката/виджета).
+        handleDeepLink(getIntent());
+    }
+
+    /** T4.3: тёплый старт — deep link из виджета/шортката/уведомления. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleDeepLink(intent);
+    }
+
+    /**
+     * Deep links: только kaznachei://add с type ИЗ БЕЛОГО СПИСКА
+     * (expense|income|transfer) — DeepLinkUtil. Разбитый type молча
+     * игнорируется. Ссылка кладётся в pending моста (web потребляет после
+     * разблокировки ПИНа) и сразу доставляется событием в WebView.
+     */
+    private void handleDeepLink(Intent intent) {
+        if (intent == null || bridge == null) return;
+        String type = null;
+        Uri data = intent.getData();
+        if (data != null) {
+            if (!"kaznachei".equals(data.getScheme())) return;
+            if (!"add".equals(data.getHost())) return;
+            type = DeepLinkUtil.normalize(data.getQueryParameter("type"));
+        } else {
+            String extra = intent.getStringExtra(EXTRA_DEEP_LINK_TYPE);
+            type = DeepLinkUtil.normalize(extra);
+        }
+        if (type == null) return; // белый список type (T4.3.5)
+        bridge.offerPendingDeepLink(type);
+        deliverDeepLinkToWeb(type);
+    }
+
+    /** Доставка deep link в web-приложение событием kaznachei-deeplink. */
+    private void deliverDeepLinkToWeb(String type) {
+        // type уже нормализован белым списком — инъекция в JS невозможна.
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('kaznachei-deeplink',{detail:{type:'" + type + "'}}));",
+                        null);
+            }
+        });
     }
 
     private boolean isNightMode() {
@@ -172,6 +236,13 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // v2.0.0 (T4.1): пока показан экран ПИНа, системный «Назад» уводит
+        // приложение в фон — экран блокировки нельзя обойти и активность
+        // не завершается.
+        if (bridge != null && bridge.isLockGuardEnabled()) {
+            moveTaskToBack(true);
+            return;
+        }
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {

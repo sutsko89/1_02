@@ -4,4 +4,12 @@
     <string name="channel_updates">Обновления приложения</string>
     <string name="notification_update_ready">Обновление готово к установке</string>
     <string name="notification_update_corrupt">Обновление отклонено: не совпала контрольная сумма</string>
+    <!-- v2.0.0 (T4.3): виджет и App Shortcuts -->
+    <string name="widget_title">Свободно сегодня</string>
+    <string name="widget_no_data">Откройте приложение</string>
+    <string name="widget_period_expired">Откройте для нового периода</string>
+    <string name="widget_add">＋</string>
+    <string name="shortcut_expense">＋ Расход</string>
+    <string name="shortcut_income">＋ Доход</string>
+    <string name="shortcut_transfer">＋ Перевод</string>
 </resources>

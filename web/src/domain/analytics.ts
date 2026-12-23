@@ -328,6 +328,18 @@ export function monthlyBars(
     if (t.deletedAt) continue;
     const b = index.get(t.date.slice(0, 7));
     if (!b) continue;
+    // v2.0.0 (хвост v1.8.1): комиссия transfer считается ДО раннего выхода по
+    // txAmountInBase === null — перевод между тремя валютами без курса для
+    // основной суммы, но с вычислимой комиссией, всё равно попадает в
+    // «Комиссии переводов» месяца (раньше терялся: amount null → continue).
+    if (t.debtId == null && t.type === "transfer" && (t.feeMinor || 0) > 0) {
+      const fee = feeInBase(t, currentBase, rates);
+      if (fee !== null) {
+        b.expense += fee;
+        b.net -= fee;
+      }
+      continue; // суммы перевода (amount/toAmount) исключены из доходов/расходов
+    }
     const amount = txAmountInBase(t, currentBase, rates);
     if (amount === null) continue;
     if (t.debtId != null) continue; // долги — вне обычных доходов/расходов
@@ -337,14 +349,6 @@ export function monthlyBars(
     } else if (t.type === "expense") {
       b.expense += amount;
       b.net -= amount;
-    } else if (t.type === "transfer" && (t.feeMinor || 0) > 0) {
-      // v1.8.1 (P1.5): комиссия — независимо от txAmountInBase, по тем же
-      // трём веткам (валюта комиссии = валюта счёта-источника).
-      const fee = feeInBase(t, currentBase, rates);
-      if (fee !== null) {
-        b.expense += fee;
-        b.net -= fee;
-      }
     }
   }
   return buckets;

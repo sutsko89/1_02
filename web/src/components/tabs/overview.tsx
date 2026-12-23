@@ -8,7 +8,8 @@
  * v1.8.0: все суммы через fmtMoney (маскировка hideAmounts), tabular-nums,
  * адаптив 2 колонки на >= 1024px (T3.7).
  */
-import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTabDataReload } from "./use-tab-reload";
 import { EnrichedTx, ExchangeRate, Member } from "@/types-ui";
 import { ScopeFilter } from "@/db/schema";
 import { fmtMoney } from "@/domain/preferences";
@@ -26,6 +27,7 @@ import {
   listMembers,
   listRecurringRules,
   listTransactions,
+  loadTxSnapshot,
   nextRecurringDate,
   budgetsForMonth,
 } from "@/db/repo";
@@ -42,10 +44,13 @@ export function OverviewTab({
   hideAmounts,
   onToggleHideAmounts,
   onNavigate,
+  active,
 }: {
   hideAmounts: boolean;
   onToggleHideAmounts: () => void;
   onNavigate: (tab: "operations") => void;
+  /** v2.0.0 (B0.2): вкладка смонтирована постоянно — true только когда видима. */
+  active: boolean;
 }): ReactNode {
   const [loading, setLoading] = useState(true);
   const [scope, setScope] = useState<ScopeFilter | "">("");
@@ -59,21 +64,27 @@ export function OverviewTab({
   const [overview, setOverview] = useState<FreeToSpendResult | null>(null);
   const [upcoming, setUpcoming] = useState<Array<{ ruleId: string; date: string; description: string; amountMinor: number; currency: string; type: string }>>([]);
 
+  // v2.0.0 (B0.2): scope живёт в ref — setScope при первом открытии больше
+  // НЕ перезапускает полный проход по БД (раньше был двойной load: mount +
+  // смена scope-зависимости). Один getAll транзакций (кэш снимка) на весь load.
+  const scopeRef = useRef<ScopeFilter | "">("");
   const load = useCallback(async (scopeOverride?: ScopeFilter | "") => {
     const db = getDb();
-    const [fs, local, accs, txList, allTxIds, rules, rateList, membersList] = await Promise.all([
+    const [fs, local, accs, snapshot, rules, rateList, membersList] = await Promise.all([
       loadFamilySettings(db),
       loadLocalSettings(db),
       listAccounts(),
-      listTransactions({}),
-      listAllTransactionIds(), // v1.8.1: включая tombstones — прогноз без «воскрешения»
+      loadTxSnapshot(),
       listRecurringRules(true),
       listExchangeRates(),
       listMembers(),
     ]);
-    const effScope = (scopeOverride ?? scope) || ((fs.defaultScopeFilter as ScopeFilter) || "shared_and_mine");
+    const effScope = (scopeOverride ?? scopeRef.current) || ((fs.defaultScopeFilter as ScopeFilter) || "shared_and_mine");
+    scopeRef.current = effScope;
+    const txList = await listTransactions({}, snapshot);
+    const allTxIds = await listAllTransactionIds(snapshot);
     const today = localTodayIso();
-    const balancesMap = await balancesForAccounts(accs);
+    const balancesMap = await balancesForAccounts(accs, snapshot);
     // v1.8.1 (P0.2): monthKey РАСЧЁТНОГО периода (от дня зарплаты), а не
     // календарного месяца — иначе при зарплате > 1-го числа в начале месяца
     // бюджеты не находятся и виджет молча уходит в fallback по счетам.
@@ -120,17 +131,14 @@ export function OverviewTab({
     rows.sort((a, b) => (a.date < b.date ? -1 : 1));
     setUpcoming(rows.slice(0, 3));
     setLoading(false);
-  }, [scope]);
+  }, []);
 
   useEffect(() => {
     load().catch(() => setLoading(false));
   }, [load]);
 
-  useEffect(() => {
-    const onDataChanged = () => void load().catch(() => undefined);
-    window.addEventListener("kaznachei-data-changed", onDataChanged);
-    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
-  }, [load]);
+  // v2.0.0 (B0.2): скрытая вкладка не перезагружается — dirtyRef до показа.
+  useTabDataReload(active, load);
 
   // Общий баланс: видимые ScopeFilter счета с includeInTotal, в базовой валюте.
   // v1.8.1 (P2): счёт без курса ПРОПУСКАЕТСЯ (не умножается на 1!) и

@@ -7,7 +7,7 @@
  * Единая точка правды о «подключено ли»: LocalDeviceSettings.sync.enabled.
  */
 
-import { STORE, getOne, outboxEntries, putOne, loadLocalSettings } from "@/db/db";
+import { STORE, getOne, outboxEntries, putOne, putWithOutbox, loadLocalSettings } from "@/db/db";
 import { LocalDeviceSettings, SyncOutcome } from "@/db/schema";
 import { getBridge } from "@/domain/bridge";
 import { buildBackupJson } from "@/domain/backup";
@@ -261,14 +261,21 @@ export function createSyncController(
 /**
  * Смена текущего участника (T2.4): LocalDeviceSettings.currentMemberId
  * синхронизируется с Device.memberId этого устройства; оба ставятся в outbox.
+ *
+ * v2.0.0 (B0.1, живой тест v1.8.1): Device раньше писался putOne БЕЗ
+ * sync_outbox — смена владельца устройства не уходила на второй телефон,
+ * там устройство навсегда оставалось привязанным к старому участнику (и
+ * после переименования участника лента продолжала показывать старый бейдж).
+ * Теперь Device пишется putWithOutbox — одна транзакция [devices, sync_outbox].
  */
 export async function switchCurrentMember(db: IDBDatabase, memberId: string, deviceId: string): Promise<void> {
   const local = await loadLocalSettings(db);
   await putOne(db, STORE.localSettings, { ...local, currentMemberId: memberId });
-  const device = await getOne<Record<string, unknown>>(db, STORE.devices, deviceId);
+  const device = await getOne<{ id: string; memberId: string }>(db, STORE.devices, deviceId);
   if (device) {
     const now = new Date().toISOString();
-    await putOne(db, STORE.devices, { ...device, memberId, updatedAt: now });
+    const updated: { id: string; memberId: string; updatedAt: string } = { ...device, memberId, updatedAt: now };
+    await putWithOutbox(db, STORE.devices, updated, device.id, now);
   }
   window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
   window.dispatchEvent(new Event("kaznachei-member-changed"));

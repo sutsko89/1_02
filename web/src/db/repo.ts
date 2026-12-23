@@ -33,6 +33,7 @@ import {
   deleteKey,
   getAll,
   getOne,
+  onDataChanged,
   putMany,
   putOne,
   putManyWithOutbox,
@@ -45,6 +46,10 @@ import { localTodayIso } from "@/domain/format";
 import { pickRate, toRateLike, refreshAutoRatesFromCbr, RateFetchResult } from "@/domain/rates";
 import { debtActionFor, debtRemaining, debtTxType, isDebtClosed } from "@/domain/debts";
 import { matchesSearch } from "@/domain/search";
+// v2.0.0 (T4.2/T4.3): после мутаций операции/бюджета — пороги 80%/100%,
+// ReminderState, WidgetState (строго локально; циклический импорт безопасен —
+// вызовы только внутри функций).
+import { notifyAfterDataChange } from "@/domain/notifications";
 
 export interface RepoContext {
   deviceId: string;
@@ -237,6 +242,52 @@ export async function deleteTag(id: string): Promise<void> {
 // Transactions
 // ---------------------------------------------------------------------------
 
+/**
+ * v2.0.0 (B0.2, живой тест v1.8.1 — подвисания при переключении вкладок):
+ * кэш снимка чтения STORE.transactions. Раньше Обзор за ОДИН тап делал до
+ * 6 полных сканов ленты (2× listTransactions + 2× balancesForAccounts +
+ * 2× listAllTransactionIds), а Календарь/Цели/Статистика — по 2–3 скана.
+ *
+ * Один getAll() → и активные операции, и Set всех id ВКЛЮЧАЯ tombstones
+ * (v1.8.1 P1.4: прогноз без «воскрешения» удалённых автоплатежей), и балансы.
+ * Сброс СТРОГО по notifyDataChanged(): любой put/delete через db.ts,
+ * восстановление бэкапа и синк-пул инвалидируют кэш синхронно (onDataChanged),
+ * поэтому устареть он не может.
+ */
+export interface TxSnapshot {
+  /** Все записи, ВКЛЮЧАЯ tombstones. */
+  all: Transaction[];
+  /** Только активные (deletedAt === null) — в порядке store. */
+  active: Transaction[];
+  /** id ВСЕХ записей, включая tombstones. */
+  allIds: Set<string>;
+}
+
+let txSnapshotCache: TxSnapshot | null = null;
+
+/** Сброс кэша снимка (ручной; основной путь — подписка onDataChanged ниже). */
+export function invalidateTxSnapshot(): void {
+  txSnapshotCache = null;
+}
+
+onDataChanged(() => {
+  txSnapshotCache = null;
+});
+
+/** Единственное чтение ленты операций для всех вкладок (кэш на чтение). */
+export async function loadTxSnapshot(): Promise<TxSnapshot> {
+  if (txSnapshotCache) return txSnapshotCache;
+  const all = await getAll<Transaction>(getDb(), STORE.transactions);
+  const active: Transaction[] = [];
+  const allIds = new Set<string>();
+  for (const t of all) {
+    allIds.add(t.id);
+    if (!t.deletedAt) active.push(t);
+  }
+  txSnapshotCache = { all, active, allIds };
+  return txSnapshotCache;
+}
+
 export interface TxFilter {
   type?: "income" | "expense" | "transfer";
   categoryId?: string | null;
@@ -255,10 +306,11 @@ export interface EnrichedTx extends Transaction {
   authorName: string;
 }
 
-export async function listTransactions(filter: TxFilter = {}): Promise<EnrichedTx[]> {
+export async function listTransactions(filter: TxFilter = {}, snapshot?: TxSnapshot): Promise<EnrichedTx[]> {
   const db = getDb();
-  const [txs, cats, accs, tags, members] = await Promise.all([
-    getAll<Transaction>(db, STORE.transactions),
+  const snap = snapshot ?? (await loadTxSnapshot());
+  const [, cats, accs, tags, members] = await Promise.all([
+    Promise.resolve(snap),
     getAll<Category>(db, STORE.categories),
     getAll<Account>(db, STORE.accounts),
     getAll<Tag>(db, STORE.tags),
@@ -268,7 +320,7 @@ export async function listTransactions(filter: TxFilter = {}): Promise<EnrichedT
   const accLabel = new Map(accs.map((a) => [a.id, `${a.icon} ${a.name}`.trim()]));
   const tagName = new Map(tags.map((t) => [t.id, t.name]));
   const memberName = new Map(members.map((m) => [m.id, m.name]));
-  let items = txs.filter((t) => !t.deletedAt);
+  let items = snap.active.slice();
   if (filter.type) items = items.filter((t) => t.type === filter.type);
   if (filter.categoryId != null) items = items.filter((t) => t.categoryId === filter.categoryId);
   if (filter.accountId != null)
@@ -391,6 +443,7 @@ export async function saveTransaction(input: TxInput, existingId?: string): Prom
   } as Transaction) as Transaction;
   const savedTx = stamp(tx) as unknown as Transaction;
   await putWithOutbox(getDb(), STORE.transactions, savedTx, savedTx.id, savedTx.updatedAt);
+  notifyAfterDataChange(); // T4.2: пороги бюджета / ReminderState / WidgetState
   return savedTx;
 }
 
@@ -428,6 +481,7 @@ export async function saveManyTransactions(items: TxInput[]): Promise<Transactio
   }
   const stamped = txs.map((t) => stamp(t) as unknown as Transaction);
   await putManyWithOutbox(getDb(), STORE.transactions, stamped, (item) => (item as Transaction).updatedAt);
+  notifyAfterDataChange(); // T4.2
   return stamped;
 }
 
@@ -437,6 +491,7 @@ export async function deleteTransaction(id: string): Promise<void> {
   if (!existing) return;
   const tombstoneTx = stamp(existing, true);
   await putWithOutbox(getDb(), STORE.transactions, tombstoneTx, tombstoneTx.id, tombstoneTx.updatedAt);
+  notifyAfterDataChange(); // T4.2: пересчёт порогов после удаления
 }
 
 /** Отмена мягкого удаления (Undo свайпа, T1.6.3). */
@@ -445,6 +500,7 @@ export async function restoreTransaction(id: string): Promise<void> {
   if (!existing) return;
   const restoredTx = stamp({ ...existing }, false);
   await putWithOutbox(getDb(), STORE.transactions, restoredTx, restoredTx.id, restoredTx.updatedAt);
+  notifyAfterDataChange(); // T4.2: пересчёт порогов после Undo
 }
 
 /** Дублирование операции на сегодня (свайп вправо, T1.6.3). */
@@ -480,11 +536,22 @@ export function accountBalance(
   return domainAccountBalance(account, txs);
 }
 
-export async function balancesForAccounts(accounts: Account[]): Promise<Map<string, number>> {
-  const txs = await getAll<Transaction>(getDb(), STORE.transactions);
+/**
+ * Балансы по ГОТОВОМУ списку операций (без чтения БД). B0.2: вкладки,
+ * уже держащие снимок (loadTxSnapshot), не делают повторный getAll.
+ */
+export function balancesFromTransactions(
+  accounts: Account[],
+  txs: readonly Transaction[],
+): Map<string, number> {
   const map = new Map<string, number>();
-  for (const a of accounts) map.set(a.id, accountBalance(a, txs));
+  for (const a of accounts) map.set(a.id, accountBalance(a, txs as Transaction[]));
   return map;
+}
+
+export async function balancesForAccounts(accounts: Account[], snapshot?: TxSnapshot): Promise<Map<string, number>> {
+  const snap = snapshot ?? (await loadTxSnapshot());
+  return balancesFromTransactions(accounts, snap.all);
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +859,7 @@ export async function upsertBudget(
   } as Budget) as Budget;
   const savedBudget = stamp(budget) as unknown as Budget;
   await putWithOutbox(db, STORE.budgets, savedBudget, savedBudget.id, savedBudget.updatedAt);
+  notifyAfterDataChange(); // T4.2: пересчёт порогов после смены лимита
 }
 
 // ---------------------------------------------------------------------------
@@ -851,6 +919,38 @@ export async function saveMember(input: Partial<Member> & { id?: string }): Prom
   } as Member) as Member;
   await putWithOutbox(getDb(), STORE.members, member, member.id, member.updatedAt);
   return member;
+}
+
+/**
+ * v2.0.0 (B0.1): удаление ЛИШНЕГО участника (дубль «Я» после QR-подключения)
+ * — мягкий tombstone в sync. Защита:
+ *  - нельзя удалить СВОЙ текущий профиль (LocalDeviceSettings.currentMemberId);
+ *  - нельзя удалить ПОСЛЕДНЕГО активного участника семьи;
+ *  - нельзя удалить участника, на которого привязано АКТИВНОЕ устройство
+ *    (Device.memberId === id, !deletedAt, !isRevoked) — сначала отключите
+ *    устройство или переведите его на другой профиль.
+ */
+export async function deleteMember(id: string): Promise<void> {
+  const db = getDb();
+  const existing = await getOne<Member>(db, STORE.members, id);
+  if (!existing || existing.deletedAt) return;
+  if (ctx && id === ctx.authorId) {
+    throw new Error("Нельзя удалить текущий профиль этого устройства — сначала выберите другой");
+  }
+  const [members, devices] = await Promise.all([
+    getAll<Member>(db, STORE.members),
+    getAll<Device>(db, STORE.devices),
+  ]);
+  const activeMembers = members.filter((m) => !m.deletedAt);
+  if (activeMembers.length <= 1) {
+    throw new Error("Нельзя удалить последнего участника семьи");
+  }
+  const boundDevice = devices.find((d) => d.memberId === id && !d.deletedAt && !d.isRevoked);
+  if (boundDevice) {
+    throw new Error(`На участнике «${existing.name}» есть активное устройство «${boundDevice.label}» — отключите его или переведите на другой профиль`);
+  }
+  const tombstone = stamp(existing, true);
+  await putWithOutbox(db, STORE.members, tombstone, tombstone.id, tombstone.updatedAt);
 }
 
 export async function listDevices(): Promise<Device[]> {
@@ -1135,10 +1235,11 @@ export async function listExchangeRates(): Promise<ExchangeRate[]> {
  * ВСЕ id операций, включая tombstones (v1.8.1, P1.4): нужен прогнозу
  * (plannedOccurrences/buildMonthGrid), чтобы удалённый автоплатёж с
  * детерминированным id rec:<ruleId>:<date> не «воскресал» в прогнозе.
+ * B0.2: берётся из того же единственного чтения (кэш снимка).
  */
-export async function listAllTransactionIds(): Promise<Set<string>> {
-  const txs = await getAll<Transaction>(getDb(), STORE.transactions);
-  return new Set(txs.map((t) => t.id));
+export async function listAllTransactionIds(snapshot?: TxSnapshot): Promise<Set<string>> {
+  const snap = snapshot ?? (await loadTxSnapshot());
+  return snap.allIds;
 }
 
 /** Ручной курс: детерминированный id "rate:FROM_TO", source "manual", в sync. */

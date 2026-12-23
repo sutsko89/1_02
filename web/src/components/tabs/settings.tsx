@@ -27,7 +27,10 @@ import { fmtMoney, setHapticsEnabled, setHideAmounts } from "@/domain/preference
 import { importCsv } from "@/domain/csv";
 import { buildBackupJson, parseBackup, restoreBackup, type RestoreMode } from "@/domain/backup";
 import { localTodayIso } from "@/domain/format";
-import { saveOrDownload } from "@/domain/bridge";
+import { getBridge, saveOrDownload } from "@/domain/bridge";
+import { createPinSecret, validatePinFormat } from "@/domain/pin";
+import { pushReminderState, scheduleNotificationsPass } from "@/domain/notifications";
+import type { LocalDeviceSettings } from "@/db/schema";
 import { CATEGORY_COLORS } from "@/domain/category-visuals";
 import {
   balancesForAccounts,
@@ -93,6 +96,18 @@ export function SettingsTab(): ReactNode {
   // T3.6: курсы валют.
   const [rates, setRates] = useState<Awaited<ReturnType<typeof listExchangeRates>>>([]);
   const [ratesUpdating, setRatesUpdating] = useState(false);
+  // v2.0.0 (T4.1): «Безопасность» — строго локальные настройки блокировки.
+  const [pinEnabled, setPinEnabled] = useState(false);
+  const [hasPin, setHasPin] = useState(false);
+  const [biometricOn, setBiometricOn] = useState(false);
+  const [bioAvailable, setBioAvailable] = useState<string>("unsupported");
+  const [autoLockSec, setAutoLockSec] = useState<0 | 60 | 300>(0);
+  const [pinSetupOpen, setPinSetupOpen] = useState(false);
+  const [pin1, setPin1] = useState("");
+  const [pin2, setPin2] = useState("");
+  const [pinError, setPinError] = useState<string | null>(null);
+  // v2.0.0 (T4.2): «Уведомления» — двухканальные локальные уведомления.
+  const [reminderCfg, setReminderCfg] = useState<LocalDeviceSettings["reminderConfig"] | null>(null);
   const [manualFrom, setManualFrom] = useState("USD");
   const [manualTo, setManualTo] = useState("RUB");
   const [manualRate, setManualRate] = useState("");
@@ -117,6 +132,22 @@ export function SettingsTab(): ReactNode {
     setHapticsOn(isHapticsEnabled());
     setHideOn(isHideAmounts());
     listExchangeRates().then(setRates).catch(() => undefined);
+    // v2.0.0 (T4.1): конфиг блокировки + доступность биометрии (мост v2.0.0).
+    setPinEnabled(local.pinEnabled === true);
+    setHasPin(!!local.pin);
+    setBiometricOn(local.biometricEnabled === true);
+    setAutoLockSec((local.autoLockSeconds ?? 0) as 0 | 60 | 300);
+    setReminderCfg(local.reminderConfig ?? null);
+    const bridge = getBridge();
+    if (bridge && typeof bridge.isBiometricAvailable === "function") {
+      try {
+        setBioAvailable(bridge.isBiometricAvailable() ?? "error");
+      } catch {
+        setBioAvailable("error");
+      }
+    } else {
+      setBioAvailable("unsupported");
+    }
   }, []);
 
   useEffect(() => {
@@ -331,6 +362,96 @@ export function SettingsTab(): ReactNode {
     }
   }
 
+  // --- v2.0.0 (T4.1): Безопасность (строго локально) ---
+
+  async function enablePin(): Promise<void> {
+    const formatError = validatePinFormat(pin1);
+    if (formatError) {
+      setPinError(formatError);
+      return;
+    }
+    if (pin1 !== pin2) {
+      setPinError("ПИН не совпал — введите оба раза одинаково");
+      return;
+    }
+    try {
+      const secret = await createPinSecret(pin1);
+      await saveLocalSettings({ pin: secret, pinEnabled: true, pinFailedAttempts: 0, pinLockUntil: null });
+      setPinEnabled(true);
+      setHasPin(true);
+      setPinSetupOpen(false);
+      setPin1("");
+      setPin2("");
+      setPinError(null);
+      window.dispatchEvent(new Event("kaznachei-lock-changed"));
+      haptic();
+      toast("Блокировка включена. При утере ПИНа без биометрии сброс — только очисткой данных приложения", "success", 8000);
+    } catch (e) {
+      setPinError(e instanceof Error ? e.message : "Не удалось установить ПИН");
+    }
+  }
+
+  async function disablePin(): Promise<void> {
+    if (!(await confirmRequest({
+      title: "Отключить блокировку?",
+      message: "ПИН будет удалён, экран блокировки и биометрия перестанут работать.",
+      danger: true,
+    }))) return;
+    await saveLocalSettings({ pin: undefined, pinEnabled: false, biometricEnabled: false, pinFailedAttempts: 0, pinLockUntil: null });
+    setPinEnabled(false);
+    setHasPin(false);
+    setBiometricOn(false);
+    setPinSetupOpen(false);
+    window.dispatchEvent(new Event("kaznachei-lock-changed"));
+    toast("Блокировка отключена", "success");
+  }
+
+  async function changeAutoLock(value: string): Promise<void> {
+    const seconds = Number(value) as 0 | 60 | 300;
+    setAutoLockSec(seconds);
+    await saveLocalSettings({ autoLockSeconds: seconds });
+    toast("Автоблокировка обновлена", "success");
+  }
+
+  async function toggleBiometric(next: boolean): Promise<void> {
+    await saveLocalSettings({ biometricEnabled: next });
+    setBiometricOn(next);
+    window.dispatchEvent(new Event("kaznachei-lock-changed"));
+    if (next) toast("Биометрия включена — при входе достаточно отпечатка", "success");
+  }
+
+  // --- v2.0.0 (T4.2): Уведомления (строго локальные тумблеры, по умолчанию ВЫКЛ) ---
+
+  async function updateReminderConfig(
+    patch: Partial<NonNullable<LocalDeviceSettings["reminderConfig"]>>,
+  ): Promise<void> {
+    if (!reminderCfg) return;
+    const next = { ...reminderCfg, ...patch };
+    setReminderCfg(next);
+    await saveLocalSettings({ reminderConfig: next });
+    const bridge = getBridge();
+    const anyOn = next.budgetAlertsEnabled || next.eveningEnabled || next.recurringEnabled;
+    if (anyOn) {
+      // POST_NOTIFICATIONS (API 33+) — запрашивается при включении ПЕРВОГО тумблера.
+      if (bridge && typeof bridge.ensureNotificationsPermission === "function") {
+        try {
+          bridge.ensureNotificationsPermission();
+        } catch {
+          // старая обёртка — уведомления не критичны
+        }
+      }
+      scheduleNotificationsPass(); // T4.2/T4.3: сразу синхронизировать ReminderState/WidgetState
+    } else {
+      // Все тумблеры выключены — нативная сторона отменяет задачи WorkManager.
+      try {
+        await pushReminderState();
+      } catch {
+        // не критично
+      }
+    }
+    toast("Настройки уведомлений сохранены", "success");
+  }
+
   const sectionCls = "rounded-xl bg-surface p-4 shadow-sm";
   const inputCls =
     "w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none";
@@ -396,6 +517,196 @@ export function SettingsTab(): ReactNode {
             className="h-5 w-5 accent-emerald-600"
           />
         </label>
+      </section>
+
+      {/* v2.0.0 (T4.1): Безопасность — ПИН, автоблокировка, биометрия (локально, НЕ синхронизируется) */}
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">🔒 Безопасность</h2>
+        <p className="mb-3 text-xs text-muted">
+          Блокировка хранится только на этом устройстве и не синхронизируется. При утере ПИНа
+          без биометрии сброс — только очисткой данных приложения.
+        </p>
+        <label className="flex items-center justify-between text-sm text-main">
+          <span>
+            Блокировка при входе
+            <span className="block text-xs text-muted">ПИН 4–6 цифр при запуске и после автоблокировки</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={pinEnabled}
+            onChange={(e) => {
+              if (e.target.checked) {
+                setPinSetupOpen(true);
+                setPinError(null);
+              } else {
+                void disablePin();
+              }
+            }}
+            className="h-5 w-5 accent-emerald-600"
+          />
+        </label>
+        {pinSetupOpen && (
+          <div className="mt-3 space-y-2 rounded-lg bg-surface-2 p-3">
+            <p className="text-xs font-medium text-main">{pinEnabled ? "Смена ПИНа" : "Задайте новый ПИН"}</p>
+            <input
+              className={inputCls}
+              value={pin1}
+              onChange={(e) => setPin1(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              inputMode="numeric"
+              autoComplete="off"
+              placeholder="Новый ПИН (4–6 цифр)"
+            />
+            <input
+              className={inputCls}
+              value={pin2}
+              onChange={(e) => setPin2(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              inputMode="numeric"
+              autoComplete="off"
+              placeholder="Повторите ПИН"
+            />
+            {pinError && <p className="text-xs text-red-500">{pinError}</p>}
+            <div className="flex gap-2">
+              <button
+                onClick={() => void enablePin()}
+                className="flex-1 rounded-lg bg-emerald-600 py-2 text-sm font-semibold text-white active:bg-emerald-700"
+              >
+                Сохранить ПИН
+              </button>
+              <button
+                onClick={() => {
+                  setPinSetupOpen(false);
+                  setPin1("");
+                  setPin2("");
+                  setPinError(null);
+                }}
+                className="rounded-lg bg-surface-3 px-3 py-2 text-sm font-medium text-muted active:opacity-80"
+              >
+                Отмена
+              </button>
+            </div>
+            <p className="text-[10px] text-faint">ПИН хранится как PBKDF2-хэш (соль 16 байт, 100 000 итераций) — восстановить его нельзя.</p>
+          </div>
+        )}
+        {pinEnabled && !pinSetupOpen && (
+          <button
+            onClick={() => {
+              setPinSetupOpen(true);
+              setPinError(null);
+            }}
+            className="mt-2 w-full rounded-lg bg-surface-2 py-2 text-xs font-medium text-main active:bg-surface-3"
+          >
+            Сменить ПИН
+          </button>
+        )}
+        {pinEnabled && (
+          <>
+            <div className="mt-3">
+              <p className="mb-1 text-xs font-medium text-muted">Автоблокировка (после сворачивания)</p>
+              <Select
+                value={String(autoLockSec)}
+                onChange={(v) => void changeAutoLock(v)}
+                options={[
+                  { value: "0", label: "Сразу" },
+                  { value: "60", label: "Через 1 минуту" },
+                  { value: "300", label: "Через 5 минут" },
+                ]}
+              />
+            </div>
+            <label className="mt-3 flex items-center justify-between text-sm text-main">
+              <span>
+                Биометрия
+                <span className="block text-xs text-muted">
+                  {bioAvailable === "available"
+                    ? "разблокировка отпечатком / лицом вместо ПИНа"
+                    : bioAvailable === "none_enrolled"
+                      ? "на устройстве не настроена (Системные настройки → Биометрия)"
+                      : bioAvailable === "no_hardware" || bioAvailable === "hw_unavailable"
+                        ? "сканер недоступен на этом устройстве"
+                        : "требуется обновление APK до v2.0.0"}
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                checked={biometricOn}
+                disabled={bioAvailable !== "available"}
+                onChange={(e) => void toggleBiometric(e.target.checked)}
+                className="h-5 w-5 accent-emerald-600 disabled:opacity-40"
+              />
+            </label>
+          </>
+        )}
+      </section>
+
+      {/* v2.0.0 (T4.2): Уведомления — локальные, двухканальные (пороги бюджета
+          мгновенно через мост; вечернее/регулярные — нативный WorkManager).
+          Все тумблеры по умолчанию ВЫКЛ; в sync_outbox не кладутся. */}
+      <section className={sectionCls}>
+        <h2 className="mb-1 text-base font-semibold text-main">🔔 Уведомления</h2>
+        <p className="mb-3 text-xs text-muted">
+          Действуют только на этом устройстве и не синхронизируются. Пороги бюджета приходят
+          сразу при трате; напоминания — по расписанию через систему Android.
+        </p>
+        {reminderCfg ? (
+          <div className="space-y-3">
+            <label className="flex items-center justify-between text-sm text-main">
+              <span>
+                Пороги бюджета 80% / 100%
+                <span className="block text-xs text-muted">уведомление при приближении к лимиту и перерасходе</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={reminderCfg.budgetAlertsEnabled === true}
+                onChange={(e) => void updateReminderConfig({ budgetAlertsEnabled: e.target.checked })}
+                className="h-5 w-5 accent-emerald-600"
+              />
+            </label>
+            <label className="flex items-center justify-between text-sm text-main">
+              <span>
+                Вечернее напоминание
+                <span className="block text-xs text-muted">«запишите траты за день», если операций не было</span>
+              </span>
+              <span className="flex shrink-0 items-center gap-2">
+                <input
+                  type="time"
+                  value={reminderCfg.eveningTime || "21:00"}
+                  onChange={(e) => void updateReminderConfig({ eveningTime: e.target.value })}
+                  className="rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-sm tabular-nums text-main"
+                />
+                <input
+                  type="checkbox"
+                  checked={reminderCfg.eveningEnabled === true}
+                  onChange={(e) => void updateReminderConfig({ eveningEnabled: e.target.checked })}
+                  className="h-5 w-5 accent-emerald-600"
+                />
+              </span>
+            </label>
+            <label className="flex items-center justify-between text-sm text-main">
+              <span>
+                Регулярные платежи
+                <span className="block text-xs text-muted">напоминание о ближайших автоплатежах (горизонт 30 дней)</span>
+              </span>
+              <span className="flex shrink-0 items-center gap-2">
+                <input
+                  type="time"
+                  value={reminderCfg.recurringTime || "10:00"}
+                  onChange={(e) => void updateReminderConfig({ recurringTime: e.target.value })}
+                  className="rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-sm tabular-nums text-main"
+                />
+                <input
+                  type="checkbox"
+                  checked={reminderCfg.recurringEnabled === true}
+                  onChange={(e) => void updateReminderConfig({ recurringEnabled: e.target.checked })}
+                  className="h-5 w-5 accent-emerald-600"
+                />
+              </span>
+            </label>
+            <p className="text-[10px] text-faint">
+              Разрешение на уведомления Android 13+ запрашивается при включении первого тумблера.
+            </p>
+          </div>
+        ) : (
+          <p className="text-xs text-faint">Настройки уведомлений недоступны до инициализации устройства.</p>
+        )}
       </section>
 
       {/* T3.1: «Шаблоны и регулярные» — прежняя вкладка templates.tsx */}

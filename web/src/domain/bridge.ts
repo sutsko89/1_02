@@ -56,6 +56,59 @@ export interface KaznacheiBridge {
   gdriveAuthPoll?(): string | null;
   /** Отмена ожидания входа: "ok". */
   gdriveAuthCancel?(): string | null;
+
+  // --- v2.0.0 (T4.1): блокировка, биометрия, флаг защищённого экрана ---
+
+  /**
+   * Доступность биометрии: "available" | "none_enrolled" | "no_hardware" |
+   * "hw_unavailable" | "unsupported" | "error". null — старая обёртка.
+   */
+  isBiometricAvailable?(): string | null;
+  /** Запуск BiometricPrompt (разблокировка приложения): "ok" или текст ошибки. */
+  promptBiometric?(): string | null;
+  /** Опрос результата: {"state":"pending"|"ok"|"failed"|"error","error"?}. */
+  biometricPoll?(): string | null;
+  /**
+   * FLAG_SECURE (запрет скриншотов и превью в списке задач). Значение
+   * дублируется в native prefs и восстанавливается при следующем старте
+   * ДО показа контента: "ok".
+   */
+  setSecureFlag?(enabled: boolean): string | null;
+  /**
+   * Экран блокировки активен: системный «Назад» уводит приложение в фон
+   * (moveTaskToBack), а не в WebView и не закрывает активность: "ok".
+   */
+  setLockGuard?(enabled: boolean): string | null;
+
+  // --- v2.0.0 (T4.2): локальные уведомления ---
+
+  /**
+   * Локальное уведомление сразу (пороги бюджета 80%/100%). deepLink —
+   * optional deep link "add" (kaznachei://add?type=...). Возвращает "ok"
+   * или текст ошибки (нет разрешения POST_NOTIFICATIONS и т.п.).
+   */
+  showLocalNotification?(title: string, body: string, deepLink?: string): string | null;
+  /** Запрос разрешения POST_NOTIFICATIONS (API 33+): "granted" | "denied" | "unavailable". */
+  ensureNotificationsPermission?(): string | null;
+  /**
+   * Снимок ReminderState для нативных задач WorkManager (вечернее
+   * напоминание, регулярные платежи): JSON ReminderStateJson. Отмена задач —
+   * при выключенных тумблерах: "ok".
+   */
+  syncReminderState?(json: string): string | null;
+
+  // --- v2.0.0 (T4.3): виджет и deep links ---
+
+  /**
+   * Снимок WidgetState для Android-виджета (4×1/2×2) + суточного
+   * пересчёта WorkManager: JSON WidgetStateJson. "ok".
+   */
+  updateWidgetData?(json: string): string | null;
+  /**
+   * Невыданный deep link kaznachei://add?type=... ("expense"|"income"|
+   * "transfer") или "" (нет). Читающий — «потребляет» ссылку.
+   */
+  consumePendingDeepLink?(): string | null;
 }
 
 declare global {

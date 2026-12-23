@@ -23,7 +23,9 @@ import {
   putMany,
   putOne,
   loadLocalSettings,
+  notifyDataChanged,
 } from "@/db/db";
+import { notifyAfterDataChange } from "@/domain/notifications";
 import { LocalSyncState, LocalDeviceSettings, SyncableEntity } from "@/db/schema";
 import { decryptFromFamily, encryptForFamily, generateFamilyKey, syncAad, utf8Bytes } from "./crypto";
 import {
@@ -436,6 +438,77 @@ export async function joinFamily(deps: ConnectDeps, code: string): Promise<void>
 }
 
 /**
+ * v2.0.0 (B0.1, живой тест v1.8.1): выбор профиля после QR-подключения.
+ * Раньше UI молча выбирал локального участника со стандартным именем «Я» —
+ * в семье появлялись два участника «Я», и операции невозможно было отличить.
+ *
+ * Правила:
+ *  - если у устройства ещё НЕТ своего участника (только миграционный «Я»),
+ *    а в семье есть ДРУГИЕ участники — автоматически никого не выбираем
+ *    (selectedId = "__new__"), пользователь вводит имя или выбирает явно;
+ *  - локальный участник выбирается автоматически ТОЛЬКО если его имя не «Я»
+ *    и оно не конфликтует с чужими именами в семье;
+ *  - hint — текст подсказки (или null): пустое имя / дублирующиеся имена.
+ */
+
+export const DEFAULT_MEMBER_NAME = "Я";
+
+export interface JoinMemberLike {
+  id: string;
+  name: string;
+}
+
+export interface JoinMemberChoice {
+  /** id существующего участника или "__new__" (создать новый профиль). */
+  selectedId: string;
+  /** Показать подсказку «Задайте разные имена, чтобы отличать операции в ленте». */
+  hint: string | null;
+}
+
+/** Нормализация имени для сравнения: trim, нижний регистр, ё → е. */
+function normName(name: string): string {
+  return (name ?? "").trim().toLocaleLowerCase("ru-RU").replaceAll("ё", "е");
+}
+
+export function initialJoinMemberChoice(
+  familyMembers: readonly JoinMemberLike[],
+  localMember: JoinMemberLike | null,
+): JoinMemberChoice {
+  const others = familyMembers.filter((m) => m.id !== localMember?.id);
+  if (localMember && normName(localMember.name) !== normName(DEFAULT_MEMBER_NAME)) {
+    // Осмысленное имя (не стандартное «Я») — предлагаем свой профиль сразу.
+    const collides = others.some((m) => normName(m.name) === normName(localMember.name));
+    return { selectedId: localMember.id, hint: collides ? joinNameHint(familyMembers, localMember.id, "") : null };
+  }
+  // Локальный «Я» или участника нет: НЕ выбираем молча — пусть введёт имя
+  // или выберет существующего участника вручную.
+  const hint = familyMembers.length > 0 ? joinNameHint(familyMembers, null, "") : null;
+  return { selectedId: "__new__", hint };
+}
+
+/**
+ * Живая подсказка на экране выбора: null — всё в порядке; иначе текст
+ * «Задайте разные имена, чтобы отличать операции в ленте».
+ */
+export function joinNameHint(
+  familyMembers: readonly JoinMemberLike[],
+  selectedId: string | null,
+  newMemberName: string,
+): string | null {
+  if (selectedId === "__new__" || selectedId === null) {
+    const name = newMemberName.trim();
+    if (!name) return "Задайте разные имена, чтобы отличать операции в ленте";
+    const collides = familyMembers.some((m) => normName(m.name) === normName(name));
+    if (collides) return "Задайте разные имена, чтобы отличать операции в ленте";
+    return null;
+  }
+  const selected = familyMembers.find((m) => m.id === selectedId);
+  if (!selected) return null;
+  const collides = familyMembers.some((m) => m.id !== selectedId && normName(m.name) === normName(selected.name));
+  return collides ? "Задайте разные имена, чтобы отличать операции в ленте" : null;
+}
+
+/**
  * v1.6.1: полный Re-pull — сброс acked и snapshotN у ЛОКАЛЬНОГО состояния
  * синка (конфиг семьи и секреты не трогаем). Следующий sync перекачает
  * снапшот и все батчи заново и применит их по LWW.
@@ -755,7 +828,19 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
           };
           tx.objectStore(STORE.localSettings).put({ ...cur, sync: nextSync });
         };
-        tx.oncomplete = () => resolve();
+        tx.oncomplete = () => {
+          resolve();
+          // v2.0.0 (B0.2): pull изменил локальные данные — синхронный сброс
+          // кэша снимка транзакций + событие kaznachei-data-changed для вкладок.
+          notifyDataChanged();
+          // v2.0.0 (T4.2/T4.3): после pull — пороги бюджета 80%/100%,
+          // ReminderState и WidgetState (строго локальные снимки).
+          try {
+            notifyAfterDataChange();
+          } catch {
+            // уведомления не критичны для целостности синка
+          }
+        };
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);
       });

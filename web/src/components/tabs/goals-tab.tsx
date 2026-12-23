@@ -22,9 +22,10 @@ import { toRateLike } from "@/domain/rates";
 import { accountBalance } from "@/domain/balance";
 import { CATEGORY_COLORS } from "@/domain/category-visuals";
 import { listAccounts, listExchangeRates, listGoals, listTransactions, saveGoal, deleteGoal } from "@/db/repo";
+import { useTabDataReload } from "./use-tab-reload";
 import { loadFamilySettings } from "@/db/db";
 
-export function GoalsSection(): ReactNode {
+export function GoalsSection({ active = true }: { active?: boolean }): ReactNode {
   const [loading, setLoading] = useState(true);
   const [goals, setGoals] = useState<Goal[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -58,11 +59,8 @@ export function GoalsSection(): ReactNode {
     load().catch(() => setLoading(false));
   }, [load]);
 
-  useEffect(() => {
-    const onDataChanged = () => void load().catch(() => undefined);
-    window.addEventListener("kaznachei-data-changed", onDataChanged);
-    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
-  }, [load]);
+  // v2.0.0 (B0.2): скрытая вкладка не перезагружается — dirtyRef до показа.
+  useTabDataReload(active, load);
 
   const savingsAccounts = useMemo(() => accounts.filter((a) => a.type === "savings"), [accounts]);
 

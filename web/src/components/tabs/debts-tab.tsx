@@ -14,6 +14,7 @@
  */
 import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { confirmRequest, toast } from "@/components/feedback";
+import { useTabDataReload } from "./use-tab-reload";
 import { Account, Debt, DebtPayment } from "@/types-ui";
 import { useBackClose } from "@/domain/back-close";
 import { fmtMoney, haptic } from "@/domain/preferences";
@@ -28,7 +29,7 @@ const DIRECTION_LABELS: Record<Debt["direction"], string> = {
   i_owe: "Я должен",
 };
 
-export function DebtsSection(): ReactNode {
+export function DebtsSection({ active = true }: { active?: boolean }): ReactNode {
   const [loading, setLoading] = useState(true);
   const [debts, setDebts] = useState<Debt[]>([]);
   const [payments, setPayments] = useState<DebtPayment[]>([]);
@@ -57,11 +58,8 @@ export function DebtsSection(): ReactNode {
     load().catch(() => setLoading(false));
   }, [load]);
 
-  useEffect(() => {
-    const onDataChanged = () => void load().catch(() => undefined);
-    window.addEventListener("kaznachei-data-changed", onDataChanged);
-    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
-  }, [load]);
+  // v2.0.0 (B0.2): скрытая вкладка не перезагружается — dirtyRef до показа.
+  useTabDataReload(active, load);
 
   const byDebt = useMemo(() => {
     const map = new Map<string, DebtPayment[]>();

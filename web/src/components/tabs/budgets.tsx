@@ -22,6 +22,7 @@ import { ScopeFilter } from "@/db/schema";
 import { deleteCategory, listAccounts, listCategories, listTransactions, upsertBudget } from "@/db/repo";
 import { GoalsSection } from "./goals-tab";
 import { DebtsSection } from "./debts-tab";
+import { useTabDataReload } from "./use-tab-reload";
 import { getAll, loadFamilySettings, loadLocalSettings, STORE } from "@/db/db";
 
 const MONTH_KEYS_BACK = 12;
@@ -36,7 +37,7 @@ function monthKeyShift(monthKey: string, delta: number): string {
 
 type BudgetsSubTab = "limits" | "goals" | "debts";
 
-export function BudgetsTab(): ReactNode {
+export function BudgetsTab({ active = true }: { active?: boolean }): ReactNode {
   const [subTab, setSubTab] = useState<BudgetsSubTab>("limits");
   return (
     <div className="mx-auto max-w-md px-4 py-4 lg:max-w-5xl">
@@ -57,14 +58,14 @@ export function BudgetsTab(): ReactNode {
           </button>
         ))}
       </div>
-      {subTab === "limits" && <LimitsSection />}
-      {subTab === "goals" && <GoalsSection />}
-      {subTab === "debts" && <DebtsSection />}
+      {subTab === "limits" && <LimitsSection active={active && subTab === "limits"} />}
+      {subTab === "goals" && <GoalsSection active={active && subTab === "goals"} />}
+      {subTab === "debts" && <DebtsSection active={active && subTab === "debts"} />}
     </div>
   );
 }
 
-function LimitsSection(): ReactNode {
+function LimitsSection({ active = true }: { active?: boolean }): ReactNode {
   const [monthKey, setMonthKey] = useState(todayIso().slice(0, 7));
   const [startDay, setStartDay] = useState(1);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -161,12 +162,9 @@ function LimitsSection(): ReactNode {
     load().catch(() => undefined);
   }, [load]);
 
-  // v1.5.1: быстрый ввод «+» с любой вкладки — перечитываем данные по событию.
-  useEffect(() => {
-    const onDataChanged = () => void load().catch(() => undefined);
-    window.addEventListener("kaznachei-data-changed", onDataChanged);
-    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
-  }, [load]);
+  // v1.5.1: быстрый ввод «+» с любой вкладки; v2.0.0 (B0.2): скрытая вкладка
+  // не перезагружается — dirtyRef до показа (useTabDataReload).
+  useTabDataReload(active, load);
 
   async function saveTotalBudget(): Promise<void> {
     let amountMinor: number | null = null;

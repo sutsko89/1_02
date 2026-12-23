@@ -17,6 +17,7 @@ import { monthLabel } from "@/domain/format";
 import { buildMonthGrid, dayFacts, type CalendarDayCell } from "@/domain/calendar";
 import { toRateLike } from "@/domain/rates";
 import { listAccounts, listAllTransactionIds, listExchangeRates, listRecurringRules, listTransactions } from "@/db/repo";
+import { useTabDataReload } from "./use-tab-reload";
 import { loadFamilySettings } from "@/db/db";
 import { RecurringRule } from "@/db/schema";
 
@@ -30,7 +31,7 @@ function monthKeyShift(monthKey: string, delta: number): string {
   return `${ny}-${String(nm + 1).padStart(2, "0")}`;
 }
 
-export function CalendarTab(): ReactNode {
+export function CalendarTab({ active = true }: { active?: boolean }): ReactNode {
   const [monthKey, setMonthKey] = useState(new Date().toISOString().slice(0, 7));
   const [loading, setLoading] = useState(true);
   const [txs, setTxs] = useState<EnrichedTx[]>([]);
@@ -65,11 +66,8 @@ export function CalendarTab(): ReactNode {
     load().catch(() => setLoading(false));
   }, [load]);
 
-  useEffect(() => {
-    const onDataChanged = () => void load().catch(() => undefined);
-    window.addEventListener("kaznachei-data-changed", onDataChanged);
-    return () => window.removeEventListener("kaznachei-data-changed", onDataChanged);
-  }, [load]);
+  // v2.0.0 (B0.2): скрытая вкладка не перезагружается — dirtyRef до показа.
+  useTabDataReload(active, load);
 
   const today = useMemo(() => {
     const d = new Date();

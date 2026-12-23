@@ -18,7 +18,14 @@ import { OverviewTab } from "./tabs/overview";
 import { SettingsTab } from "./tabs/settings";
 import { SyncIndicator, SyncStatusContext } from "./tabs/sync";
 import { QuickInputSheet } from "./quick-input";
+import { LockScreen } from "./lock-screen";
 import { consumeTopHistoryEntry } from "@/domain/back-close";
+import { getBridge } from "@/domain/bridge";
+import {
+  LOCK_HIDDEN_AT_KEY,
+  shouldLockOnVisible,
+  type PinSecret,
+} from "@/domain/pin";
 import { setHapticsEnabled, setHideAmounts, haptic } from "@/domain/preferences";
 import {
   ensureMigrated,
@@ -58,9 +65,127 @@ export function App(): ReactNode {
   const [opsPreset, setOpsPreset] = useState<OperationsPreset | null>(null);
   const themeRef = useRef<Theme>("system");
   const [migrationBanner, setMigrationBanner] = useState(false);
+  // v2.0.0 (B0.2, keep-alive вкладок): посещённые вкладки остаются смонтированными
+  // и скрываются через className "hidden" — переключение становится мгновенным,
+  // без повторного монтирования и прохода по БД. Первый маунт — ленивый.
+  const visitedTabsRef = useRef<Set<TabKey>>(new Set(["overview"]));
+  // v2.0.0 (B0.2): программный back() при возврате на «Обзор» — не ждать
+  // асинхронный popstate (при быстрых тапах он «догонял» другую вкладку
+  // и сбрасывал её на «Обзор», вызывая фризы WebView).
+  const expectedPopRef = useRef(false);
+  const tabRef = useRef<TabKey>(tab);
+  tabRef.current = tab;
+  // v2.0.0 (T4.1): экран блокировки (ПИН/биометрия) — строго локальная защита.
+  const [locked, setLocked] = useState(false);
+  // v2.0.0 (T4.3): deep link kaznachei://add?type=... — быстрый ввод нужного типа.
+  const [quickType, setQuickType] = useState<"expense" | "income" | "transfer">("expense");
+  const [lockConfig, setLockConfig] = useState<{
+    pin: PinSecret | null;
+    biometricEnabled: boolean;
+    lockUntil: string | null;
+    failedAttempts: number;
+  } | null>(null);
+
+  /** Быстрый ввод из deep link (виджет/шорткат/уведомление, T4.3). */
+  const openQuick = useCallback((type: "expense" | "income" | "transfer") => {
+    haptic();
+    setQuickType(type);
+    setQuickOpen(true);
+  }, []);
+
+  /** Разблокировка: сброс счётчика уже сделан на экране ПИНа; затем — pending deep link. */
+  const unlockApp = useCallback(() => {
+    setLocked(false);
+    try {
+      const bridge = getBridge();
+      if (bridge && typeof bridge.consumePendingDeepLink === "function") {
+        const pending = bridge.consumePendingDeepLink();
+        if (pending === "expense" || pending === "income" || pending === "transfer") {
+          setTimeout(() => openQuick(pending), 150);
+        }
+      }
+    } catch {
+      // мост отсутствует — deep link недоступен
+    }
+  }, [openQuick]);
+
+  const lockedRef = useRef(false);
+  useEffect(() => {
+    lockedRef.current = locked;
+  }, [locked]);
+
+  // T4.3: deep link доставляется нативно событием kaznachei-deeplink
+  // (onCreate/onNewIntent). Пока экран ПИНа активен — игнорируем: pending
+  // останется в мосте и откроется после разблокировки.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onDeeplink = (e: Event) => {
+      const detail = (e as CustomEvent<{ type?: string }>).detail;
+      const type = detail?.type;
+      if (type !== "expense" && type !== "income" && type !== "transfer") return;
+      if (lockedRef.current) return;
+      const bridge = getBridge();
+      if (bridge && typeof bridge.consumePendingDeepLink === "function") {
+        try {
+          bridge.consumePendingDeepLink();
+        } catch {
+          // не критично
+        }
+      }
+      openQuick(type);
+    };
+    window.addEventListener("kaznachei-deeplink", onDeeplink);
+    return () => window.removeEventListener("kaznachei-deeplink", onDeeplink);
+  }, [openQuick]);
+
+  // T4.1: FLAG_SECURE — запрет скриншотов/превью при включённой блокировке;
+  // восстановление на старте до показа контента (нативно читает pref).
+  const applySecureFlag = useCallback((enabled: boolean) => {
+    const bridge = getBridge();
+    if (bridge && typeof bridge.setSecureFlag === "function") {
+      try {
+        bridge.setSecureFlag(enabled);
+      } catch {
+        // не критично — защита экрана может отсутствовать
+      }
+    }
+  }, []);
+
+  // v2.0.0 (T4.1): перечитать конфиг блокировки из IndexedDB (visibilitychange,
+  // «kaznachei-lock-changed»). Возвращает актуальный local (или null).
+  const applyLockConfig = useCallback(async (): Promise<{ pinEnabled: boolean; pin: PinSecret | null; autoLockSeconds: number } | null> => {
+    try {
+      const { loadLocalSettings } = await import("@/db/db");
+      const local = await loadLocalSettings(globalThis.__kaznacheiDb!);
+      setLockConfig({
+        pin: local.pin ?? null,
+        biometricEnabled: local.biometricEnabled === true,
+        lockUntil: local.pinLockUntil ?? null,
+        failedAttempts: local.pinFailedAttempts ?? 0,
+      });
+      applySecureFlag(local.pinEnabled === true && !!local.pin);
+      if (!local.pinEnabled || !local.pin) setLocked(false);
+      return { pinEnabled: local.pinEnabled === true, pin: local.pin ?? null, autoLockSeconds: local.autoLockSeconds ?? 0 };
+    } catch {
+      return null;
+    }
+  }, [applySecureFlag]);
+
+  // T4.1: пока экран блокировки показан — системный «Назад» уводит
+  // приложение в фон (нативный lockGuard), а не в WebView.
+  useEffect(() => {
+    const bridge = getBridge();
+    if (!bridge || typeof bridge.setLockGuard !== "function") return;
+    try {
+      bridge.setLockGuard(locked);
+    } catch {
+      // старая обёртка — пропускаем
+    }
+  }, [locked]);
 
   useEffect(() => {
     let cancelled = false;
+    let lockedOnStart = false; // v2.0.0 (T4.3): cold-start deep link при блокировке
     void (async () => {
       try {
         const db = await openDb();
@@ -78,6 +203,26 @@ export function App(): ReactNode {
         setHapticsEnabled(local.hapticsEnabled !== false);
         setHideAmounts(local.hideAmounts);
         setHideAmountsState(local.hideAmounts);
+        // v2.0.0 (T4.1): конфиг блокировки + решение об автоблокировке.
+        // Если APK был убит системой в свёрнутом виде, момент скрытия
+        // сохранён в localStorage (LOCK_HIDDEN_AT_KEY) — решаем при старте.
+        setLockConfig({
+          pin: local.pin ?? null,
+          biometricEnabled: local.biometricEnabled === true,
+          lockUntil: local.pinLockUntil ?? null,
+          failedAttempts: local.pinFailedAttempts ?? 0,
+        });
+        applySecureFlag(local.pinEnabled === true && !!local.pin);
+        try {
+          const hiddenAtRaw = window.localStorage.getItem(LOCK_HIDDEN_AT_KEY);
+          if (local.pinEnabled && local.pin && shouldLockOnVisible(hiddenAtRaw ? Number(hiddenAtRaw) : null, local.autoLockSeconds ?? 0, Date.now())) {
+            setLocked(true);
+            lockedOnStart = true;
+          }
+          if (hiddenAtRaw !== null) window.localStorage.removeItem(LOCK_HIDDEN_AT_KEY);
+        } catch {
+          // localStorage недоступен — автоблокировка работает в рамках сессии
+        }
         // Этап 2 (T2.3/T2.6): контроллер синка — старт, триггеры, статус для индикатора.
         const controller = createSyncController(db, (st) => setSyncStatus(st));
         setActiveSyncController(controller);
@@ -124,6 +269,29 @@ export function App(): ReactNode {
           console.warn("recurring processing failed:", e);
         }
         if (cancelled) return;
+        // v2.0.0 (T4.2/T4.3): после старта — пороги бюджета, ReminderState,
+        // WidgetState (строго локальные снимки на нативную сторону).
+        try {
+          const { runNotificationsPass } = await import("@/domain/notifications");
+          void runNotificationsPass();
+        } catch {
+          // не критично
+        }
+        // v2.0.0 (T4.3): холодный старт из шортката/виджета — pending deep link.
+        // При автоблокировке НЕ потребляем: ссылка откроется после разблокировки.
+        if (!lockedOnStart) {
+          try {
+            const bridge = getBridge();
+            if (bridge && typeof bridge.consumePendingDeepLink === "function") {
+              const pending = bridge.consumePendingDeepLink();
+              if (pending === "expense" || pending === "income" || pending === "transfer") {
+                setTimeout(() => openQuick(pending), 400);
+              }
+            }
+          } catch {
+            // не критично
+          }
+        }
         setRecurringCreated(created);
         setSnapshotAvailable(migration.snapshotAvailable);
         setMigrationBanner(migration.migrated);
@@ -137,6 +305,8 @@ export function App(): ReactNode {
     return () => {
       cancelled = true;
     };
+    // applySecureFlag стабилен (useCallback []); монтирование — один раз.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -144,6 +314,46 @@ export function App(): ReactNode {
       navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("SW registration failed:", e));
     }
   }, []);
+
+  // v2.0.0 (T4.1): автоблокировка по visibilitychange («Сразу»/«1 мин»/«5 мин»).
+  useEffect(() => {
+    if (!ready || typeof document === "undefined") return;
+    const onVis = () => {
+      if (document.visibilityState === "hidden") {
+        try {
+          window.localStorage.setItem(LOCK_HIDDEN_AT_KEY, String(Date.now()));
+        } catch {
+          // без localStorage автоблокировка считается только в рамках сессии
+        }
+        return;
+      }
+      let hiddenAt: number | null = null;
+      try {
+        const raw = window.localStorage.getItem(LOCK_HIDDEN_AT_KEY);
+        hiddenAt = raw === null ? null : Number(raw);
+        window.localStorage.removeItem(LOCK_HIDDEN_AT_KEY);
+      } catch {
+        hiddenAt = null;
+      }
+      void (async () => {
+        const cfg = await applyLockConfig();
+        if (cfg && cfg.pinEnabled && cfg.pin && shouldLockOnVisible(hiddenAt, cfg.autoLockSeconds, Date.now())) {
+          setLocked(true);
+        }
+      })();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [ready, applyLockConfig]);
+
+  // v2.0.0 (T4.1): настройки «Безопасности» сообщают об изменении конфига.
+  useEffect(() => {
+    const onLockChanged = () => {
+      void applyLockConfig();
+    };
+    window.addEventListener("kaznachei-lock-changed", onLockChanged);
+    return () => window.removeEventListener("kaznachei-lock-changed", onLockChanged);
+  }, [applyLockConfig]);
 
   // T3.7.3: системный «Назад» — шторки/диалоги (back-close) → вкладка →
   // «Обзор» → выход. Для не-«Обзор» вкладок держим ОДНУ history-запись;
@@ -161,6 +371,18 @@ export function App(): ReactNode {
       // здесь (шторки уже закрыты).
       if (!st?.kaznacheiTab && !st?.kaznacheiSheet) {
         tabHistoryEntry = false;
+        if (expectedPopRef.current) {
+          // Программный back() от switchTab("overview"): вкладка уже выставлена
+          // синхронно — popstate только сбрасывает запись. Самолечение стека:
+          // если пользователь успел уйти на другую вкладку, пока back() летел,
+          // восстанавливаем свою history-запись (системный «Назад» работает).
+          expectedPopRef.current = false;
+          if (tabRef.current !== "overview") {
+            tabHistoryEntry = true;
+            window.history.pushState({ kaznacheiTab: `kaznacheiTab:${++tabHistorySeq}` }, "");
+          }
+          return;
+        }
         setTab((prev) => (prev === "overview" ? prev : "overview"));
       }
     };
@@ -168,12 +390,18 @@ export function App(): ReactNode {
     return () => window.removeEventListener("popstate", onPop);
   }, [ready, tab]);
 
-  /** Переход по вкладкам: с не-«Обзор» съедаем свою history-запись. */
+  /**
+   * Переход по вкладкам (v2.0.0, B0.2): setTab СИНХРОННО; свою history-запись
+   * съедаем программно с expectedPopRef — асинхронный popstate не управляет
+   * вкладкой. Быстрые тапы между вкладками не фризят WebView.
+   */
   const switchTab = useCallback((next: TabKey) => {
     if (next === tab) return;
+    visitedTabsRef.current.add(next);
     if (next === "overview" && tabHistoryEntry) {
-      consumeTopHistoryEntry(); // popstate вернёт на «Обзор» (уже цель)
-      return;
+      expectedPopRef.current = true;
+      tabHistoryEntry = false;
+      consumeTopHistoryEntry();
     }
     setTab(next);
   }, [tab]);
@@ -193,6 +421,9 @@ export function App(): ReactNode {
       try {
         const { saveLocalSettings } = await import("@/db/repo");
         await saveLocalSettings({ hideAmounts: next });
+        // v2.0.0 (T4.2/T4.3): hideAmounts влияет на тексты пушей и виджета.
+        const { scheduleNotificationsPass } = await import("@/domain/notifications");
+        scheduleNotificationsPass();
       } catch {
         // настройка не критична для данных
       }
@@ -236,6 +467,23 @@ export function App(): ReactNode {
           <p className="text-sm text-muted">Казначей загружается…</p>
         </div>
       </div>
+    );
+  }
+
+  // v2.0.0 (T4.1): экран блокировки ПОЛНОСТЬЮ заменяет интерфейс — обойти
+  // нельзя, пока не введён ПИН или не пройдена биометрия.
+  if (locked && lockConfig?.pin) {
+    return (
+      <>
+        <LockScreen
+          pin={lockConfig.pin}
+          biometricEnabled={lockConfig.biometricEnabled}
+          initialLockUntil={lockConfig.lockUntil}
+          initialFailedAttempts={lockConfig.failedAttempts}
+          onUnlock={unlockApp}
+        />
+        <ToastHost />
+      </>
     );
   }
 
@@ -327,14 +575,25 @@ export function App(): ReactNode {
           </div>
         )}
 
+        {/* v2.0.0 (B0.2, keep-alive): посещённые вкладки смонтированы постоянно
+            (скрытые — display:none). Скрытая вкладка не перезагружается по
+            kaznachei-data-changed (useTabDataReload ставит dirtyRef). */}
         <main className="no-scrollbar flex-1 overflow-y-auto pb-24 lg:pb-6">
-          {tab === "overview" && (
-            <OverviewTab hideAmounts={hideAmounts} onToggleHideAmounts={toggleHideAmounts} onNavigate={() => switchTab("operations")} />
-          )}
-          {tab === "operations" && <OperationsTab preset={opsPreset} hideAmounts={hideAmounts} />}
-          {tab === "analytics" && <AnalyticsTab onDrill={drillToOperations} />}
-          {tab === "budgets" && <BudgetsTab />}
-          {tab === "settings" && <SettingsTab />}
+          {(
+            [
+              ["overview", <OverviewTab key="overview" hideAmounts={hideAmounts} onToggleHideAmounts={toggleHideAmounts} onNavigate={() => switchTab("operations")} active={tab === "overview"} />],
+              ["operations", <OperationsTab key="operations" preset={opsPreset} hideAmounts={hideAmounts} active={tab === "operations"} />],
+              ["analytics", <AnalyticsTab key="analytics" onDrill={drillToOperations} active={tab === "analytics"} />],
+              ["budgets", <BudgetsTab key="budgets" active={tab === "budgets"} />],
+              ["settings", <SettingsTab key="settings" />],
+            ] as Array<[TabKey, ReactNode]>
+          )
+            .filter(([key]) => visitedTabsRef.current.has(key))
+            .map(([key, node]) => (
+              <div key={key} className={tab === key ? "block" : "hidden"}>
+                {node}
+              </div>
+            ))}
         </main>
 
         {/* FAB быстрого ввода (T1.3): ввод траты за 2 тапа. На «Настройках» скрыт
@@ -367,7 +626,7 @@ export function App(): ReactNode {
           ))}
         </nav>
       </div>
-      <QuickInputSheet open={quickOpen} onClose={() => setQuickOpen(false)} onSaved={reloadAfterQuickSave} />
+      <QuickInputSheet key={quickType} open={quickOpen} onClose={() => setQuickOpen(false)} onSaved={reloadAfterQuickSave} defaultType={quickType} />
       <ConfirmHost />
       <ChoiceHost />
       <ToastHost />

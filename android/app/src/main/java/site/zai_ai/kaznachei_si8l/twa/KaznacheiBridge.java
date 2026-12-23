@@ -11,12 +11,16 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.util.Base64;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.widget.Toast;
 
+import androidx.biometric.BiometricManager;
+import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
 
 import java.io.ByteArrayOutputStream;
+import java.util.concurrent.Executor;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -116,6 +120,32 @@ public class KaznacheiBridge {
 
     private final MainActivity activity;
     private PendingSave pendingSave;
+
+    // ------------------------------------------------------------------
+    // v2.0.0 (T4.1): блокировка приложения — ПИН/биометрия/FLAG_SECURE
+    // ------------------------------------------------------------------
+
+    /** v2.0.0: отдельные native-настройки (FLAG_SECURE и т.п.) — plain prefs. */
+    public static final String NATIVE_PREFS = "kaznachei_native";
+    public static final String KEY_SECURE_FLAG = "secure_flag_enabled";
+
+    /** Пока true — системный «Назад» уводит приложение в фон (экран ПИНа нельзя обойти). */
+    private volatile boolean lockGuardEnabled;
+    /** T4.3: невыданный deep link type ("expense"|"income"|"transfer" или ""). */
+    private volatile String pendingDeepLink = "";
+
+    /** Вызывается нативно из MainActivity при kaznachei://add?type=... (белый список уже проверен). */
+    void offerPendingDeepLink(String type) {
+        pendingDeepLink = type == null ? "" : type;
+    }
+    /** Состояние BiometricPrompt: pending | ok | failed | error (для biometricPoll). */
+    private volatile String biometricState = "pending";
+    private volatile String biometricError;
+
+    /** Для MainActivity.onBackPressed (package-private). */
+    boolean isLockGuardEnabled() {
+        return lockGuardEnabled;
+    }
     /** v1.6.1: кеш OkHttp-клиента WebDAV (пересоздаётся при смене кред). */
     private WebDavClient webDavClient;
     private String webDavCreds;
@@ -197,14 +227,23 @@ public class KaznacheiBridge {
      * JavaBridge — блокирующий HTTP допустим, таймауты ограничивают ожидание.
      * Возвращает текст файла или null (не https / не allowlist / сеть / > 1 МБ).
      */
+    /**
+     * v2.0.0: allowlist fetchText вынесен в статический метод — JVM-тест
+     * KaznacheiBridgeAllowlistTest проверяет РАЗДЕЛЬНЫЕ списки (checksums.txt
+     * релизов github.com и авто-курсы ЦБ РФ cbr-xml-daily.ru) без сети.
+     */
+    static boolean isFetchUrlAllowed(String url) {
+        if (url == null) return false;
+        return url.startsWith(ALLOWED_UPDATE_PREFIX) || url.startsWith(CBR_RATES_PREFIX);
+    }
+
     @JavascriptInterface
     public String fetchText(String url) {
         if (url == null || !url.startsWith("https://")) return null;
         // v1.8.0 (T3.6.1): два РАЗДЕЛЬНЫХ allowlist — checksums.txt релизов
         // (github.com) и авто-курсы ЦБ РФ (cbr-xml-daily.ru). Прочие домены
         // по-прежнему запрещены.
-        boolean allowed = url.startsWith(ALLOWED_UPDATE_PREFIX) || url.startsWith(CBR_RATES_PREFIX);
-        if (!allowed) {
+        if (!isFetchUrlAllowed(url)) {
             return null;
         }
         HttpURLConnection connection = null;
@@ -758,5 +797,258 @@ public class KaznacheiBridge {
         byte[] a = (expected == null ? "" : expected).getBytes(StandardCharsets.US_ASCII);
         byte[] b = (actual == null ? "" : actual).getBytes(StandardCharsets.US_ASCII);
         return MessageDigest.isEqual(a, b);
+    }
+
+    // ------------------------------------------------------------------
+    // v2.0.0 (T4.1): JS-мост — биометрия, FLAG_SECURE, lockGuard
+    // ------------------------------------------------------------------
+
+    /**
+     * Доступность биометрии (androidx.biometric, API 24+): "available" |
+     * "none_enrolled" | "no_hardware" | "hw_unavailable" | "unsupported" | "error".
+     * Аккуратная обработка API < 30: BiometricManager библиотеки работает через
+     * FingerprintManagerCompat на старых версиях.
+     */
+    @JavascriptInterface
+    public String isBiometricAvailable() {
+        try {
+            if (Build.VERSION.SDK_INT < 24) return "unsupported";
+            BiometricManager manager = BiometricManager.from(activity);
+            int can = manager.canAuthenticate();
+            switch (can) {
+                case BiometricManager.BIOMETRIC_SUCCESS:
+                    return "available";
+                case BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED:
+                    return "none_enrolled";
+                case BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE:
+                    return "no_hardware";
+                case BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE:
+                    return "hw_unavailable";
+                default:
+                    return "error";
+            }
+        } catch (Exception e) {
+            return "error";
+        }
+    }
+
+    /**
+     * Запуск BiometricPrompt для разблокировки приложения. Результат — через
+     * biometricPoll(): {"state":"pending"|"ok"|"failed"|"error","error"?}.
+     * API 30+: BIOMETRIC_WEAK | DEVICE_CREDENTIAL (fallback на системный ПИН).
+     * API 24–29: BIOMETRIC_WEAK + negative button «Отмена» (комбинация с
+     * DEVICE_CREDENTIAL на этих уровнях не поддерживается).
+     */
+    @JavascriptInterface
+    public String promptBiometric() {
+        if (Build.VERSION.SDK_INT < 24) return "Биометрия недоступна (нужен Android 7.0+)";
+        String availability = isBiometricAvailable();
+        boolean canFallbackToDeviceCredential = Build.VERSION.SDK_INT >= 30;
+        if (!"available".equals(availability) && !canFallbackToDeviceCredential) {
+            return "Биометрия не настроена на этом устройстве — введите ПИН";
+        }
+        biometricState = "pending";
+        biometricError = null;
+        try {
+            activity.runOnUiThread(() -> {
+                try {
+                    Executor executor = ContextCompat.getMainExecutor(activity);
+                    BiometricPrompt prompt = new BiometricPrompt(activity, executor, biometricCallback);
+                    BiometricPrompt.PromptInfo.Builder builder = new BiometricPrompt.PromptInfo.Builder()
+                            .setTitle("Разблокировка «Казначея»")
+                            .setSubtitle("Подтвердите вход в приложение");
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        builder.setAllowedAuthenticators(
+                                BiometricManager.Authenticators.BIOMETRIC_WEAK
+                                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+                    } else {
+                        builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                                .setNegativeButtonText("Отмена");
+                    }
+                    prompt.authenticate(builder.build());
+                } catch (Exception e) {
+                    biometricState = "error";
+                    biometricError = e.getMessage() == null ? "Не удалось запустить биометрию" : e.getMessage();
+                }
+            });
+            return "ok";
+        } catch (Exception e) {
+            biometricState = "error";
+            biometricError = e.getMessage() == null ? "Не удалось запустить биометрию" : e.getMessage();
+            return "error";
+        }
+    }
+
+    private final BiometricPrompt.AuthenticationCallback biometricCallback =
+            new BiometricPrompt.AuthenticationCallback() {
+                @Override
+                public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                    biometricState = "ok";
+                    biometricError = null;
+                }
+
+                @Override
+                public void onAuthenticationError(int errorCode, CharSequence errString) {
+                    // Отмена пользователем / negative button — «failed» (можно повторить),
+                    // прочие (нет биометрии, ошибка датчика, блокировка) — «error».
+                    if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                            || errorCode == BiometricPrompt.ERROR_USER_CANCELED) {
+                        biometricState = "failed";
+                    } else {
+                        biometricState = "error";
+                    }
+                    biometricError = errString == null ? null : errString.toString();
+                }
+            };
+
+    /** Опрос результата биометрии: {"state":"pending"|"ok"|"failed"|"error","error"?}. */
+    @JavascriptInterface
+    public String biometricPoll() {
+        try {
+            org.json.JSONObject json = new org.json.JSONObject();
+            json.put("state", biometricState);
+            if (biometricError != null) json.put("error", biometricError);
+            return json.toString();
+        } catch (Exception e) {
+            return "{\"state\":\"pending\"}";
+        }
+    }
+
+    /**
+     * FLAG_SECURE (T4.1): запрет скриншотов и превью в списке задач при
+     * включённой блокировке. Значение дублируется в NATIVE_PREFS и
+     * восстанавливается MainActivity.onCreate ДО показа контента.
+     */
+    @JavascriptInterface
+    public String setSecureFlag(final boolean enabled) {
+        activity.getSharedPreferences(NATIVE_PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_SECURE_FLAG, enabled).apply();
+        activity.runOnUiThread(() -> {
+            if (enabled) {
+                activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            } else {
+                activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+        });
+        return "ok";
+    }
+
+    /**
+     * Экран блокировки активен (T4.1): системный «Назад» уводит приложение
+     * в фон (moveTaskToBack), экран ПИНа нельзя обойти.
+     */
+    @JavascriptInterface
+    public String setLockGuard(final boolean enabled) {
+        lockGuardEnabled = enabled;
+        return "ok";
+    }
+
+    // ------------------------------------------------------------------
+    // v2.0.0 (T4.2): локальные уведомления (двухканальная архитектура)
+    // ------------------------------------------------------------------
+
+    /**
+     * Мгновенное локальное уведомление (пороги бюджета 80%/100% после мутаций
+     * и синк-пула). deepLink — type kaznachei://add (пустая строка — просто
+     * открыть приложение). При hideAmounts web присылает текст БЕЗ сумм.
+     * Возвращает "ok" или текст ошибки (нет разрешения POST_NOTIFICATIONS).
+     */
+    @JavascriptInterface
+    public String showLocalNotification(String title, String body, String deepLink) {
+        if (title == null || body == null) return "Некорректные параметры уведомления";
+        try {
+            if (!LocalNotifications.canPost(activity)) {
+                return "Нет разрешения на уведомления (Android 13+)";
+            }
+            String type = DeepLinkUtil.normalize(deepLink);
+            int id = (int) (System.currentTimeMillis() / 1000L);
+            LocalNotifications.show(activity, LocalNotifications.CHANNEL_BUDGET, id,
+                    title, body, type == null ? "" : type);
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка уведомления: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Разрешение POST_NOTIFICATIONS (API 33+) — вызывается web при включении
+     * ПЕРВОГО тумблера уведомлений. Возвращает "granted" | "requested" | "unavailable".
+     */
+    @JavascriptInterface
+    public String ensureNotificationsPermission() {
+        try {
+            if (Build.VERSION.SDK_INT < 33) return "granted";
+            if (ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return "granted";
+            }
+            activity.runOnUiThread(() ->
+                    activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2003));
+            return "requested";
+        } catch (Exception e) {
+            return "unavailable";
+        }
+    }
+
+    /**
+     * Снимок ReminderState (T4.2 канал 2) → SharedPreferences + расписание
+     * WorkManager (вечернее напоминание, регулярные платежи). Выключенные
+     * тумблеры отменяют соответствующие задачи. Строго локально.
+     */
+    @JavascriptInterface
+    public String syncReminderState(String json) {
+        try {
+            if (json == null || json.isEmpty()) {
+                androidx.work.WorkManager.getInstance(activity).cancelUniqueWork(ReminderScheduler.WORK_EVENING);
+                androidx.work.WorkManager.getInstance(activity).cancelUniqueWork(ReminderScheduler.WORK_RECURRING);
+                return "ok";
+            }
+            ReminderScheduler.apply(activity, json);
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка ReminderState: " + e.getMessage();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v2.0.0 (T4.3): виджет и deep links
+    // ------------------------------------------------------------------
+
+    /**
+     * Снимок WidgetState → SharedPreferences + перерисовка виджета.
+     * WorkManager не видит IndexedDB — данные приходят только через мост.
+     */
+    @JavascriptInterface
+    public String updateWidgetData(String json) {
+        if (json == null) return "Некорректный WidgetState";
+        try {
+            WidgetUpdater.storeAndRender(activity, json);
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка WidgetState: " + e.getMessage();
+        }
+    }
+
+    /** Принудительная перерисовка виджета из сохранённого снимка (для отладки). */
+    @JavascriptInterface
+    public String refreshWidget() {
+        try {
+            WidgetUpdater.recalcAndUpdate(activity);
+            return "ok";
+        } catch (Exception e) {
+            return "Ошибка WidgetState: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Невыданный deep link kaznachei://add?type=... — читающий ПОТРЕБЛЯЕТ
+     * ссылку. Пустая строка — нет ссылки. Пока экран ПИНа активен, web не
+     * читает pending (ссылка откроет форму только после разблокировки).
+     */
+    @JavascriptInterface
+    public String consumePendingDeepLink() {
+        String type = pendingDeepLink;
+        pendingDeepLink = "";
+        return type;
     }
 }
