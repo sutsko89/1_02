@@ -859,10 +859,10 @@ public class KaznacheiBridge {
                             .setSubtitle("Подтвердите вход в приложение");
                     if (Build.VERSION.SDK_INT >= 30) {
                         builder.setAllowedAuthenticators(
-                                BiometricPrompt.AUTHENTICATOR_BIOMETRIC_WEAK
-                                        | BiometricPrompt.AUTHENTICATOR_DEVICE_CREDENTIAL);
+                                BiometricManager.Authenticators.BIOMETRIC_WEAK
+                                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
                     } else {
-                        builder.setAllowedAuthenticators(BiometricPrompt.AUTHENTICATOR_BIOMETRIC_WEAK)
+                        builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
                                 .setNegativeButtonText("Отмена");
                     }
                     prompt.authenticate(builder.build());
