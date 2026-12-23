@@ -46,6 +46,8 @@ function tx(partial: Partial<AlertTxLike>): AlertTxLike {
     feeMinor: partial.feeMinor ?? 0,
     categoryId: partial.categoryId ?? "cat-1",
     deletedAt: null,
+    // v2.1.0 (A6): долги/возвраты исключаются из порогов.
+    debtId: null,
     ...partial,
   };
 }

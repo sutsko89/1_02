@@ -46,6 +46,8 @@ export interface AlertTxLike {
   feeMinor: number;
   categoryId: string | null;
   deletedAt: string | null;
+  /** v2.1.0 (A6): долги/возвраты исключаются из порогов (spentForBudget). */
+  debtId: string | null;
 }
 
 export interface BudgetAlert {

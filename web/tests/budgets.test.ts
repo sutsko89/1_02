@@ -20,6 +20,7 @@ const tx = (p: {
   feeMinor?: number;
   deletedAt?: string | null;
   categoryId?: string | null;
+  debtId?: string | null;
 }) => ({
   id: p.id ?? "tx",
   type: p.type ?? "expense",
@@ -30,6 +31,7 @@ const tx = (p: {
   feeMinor: p.feeMinor ?? 0,
   deletedAt: p.deletedAt ?? null,
   categoryId: p.categoryId === undefined ? "cat-1" : p.categoryId,
+  debtId: p.debtId ?? null,
 });
 
 describe("getBudgetPeriod (T1.5.1)", () => {
@@ -143,6 +145,20 @@ describe("spentForBudget: фильтр по категории (v1.5.1 P0)", () 
     const res = spentForBudget(txs, { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: "RUB" }, []);
     expect(res.spent).toBe(0);
     expect(res.skipped).toBe(1);
+  });
+
+  // v2.1.0 (A6): долги/возвраты (debtId != null) — вне обычных расходов,
+  // единое правило с overview.ts:204 и analytics.ts.
+  it("A6: платёж по долгу не попадает в категориальный бюджет и __total__", () => {
+    const debtTx = tx({ id: "d", amountMinor: 60000, debtId: "debt-1" });
+    const txs = [tx({ id: "a", amountMinor: 20000 }), debtTx];
+    expect(spentForBudget(txs, { categoryId: "cat-1", currency: "RUB" }).spent).toBe(20000);
+    expect(spentForBudget(txs, { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: "RUB" }).spent).toBe(20000);
+  });
+
+  it("A6: комиссия долгового перевода не попадает в __total__", () => {
+    const txs = [tx({ id: "a", amountMinor: 10000 }), tx({ id: "d", type: "transfer", amountMinor: 100000, feeMinor: 5000, debtId: "debt-1" })];
+    expect(spentForBudget(txs, { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: "RUB" }).spent).toBe(10000);
   });
 });
 
