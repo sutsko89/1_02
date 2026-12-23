@@ -195,6 +195,14 @@ export function createFetchTransport(credsBase64: string): SyncTransport {
 // PROPFIND: разбор списка файлов каталога
 // ---------------------------------------------------------------------------
 
+/** Code point XML-сущности; вне 0..0x10FFFF — пустая строка (без RangeError). */
+function xmlCodePoint(cp: number): string {
+  // v2.1.2 (P3): String.fromCodePoint на cp > 0x10FFFF бросал RangeError —
+  // битая XML-сущность в href роняла разбор всего PROPFIND.
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return "";
+  return String.fromCodePoint(cp);
+}
+
 /** Раскрывает XML-сущности, встречающиеся в href Диска. */
 function xmlUnescape(s: string): string {
   return s
@@ -202,7 +210,10 @@ function xmlUnescape(s: string): string {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
+    // v2.1.2 (P3): диапазон code point проверяется + поддержка hex-сущностей
+    // &#x…; (регистронезависимо) — раньше обе давали RangeError или пропускались.
+    .replace(/&#x([0-9A-Fa-f]+);/g, (_, h: string) => xmlCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d: string) => xmlCodePoint(Number(d)))
     .replace(/&amp;/g, "&");
 }
 
