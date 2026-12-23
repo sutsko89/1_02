@@ -19,13 +19,13 @@
  *  - автобэкап можно передать уже собранным (UI сохраняет файл до записи).
  */
 import { z } from "zod";
-import { STORE, StoreName, getAll, notifyDataChanged, putManyWithOutbox } from "@/db/db";
+import { STORE, StoreName, getAll, notifyDataChanged, putMany, putManyWithOutbox } from "@/db/db";
 import { FamilySettings } from "@/db/schema";
 import { APP_VERSION } from "./updates";
 // v2.1.0 (A7): LWW-правило переиспользуется из sync/merge — tombstone-aware
 // (эффективное время tombstone = max(updatedAt, deletedAt), старая запись
-// не воскрешает tombstone).
-import { remoteWins as mergeRemoteWins } from "./sync/merge";
+// не воскрешает tombstone). v2.1.1: effectiveUpdatedAt — для outbox-меток merge.
+import { remoteWins as mergeRemoteWins, effectiveUpdatedAt, type MergeableEntity } from "./sync/merge";
 
 /** Синхронизируемые store в порядке записи (exchange_rates — только manual). */
 const SYNC_STORE_KEYS = [
@@ -375,7 +375,13 @@ export async function restoreBackup(
   // Объединить (LWW merge): по id, побеждает свежий updatedAt (ничья — больший deviceId);
   // v2.1.0 (A7): tombstone-aware правило из sync/merge.ts + запись через sync_outbox,
   // иначе объединённые из бэкапа записи не уезжали на другие устройства при синке.
+  // v2.1.1: ЛОКАЛЬНЫЕ store (templates, import_batches) НЕ синхронизируются —
+  // пишутся putMany мимо sync_outbox (раньше в outbox попадали entityType, которых
+  // нет в pull-протоколе, и очередь не опустошалась до конца); для синхронизируемых
+  // store метка outbox — effectiveUpdatedAt (tombstone-удаление не перекрывается
+  // старым updatedAt при разрешении очереди).
   let written = 0;
+  const localStores = new Set<string>(LOCAL_STORE_KEYS);
   for (const store of allStores) {
     const remoteItems = (data[store] ?? []) as Record<string, unknown>[];
     if (remoteItems.length === 0) continue;
@@ -391,9 +397,147 @@ export async function restoreBackup(
       }
     }
     if (winners.length > 0) {
-      await putManyWithOutbox(db, store, winners, (item) => String((item as { updatedAt?: string }).updatedAt ?? new Date().toISOString()));
+      if (localStores.has(store)) {
+        await putMany(db, store, winners);
+      } else {
+        await putManyWithOutbox(db, store, winners, (item) => {
+          const t = effectiveUpdatedAt(item as unknown as MergeableEntity);
+          return typeof t === "string" && t.length > 0 ? t : new Date().toISOString();
+        });
+      }
       written += winners.length;
     }
   }
   return { mode, autoBackupJson, written };
+}
+
+// --------------------- Упрощённый дамп v2 (v1.4.1) ---------------------
+
+/**
+ * Упрощённый дамп v2 (кнопка «Импорт JSON» в settings.tsx, формат v1.4.1):
+ * { version: 2, data: {...} } без sha256. v2.1.1 (остаток A8): валидация и
+ * запись вынесены из settings.tsx в домен — покрываются регресс-тестами.
+ */
+
+/** Ключевые массивы, БЕЗ которых файл — не дамп v2 ({"version":2,"data":{}} отклоняется). */
+export const LEGACY_V2_REQUIRED_KEYS = ["accounts", "categories", "transactions"] as const;
+
+/** Все импортируемые ключи дампа (обязательные + необязательные). */
+const LEGACY_V2_ENTITY_KEYS = [
+  ...LEGACY_V2_REQUIRED_KEYS,
+  "recurring_rules",
+  "budgets",
+  "templates",
+  "members",
+  "devices",
+  "family_settings",
+] as const;
+
+/** Осиротевшие таблицы: очищаются той же транзакцией (импорт заменяет ВСЁ). */
+const LEGACY_V2_ORPHAN_STORES: StoreName[] = [
+  STORE.goals,
+  STORE.debts,
+  STORE.debtPayments,
+  STORE.exchangeRates,
+  STORE.importBatches,
+];
+
+/**
+ * Валидация блока data упрощённого дампа v2 ДО любых изменений БД.
+ * Бросает Error с понятным текстом; БД не трогается.
+ */
+export function validateLegacyV2DumpData(data: unknown): void {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new Error("блок «data» должен быть объектом");
+  }
+  const d = data as Record<string, unknown>;
+  // v2.1.1: {"version":2,"data":{}} отклоняется — раньше считался валидным
+  // «пустым» дампом и после подтверждения очищал всю базу.
+  for (const key of LEGACY_V2_REQUIRED_KEYS) {
+    if (!Array.isArray(d[key])) {
+      throw new Error(`в файле нет массива «${key}» — это не дамп v2`);
+    }
+  }
+  for (const key of LEGACY_V2_ENTITY_KEYS) {
+    const items = d[key];
+    if (items === undefined) continue; // необязательные массивы можно не указывать
+    if (!Array.isArray(items)) throw new Error(`«${key}» в файле не массив`);
+    for (const item of items) {
+      const id = (item as { id?: unknown } | null)?.id;
+      if (typeof item !== "object" || item === null || typeof id !== "string" || id.length === 0) {
+        throw new Error(`«${key}»: запись без непустого id`);
+      }
+    }
+  }
+  const tags = d.tags;
+  if (tags !== undefined && !Array.isArray(tags)) {
+    throw new Error("поле «tags» в файле не массив");
+  }
+}
+
+/**
+ * Запись упрощённого дампа v2 ОДНОЙ readwrite-транзакцией (v2.1.1, остаток A8):
+ * очистка ВСЕХ таблиц данных — включая осиротевшие goals/debts/debt_payments/
+ * exchange_rates/import_batches, раньше остававшиеся от старой базы, — и запись
+ * импортируемых массивов. local_device_settings не трогается (deviceId, ПИН и
+ * настройки блокировки переживают импорт). Если family_settings в дампе нет —
+ * пишется дефолт с identity текущего устройства (как у restoreBackup replace),
+ * чтобы loadFamilySettings не падал. Возвращает число записанных записей.
+ */
+export async function restoreLegacyV2Dump(
+  db: IDBDatabase,
+  data: Record<string, unknown>,
+  identity?: { deviceId: string; authorId: string },
+): Promise<number> {
+  const arrays: Array<[StoreName, unknown[]]> = [
+    [STORE.members, (data.members as unknown[] | undefined) ?? []],
+    [STORE.devices, (data.devices as unknown[] | undefined) ?? []],
+    [STORE.familySettings, (data.family_settings as unknown[] | undefined) ?? []],
+    [STORE.accounts, (data.accounts as unknown[] | undefined) ?? []],
+    [STORE.categories, (data.categories as unknown[] | undefined) ?? []],
+    [STORE.transactions, (data.transactions as unknown[] | undefined) ?? []],
+    [STORE.recurringRules, (data.recurring_rules as unknown[] | undefined) ?? []],
+    [STORE.budgets, (data.budgets as unknown[] | undefined) ?? []],
+    [STORE.templates, (data.templates as unknown[] | undefined) ?? []],
+  ];
+  const tagsArray = data.tags;
+  const storesInTx: StoreName[] = [
+    ...arrays.map(([s]) => s),
+    STORE.tags,
+    ...LEGACY_V2_ORPHAN_STORES,
+    STORE.syncOutbox,
+  ];
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(storesInTx, "readwrite");
+    const os = (s: StoreName) => tx.objectStore(s);
+    for (const s of storesInTx) os(s).clear();
+    for (const [s, items] of arrays) {
+      for (const item of items as Record<string, unknown>[]) os(s).put(item);
+    }
+    if (Array.isArray(tagsArray)) {
+      for (const item of tagsArray as Record<string, unknown>[]) os(STORE.tags).put(item);
+    }
+    const fsItems = (data.family_settings as unknown[] | undefined) ?? [];
+    if (fsItems.length === 0) {
+      os(STORE.familySettings).put({
+        id: "family_settings",
+        baseCurrency: "RUB",
+        budgetPeriodStartDay: 1,
+        defaultScopeFilter: "shared_and_mine",
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+        deviceId: identity?.deviceId ?? "",
+        authorId: identity?.authorId ?? "",
+      } satisfies FamilySettings);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+  // v2.1.0 (A8): событие для вкладок и кэша снимка транзакций.
+  notifyDataChanged();
+  const tagsCount = Array.isArray(tagsArray) ? (tagsArray as unknown[]).length : 0;
+  const fsItems = (data.family_settings as unknown[] | undefined) ?? [];
+  // fallback family_settings тоже запись.
+  return arrays.reduce((n, [, items]) => n + items.length, 0) + tagsCount + (fsItems.length === 0 ? 1 : 0);
 }

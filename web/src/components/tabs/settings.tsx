@@ -25,11 +25,11 @@ import { applyTheme } from "@/domain/theme";
 import { CURRENCIES } from "@/domain/money";
 import { fmtMoney, setHapticsEnabled, setHideAmounts } from "@/domain/preferences";
 import { importCsv } from "@/domain/csv";
-import { buildBackupJson, parseBackup, restoreBackup, MAX_BACKUP_JSON_BYTES, type RestoreMode } from "@/domain/backup";
+import { buildBackupJson, parseBackup, restoreBackup, restoreLegacyV2Dump, validateLegacyV2DumpData, MAX_BACKUP_JSON_BYTES, type RestoreMode } from "@/domain/backup";
 import { localTodayIso } from "@/domain/format";
 import { getBridge, saveOrDownload } from "@/domain/bridge";
 import { SECRET_FAMILY_KEY, SECRET_GDRIVE_REFRESH_TOKEN, SECRET_GDRIVE_ROOT_FOLDER_ID, SECRET_WEBDAV_CREDS } from "@/domain/sync/service";
-import { notifyDataChanged, STORE, StoreName } from "@/db/db";
+import { notifyDataChanged } from "@/db/db";
 import { createPinSecret, validatePinFormat, verifyPin, pinLockAfterFailure, pinLockSecondsLeft, isPinLocked } from "@/domain/pin";
 import { pushReminderState, scheduleNotificationsPass } from "@/domain/notifications";
 import type { LocalDeviceSettings, PinSecret } from "@/db/schema";
@@ -248,35 +248,12 @@ export function SettingsTab(): ReactNode {
       }
       // Упрощённый v2 из v1.4.1.
       if (parsed.version === 2 && parsed.data) {
-        // v2.1.0 (A8): ВАЛИДАЦИЯ ДО ОЧИСТКИ — неполный/битый файл безопасно
-        // отклоняется без изменения БД (раньше все store очищались ДО
-        // какой-либо проверки содержимого, и файл без transactions оставлял
-        // пустую базу).
-        const d = parsed.data;
-        const entityArrays: Array<[StoreName, unknown[]]> = [
-          [STORE.accounts, d.accounts ?? []],
-          [STORE.categories, d.categories ?? []],
-          [STORE.transactions, d.transactions ?? []],
-          [STORE.recurringRules, d.recurring_rules ?? []],
-          [STORE.budgets, d.budgets ?? []],
-          [STORE.templates, d.templates ?? []],
-          [STORE.members, d.members ?? []],
-          [STORE.devices, d.devices ?? []],
-          [STORE.familySettings, d.family_settings ?? []],
-        ];
-        const tagsArray = d.tags;
-        if (tagsArray !== undefined && !Array.isArray(tagsArray)) {
-          throw new Error("поле «tags» в файле не массив");
-        }
-        for (const [store, items] of entityArrays) {
-          if (!Array.isArray(items)) throw new Error(`«${store}» в файле не массив`);
-          for (const item of items) {
-            const id = (item as { id?: unknown } | null)?.id;
-            if (typeof item !== "object" || item === null || typeof id !== "string" || id.length === 0) {
-              throw new Error(`«${store}»: запись без непустого id`);
-            }
-          }
-        }
+        // v2.1.1 (остаток A8): СТРОГАЯ валидация ДО подтверждения и автобэкапа.
+        // Ключевые массивы (accounts/categories/transactions) обязательны:
+        // {"version":2,"data":{}} — не дамп v2 и отклоняется БЕЗ изменения БД
+        // (раньше такой файл считался валидным «пустым» дампом). Проверка id
+        // вынесена в validateLegacyV2DumpData (домен, регресс-тесты).
+        validateLegacyV2DumpData(parsed.data);
         if (
           !(await confirmRequest({
             title: "Заменить все данные?",
@@ -292,28 +269,15 @@ export function SettingsTab(): ReactNode {
         const autoDate = localTodayIso();
         const autoBackupJson = await buildBackupJson(db, APP_VERSION);
         saveOrDownload(`kaznachei_autobackup_${autoDate}.json`, autoBackupJson, "application/json");
-        // v2.1.0 (A8): ОДНА readwrite-транзакция (очистка + запись) — сбой
-        // посреди импорта больше не оставляет БД наполовину очищенной.
-        // local_device_settings НЕ трогается: идентичность устройства, ПИН и
-        // настройки блокировки/уведомлений переживают импорт.
-        const storesInTx: StoreName[] = [...entityArrays.map(([s]) => s), STORE.tags, STORE.syncOutbox];
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(storesInTx, "readwrite");
-          const os = (s: StoreName) => tx.objectStore(s);
-          for (const s of storesInTx) os(s).clear();
-          for (const [s, items] of entityArrays) {
-            for (const item of items as Record<string, unknown>[]) os(s).put(item);
-          }
-          if (Array.isArray(tagsArray)) {
-            for (const item of tagsArray as Record<string, unknown>[]) os(STORE.tags).put(item);
-          }
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-          tx.onabort = () => reject(tx.error);
+        // v2.1.1: запись одной readwrite-транзакцией в restoreLegacyV2Dump —
+        // очищаются и осиротевшие таблицы (goals/debts/debt_payments/
+        // exchange_rates/import_batches), local_device_settings не затирается.
+        const identity = getRepoContext();
+        const written = await restoreLegacyV2Dump(db, parsed.data, {
+          deviceId: identity?.deviceId ?? "",
+          authorId: identity?.authorId ?? "",
         });
-        // v2.1.0 (A8): событие для вкладок и кэша снимка транзакций.
-        notifyDataChanged();
-        toast("Данные импортированы. Перезапустите приложение", "success", 4000);
+        toast(`Данные импортированы (${written}). Перезапустите приложение`, "success", 4000);
         await load();
         return;
       }
@@ -434,6 +398,55 @@ export function SettingsTab(): ReactNode {
 
   // --- v2.0.0 (T4.1): Безопасность (строго локально) ---
 
+  /**
+   * v2.1.1: общая проверка текущего ПИНа перед сменой (enablePin) и
+   * отключением (disablePin) блокировки — раньше смену ПИНа можно было
+   * выполнять без учёта персистентной блокировки попыток (5+ ошибок на
+   * отключении не останавливали смену). Единая логика: проверка таймаута,
+   * verifyPin, рост счётчика при ошибке (как на экране блокировки) и
+   * СБРОС счётчика при успешной проверке (раньше счётчик жил вечно).
+   * Возвращает true, когда текущий ПИН введён верно и ввод не заблокирован.
+   */
+  async function verifyCurrentPinGuarded(): Promise<boolean> {
+    if (!pinSecret) {
+      setPinError("Блокировка не включена");
+      return false;
+    }
+    const local = await loadLocalSettings(getDb());
+    const nowIso = new Date().toISOString();
+    if (isPinLocked(local.pinLockUntil ?? null, nowIso)) {
+      const left = pinLockSecondsLeft(local.pinLockUntil ?? null, nowIso);
+      setPinError(`Слишком много попыток — ввод заблокирован ещё ${left} с`);
+      return false;
+    }
+    if (!(await verifyPin(pinCurrent, pinSecret))) {
+      const next = pinLockAfterFailure(
+        { failedAttempts: local.pinFailedAttempts ?? 0, lockUntil: local.pinLockUntil ?? null },
+        nowIso,
+      );
+      try {
+        await saveLocalSettings({ pinFailedAttempts: next.failedAttempts, pinLockUntil: next.lockUntil });
+      } catch {
+        // счётчик не критичен для целостности
+      }
+      setPinError(
+        next.lockUntil
+          ? `Неверный текущий ПИН — ввод заблокирован на ${pinLockSecondsLeft(next.lockUntil, nowIso)} с`
+          : "Неверный текущий ПИН",
+      );
+      return false;
+    }
+    // v2.1.1: успешная проверка — счётчик ошибок обнуляется.
+    if ((local.pinFailedAttempts ?? 0) !== 0 || local.pinLockUntil) {
+      try {
+        await saveLocalSettings({ pinFailedAttempts: 0, pinLockUntil: null });
+      } catch {
+        // не критично
+      }
+    }
+    return true;
+  }
+
   async function enablePin(): Promise<void> {
     const formatError = validatePinFormat(pin1);
     if (formatError) {
@@ -446,12 +459,9 @@ export function SettingsTab(): ReactNode {
     }
     // v2.0.1: при СМЕНЕ ПИНа — проверка текущего (кто угодно с разблокированным
     // экраном не должен иметь возможность молча заменить ПИН).
+    // v2.1.1: та же защита блокировкой попыток, что и при отключении.
     if (pinEnabled && pinSecret) {
-      const ok = await verifyPin(pinCurrent, pinSecret);
-      if (!ok) {
-        setPinError("Неверный текущий ПИН");
-        return;
-      }
+      if (!(await verifyCurrentPinGuarded())) return;
     }
     try {
       const secret = await createPinSecret(pin1);
@@ -478,34 +488,9 @@ export function SettingsTab(): ReactNode {
     // v2.1.0 (B16): учитывается персистентная блокировка попыток — при 5+
     // ошибках подряд отключение отклоняется до конца таймаута, неудачная
     // попытка увеличивает счётчик (как на экране блокировки).
-    if (!pinSecret) {
-      setPinError("Блокировка не включена");
-      return;
-    }
-    const local = await loadLocalSettings(getDb());
-    const nowIso = new Date().toISOString();
-    if (isPinLocked(local.pinLockUntil ?? null, nowIso)) {
-      const left = pinLockSecondsLeft(local.pinLockUntil ?? null, nowIso);
-      setPinError(`Слишком много попыток — ввод заблокирован ещё ${left} с`);
-      return;
-    }
-    if (!(await verifyPin(pinCurrent, pinSecret))) {
-      const next = pinLockAfterFailure(
-        { failedAttempts: local.pinFailedAttempts ?? 0, lockUntil: local.pinLockUntil ?? null },
-        nowIso,
-      );
-      try {
-        await saveLocalSettings({ pinFailedAttempts: next.failedAttempts, pinLockUntil: next.lockUntil });
-      } catch {
-        // счётчик не критичен для целостности
-      }
-      setPinError(
-        next.lockUntil
-          ? `Неверный текущий ПИН — ввод заблокирован на ${pinLockSecondsLeft(next.lockUntil, nowIso)} с`
-          : "Неверный текущий ПИН",
-      );
-      return;
-    }
+    // v2.1.1: проверка вынесена в verifyCurrentPinGuarded — общая со сменой
+    // ПИНа; успешная проверка сбрасывает счётчик ошибок.
+    if (!(await verifyCurrentPinGuarded())) return;
     if (!(await confirmRequest({
       title: "Отключить блокировку?",
       message: "ПИН будет удалён, экран блокировки и биометрия перестанут работать.",
