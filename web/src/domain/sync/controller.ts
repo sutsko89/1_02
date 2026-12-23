@@ -178,6 +178,9 @@ export function createSyncController(
 
   const emit = (s: SyncStatus) => onStatus(s);
 
+  /** v2.1.0 (A4): слушатели window, поставленные start() — снимаются в dispose(). */
+  let windowListeners: Array<[string, EventListener]> | null = null;
+
   async function queueCount(): Promise<number> {
     try {
       return (await outboxEntries(db)).length;
@@ -208,21 +211,40 @@ export function createSyncController(
       void pushStatus();
       void scheduler.syncNow();
       if (typeof window !== "undefined") {
-        window.addEventListener("online", () => {
+        // v2.1.0 (A4): ссылки на обработчики сохраняются — dispose() снимает ВСЕ
+        // слушатели (раньше контроллер оставался жить после dispose).
+        const onOnline = () => {
           scheduler.resetBackoff();
           void scheduler.syncNow();
-        });
-        window.addEventListener("offline", () => {
+        };
+        const onOffline = () => {
           void pushStatus("offline");
-        });
-        window.addEventListener("visibilitychange", () => {
+        };
+        const onVisibility = () => {
           if (document.visibilityState === "visible") {
             void scheduler.syncNow();
           }
-        });
-        window.addEventListener(DATA_CHANGED_EVENT, () => {
-          scheduler.notifyChange();
-        });
+        };
+        const onDataChanged = () => {
+          // v2.1.0 (A2): отложенный push — ТОЛЬКО на локальные мутации.
+          // После pull db.ts тоже шлёт kaznachei-data-changed (для вкладок);
+          // запускать от него sync нельзя — получается цикл
+          // pull → событие → notifyChange → pull. Локальная мутация всегда
+          // пишет sync_outbox, поэтому пустой outbox = событие от pull.
+          void queueCount().then((n) => {
+            if (n > 0) scheduler.notifyChange();
+          });
+        };
+        window.addEventListener("online", onOnline);
+        window.addEventListener("offline", onOffline);
+        window.addEventListener("visibilitychange", onVisibility);
+        window.addEventListener(DATA_CHANGED_EVENT, onDataChanged);
+        windowListeners = [
+          ["online", onOnline],
+          ["offline", onOffline],
+          ["visibilitychange", onVisibility],
+          [DATA_CHANGED_EVENT, onDataChanged],
+        ];
       }
     },
     async syncNow() {

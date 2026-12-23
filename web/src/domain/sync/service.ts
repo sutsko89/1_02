@@ -1014,11 +1014,10 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
     });
-    if (pulled > 0 || compacted > 0) {
-      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-        window.dispatchEvent(new CustomEvent("kaznachei-data-changed"));
-      }
-    }
+    // v2.1.0 (A2): повторный dispatch «kaznachei-data-changed» после pull убран —
+    // tx.oncomplete выше уже вызывает notifyDataChanged() (событие + реестр
+    // слушателей). Дублированное событие гоняло лишний цикл синка: pull →
+    // событие → scheduler.notifyChange() → pull, и т.д.
     return { status: "ok", pushed, pulled, compacted, driftMs };
   } catch (e) {
     return fail(e instanceof Error ? e.message : "Неизвестная ошибка синхронизации");
