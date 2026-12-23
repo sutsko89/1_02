@@ -51,28 +51,34 @@ public final class ReminderState {
     }
 
     public static ReminderState parse(String json) {
-        JSONObject o = new JSONObject(json);
-        List<UpcomingItem> upcoming = new ArrayList<>();
-        JSONArray arr = o.optJSONArray("upcomingRecurring");
-        if (arr != null) {
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject item = arr.optJSONObject(i);
-                if (item == null) continue;
-                upcoming.add(new UpcomingItem(
-                        item.optString("ruleId", ""),
-                        item.optString("title", ""),
-                        item.optString("amountFormatted", ""),
-                        item.optString("dueDate", "")));
+        // Битый/пустой JSON → пустое состояние (нативная сторона отменит задачи
+        // и не уведомит — напоминания не критичны для данных).
+        try {
+            JSONObject o = new JSONObject(json);
+            List<UpcomingItem> upcoming = new ArrayList<>();
+            JSONArray arr = o.optJSONArray("upcomingRecurring");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item == null) continue;
+                    upcoming.add(new UpcomingItem(
+                            item.optString("ruleId", ""),
+                            item.optString("title", ""),
+                            item.optString("amountFormatted", ""),
+                            item.optString("dueDate", "")));
+                }
             }
+            return new ReminderState(
+                    o.optString("lastTransactionDate", null),
+                    o.optBoolean("eveningEnabled", false),
+                    o.optString("eveningTime", "21:00"),
+                    o.optBoolean("recurringEnabled", false),
+                    o.optString("recurringTime", "10:00"),
+                    o.optBoolean("hideAmounts", false),
+                    upcoming);
+        } catch (Exception e) {
+            return new ReminderState(null, false, "21:00", false, "10:00", false, new ArrayList<UpcomingItem>());
         }
-        return new ReminderState(
-                o.optString("lastTransactionDate", null),
-                o.optBoolean("eveningEnabled", false),
-                o.optString("eveningTime", "21:00"),
-                o.optBoolean("recurringEnabled", false),
-                o.optString("recurringTime", "10:00"),
-                o.optBoolean("hideAmounts", false),
-                upcoming);
     }
 
     /** Платежи с датой РОВНО today (для напоминания в recurringTime). */
