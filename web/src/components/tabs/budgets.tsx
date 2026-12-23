@@ -20,11 +20,11 @@ import { categoryIcon } from "@/domain/category-visuals";
 import { useBackClose } from "@/domain/back-close";
 import { filterTxByScope } from "@/domain/sync/scope";
 import { ScopeFilter } from "@/db/schema";
-import { deleteCategory, listAccounts, listCategories, listTransactions, upsertBudget } from "@/db/repo";
+import { deleteCategory, listAccounts, listCategories, listExchangeRates, listTransactions, upsertBudget } from "@/db/repo";
 import { GoalsSection } from "./goals-tab";
 import { DebtsSection } from "./debts-tab";
 import { useTabDataReload } from "./use-tab-reload";
-import { getAll, loadFamilySettings, loadLocalSettings, STORE } from "@/db/db";
+import { loadFamilySettings, loadLocalSettings } from "@/db/db";
 
 const MONTH_KEYS_BACK = 12;
 
@@ -110,7 +110,10 @@ function LimitsSection({ active = true }: { active?: boolean }): ReactNode {
       budgetScope !== "all_family"
         ? filterTxByScope(rawTxs as EnrichedTx[], accs, local.currentMemberId, budgetScope)
         : (rawTxs as EnrichedTx[]);
-    const rates = await getAll<{ fromCurrency: string; toCurrency: string; rate: number; source: "auto" | "manual" }>(getDb(), STORE.exchangeRates);
+    // v2.1.2 (P1 ревью v2.1.1): listExchangeRates() отбрасывает tombstones —
+    // удалённый ручной курс больше не участвует в расчёте бюджетов (раньше
+    // прямой getAll читал и удалённые курсы).
+    const rates = await listExchangeRates();
     // Общий бюджет: расходы + комиссии переводов.
     const total = spentForBudget(txs as EnrichedTx[], { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID)?.currency ?? fs.baseCurrency }, rates);
     setTotalSpent(total.spent);
