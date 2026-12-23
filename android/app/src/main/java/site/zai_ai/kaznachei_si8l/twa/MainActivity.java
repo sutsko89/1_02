@@ -227,6 +227,11 @@ public class MainActivity extends androidx.fragment.app.FragmentActivity {
 
     @Override
     protected void onDestroy() {
+        // v2.1.0 (B13): незавершённая OAuth-сессия Google (loopback-сервер +
+        // поток ожидания) отменяется при разрушении активности.
+        if (bridge != null) {
+            bridge.cancelPendingAuth();
+        }
         if (webView != null) {
             webView.destroy();
             webView = null;
@@ -266,6 +271,13 @@ public class MainActivity extends androidx.fragment.app.FragmentActivity {
 
     /** Запуск системного выбора файла (для DialogWebChromeClient). */
     void launchChooser(Intent intent, android.webkit.ValueCallback<Uri[]> callback) {
+        // v2.1.0 (B13): прежний ожидающий callback закрывается onReceiveValue(null)
+        // — раньше он терялся (утечка WebView-callback, второй выбор файла в
+        // той же сессии не отвечал первому input[type=file]).
+        android.webkit.ValueCallback<Uri[]> previous = pendingFileChooser;
+        if (previous != null) {
+            previous.onReceiveValue(null);
+        }
         pendingFileChooser = callback;
         startActivityForResult(Intent.createChooser(intent, null), REQUEST_FILE_CHOOSER);
     }
@@ -287,7 +299,9 @@ public class MainActivity extends androidx.fragment.app.FragmentActivity {
             pendingWebCamera = null;
             if (web != null) {
                 if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                    web.grant(web.getResources());
+                    // v2.1.0 (B13): выдаём ТОЛЬКО RESOURCE_VIDEO_CAPTURE — раньше
+                    // отдавались все запрошенные ресурсы (например AUDIO_CAPTURE).
+                    web.grant(new String[]{android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE});
                 } else {
                     web.deny();
                 }
