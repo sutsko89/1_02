@@ -127,6 +127,9 @@ export async function saveAccount(input: Partial<Account> & { id?: string }): Pr
   // в outbox совпадает с записанной сущностью.
   const savedAccount = stamp(account) as unknown as Account;
   await putWithOutbox(getDb(), STORE.accounts, savedAccount, savedAccount.id, savedAccount.updatedAt);
+  // v2.1.2 (P2): пороги бюджета/ReminderState/WidgetState обновляются сразу
+  // после мутации счёта (раньше виджет молчал до следующего sync).
+  notifyAfterDataChange();
   return savedAccount;
 }
 
@@ -136,6 +139,7 @@ export async function deleteAccount(id: string): Promise<void> {
   if (!existing) return;
   const tombstoneAccount = stamp({ ...existing, isArchived: true }, true);
   await putWithOutbox(getDb(), STORE.accounts, tombstoneAccount, tombstoneAccount.id, tombstoneAccount.updatedAt);
+  notifyAfterDataChange(); // v2.1.2 (P2): виджет/напоминания сразу
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +511,12 @@ export async function restoreTransaction(id: string): Promise<void> {
 export async function duplicateTransactionToday(id: string): Promise<Transaction> {
   const existing = await getOne<Transaction>(getDb(), STORE.transactions, id);
   if (!existing) throw new Error("Операция не найдена");
+  // v2.1.2 (P2): сохранённый курс операции прокидывается ТОЛЬКО при той же
+  // базовой валюте. После смены базы (baseCurrencyCode ≠ текущей) старый
+  // exchangeRateToBase превращал дубликат в операцию с курсом ПРОШЛОЙ базы
+  // (например USD→RUB 90 при новой базе EUR) — saveTransaction пересчитает
+  // актуальный курс по текущим ExchangeRate.
+  const staleBase = existing.baseCurrencyCode !== requireCtx().baseCurrency;
   return saveTransaction(
     {
       type: existing.type,
@@ -520,7 +530,7 @@ export async function duplicateTransactionToday(id: string): Promise<Transaction
       date: localTodayIso(), // v1.5.1: локальный день (UTC давал «вчера» до 10:00 Владивостока)
       description: existing.description,
       tagIds: existing.tagIds,
-      exchangeRateToBase: existing.exchangeRateToBase,
+      exchangeRateToBase: staleBase ? undefined : existing.exchangeRateToBase,
     },
   );
 }
@@ -622,6 +632,7 @@ export async function saveRecurringRule(input: Partial<RecurringRule> & { id?: s
   } as RecurringRule) as RecurringRule;
   const savedRule = stamp(rule) as unknown as RecurringRule;
   await putWithOutbox(getDb(), STORE.recurringRules, savedRule, savedRule.id, savedRule.updatedAt);
+  notifyAfterDataChange(); // v2.1.2 (P2): ReminderState/виджет сразу
   return savedRule;
 }
 
@@ -630,6 +641,7 @@ export async function deleteRecurringRule(id: string): Promise<void> {
   if (!existing) return;
   const tombstoneRule = stamp(existing, true);
   await putWithOutbox(getDb(), STORE.recurringRules, tombstoneRule, tombstoneRule.id, tombstoneRule.updatedAt);
+  notifyAfterDataChange(); // v2.1.2 (P2): ReminderState/виджет сразу
 }
 
 /** Ближайшая будущая дата платежа правила (после today, с учётом skippedDates). */
@@ -643,6 +655,11 @@ export async function nextRecurringDate(rule: RecurringRule, today: string): Pro
     cursor = nextOccurrence(rule, cursor);
     guard++;
   }
+  // v2.1.2 (P2): guard исчерпан (2000 шагов), а cursor всё ещё в прошлом —
+  // раньше возвращалась ПРОШЛАЯ дата («след.: …» в прошлом, а «Применить
+  // сейчас» создавал операцию задним числом). Как в notifications.ts:69 —
+  // null (правило пропускается).
+  if (cursor <= today) return null;
   if (rule.endDate && cursor > rule.endDate) return null;
   // Пропущенные вручную даты не считаются «ближайшим платежом».
   while (rule.skippedDates.includes(cursor) && guard < 2000) {
@@ -650,6 +667,9 @@ export async function nextRecurringDate(rule: RecurringRule, today: string): Pro
     guard++;
     if (rule.endDate && cursor > rule.endDate) return null;
   }
+  // v2.1.2 (P2): защита после цикла пропусков (cursor мог остаться в прошлом,
+  // если skippedDates упёрлись в лимит guard).
+  if (cursor <= today) return null;
   return cursor;
 }
 
@@ -875,6 +895,9 @@ export async function saveFamilySettings(patch: Partial<FamilySettings>): Promis
   const fs = await loadFamilySettings(getDb());
   const updated = stamp({ ...fs, ...patch, id: "family_settings" as const }) as FamilySettings;
   await putWithOutbox(getDb(), STORE.familySettings, updated, updated.id, updated.updatedAt);
+  // v2.1.2 (P2): смена настроек семьи (день зарплаты, базовая валюта) сразу
+  // перестраивает виджет/напоминания — раньше ждали ближайший sync.
+  notifyAfterDataChange();
   if (patch.baseCurrency) {
     ctx = ctx ? { ...ctx, baseCurrency: patch.baseCurrency } : ctx;
   }
@@ -1084,7 +1107,9 @@ export async function saveDebt(
   const wantOpenTx = (opts.createOpenTx ?? false) && debt.accountId !== null && !existing;
   if (wantOpenTx && debt.accountId) {
     const account = await getOne<Account>(getDb(), STORE.accounts, debt.accountId);
-    if (!account) throw new Error("Счёт долга не найден");
+    // v2.1.2 (P2): мягко удалённый счёт (tombstone) — тоже отказ, иначе операция
+    // «открытие долга» создавалась на удалённом счёте.
+    if (!account || account.deletedAt) throw new Error("Счёт долга не найден или удалён");
     const amountMinor = await convertCurrency(debt.principalMinor, debt.currency, account.currency);
     if (amountMinor === null) {
       throw new Error(`Нет курса ${debt.currency} → ${account.currency}: задайте его в Настройках → Валюты`);
@@ -1119,6 +1144,7 @@ export async function saveDebt(
   const savedDebt = stamp(debt) as unknown as Debt;
   entries.push({ store: STORE.debts, item: savedDebt, entityId: savedDebt.id, updatedAt: savedDebt.updatedAt });
   await putMultiWithOutbox(getDb(), entries);
+  notifyAfterDataChange(); // v2.1.2 (P2): виджет/напоминания сразу
   return { debt: savedDebt, tx };
 }
 
@@ -1177,7 +1203,8 @@ export async function saveDebtPayment(input: DebtPaymentInput): Promise<{ paymen
 
   if (debt.accountId !== null) {
     const account = await getOne<Account>(getDb(), STORE.accounts, debt.accountId);
-    if (!account) throw new Error("Счёт долга не найден");
+    // v2.1.2 (P2): мягко удалённый счёт (tombstone) — тоже отказ.
+    if (!account || account.deletedAt) throw new Error("Счёт долга не найден или удалён");
     const amountMinor = await convertCurrency(input.amountMinor, debt.currency, account.currency);
     if (amountMinor === null) {
       throw new Error(`Нет курса ${debt.currency} → ${account.currency}: задайте его в Настройках → Валюты`);
@@ -1219,6 +1246,7 @@ export async function saveDebtPayment(input: DebtPaymentInput): Promise<{ paymen
   entries.push({ store: STORE.debtPayments, item: savedPayment, entityId: savedPayment.id, updatedAt: savedPayment.updatedAt });
   entries.push({ store: STORE.debts, item: updatedDebt, entityId: updatedDebt.id, updatedAt: updatedDebt.updatedAt });
   await putMultiWithOutbox(getDb(), entries);
+  notifyAfterDataChange(); // v2.1.2 (P2): виджет/напоминания сразу
   return { payment: savedPayment, debt: updatedDebt, tx };
 }
 
@@ -1262,6 +1290,7 @@ export async function saveManualRate(from: string, to: string, rate: number): Pr
     source: "manual",
   } as ExchangeRate) as ExchangeRate;
   await putWithOutbox(getDb(), STORE.exchangeRates, saved, saved.id, saved.updatedAt);
+  notifyAfterDataChange(); // v2.1.2 (P2): виджет/напоминания сразу
   return saved;
 }
 
@@ -1282,6 +1311,7 @@ export async function resetRateToAuto(from: string, to: string): Promise<void> {
     await putWithOutbox(getDb(), STORE.exchangeRates, tombstoneRate, tombstoneRate.id, tombstoneRate.updatedAt);
   }
   await updateAutoRates();
+  notifyAfterDataChange(); // v2.1.2 (P2): виджет/напоминания сразу
 }
 
 /**
@@ -1349,6 +1379,7 @@ export async function recalcCurrentPeriodBudgets(oldCurrency: string, newCurrenc
     await putWithOutbox(getDb(), STORE.budgets, saved, saved.id, saved.updatedAt);
     count++;
   }
+  notifyAfterDataChange(); // v2.1.2 (P2): пересчёт порогов после пересчёта лимитов
   return count;
 }
 
