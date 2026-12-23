@@ -1,6 +1,9 @@
 /** T1.7.1 DoD: экспорт CSV с formula injection guard, BOM, CRLF, новые колонки. */
-import { describe, expect, it } from "vitest";
-import { buildCsv, csvGuardText } from "@/domain/csv";
+import { beforeEach, describe, expect, it } from "vitest";
+import { IDBFactory } from "fake-indexeddb";
+import { buildCsv, csvGuardText, importCsv } from "@/domain/csv";
+import { STORE, ensureMigrated, getAll, openDb, type Transaction } from "@/db/db";
+import { listTransactions, saveAccount, saveCategory, saveFamilySettings, setDb, setRepoContext } from "@/db/repo";
 import type { EnrichedTx } from "@/db/repo";
 
 function row(patch: Partial<EnrichedTx> = {}): EnrichedTx {
@@ -107,3 +110,68 @@ describe("buildCsv (T1.7.1)", () => {
     expect(cells[6]).toBe("50.00");
   });
 });
+
+// ---------------------------------------------------------------------------
+// v2.1.0 (C19): импорт по RFC 4180, регистронезависимый fallback, baseCurrency
+// ---------------------------------------------------------------------------
+
+describe("importCsv (C19)", () => {
+  beforeEach(async () => {
+    (globalThis as { indexedDB: unknown }).indexedDB = new IDBFactory();
+    const db = await openDb();
+    setDb(db);
+    await ensureMigrated(db, { platform: "web" });
+    setRepoContext({ deviceId: "dev-test", authorId: "member-test", baseCurrency: "RUB" });
+    await saveAccount({ name: "Карта", type: "debit", currency: "RUB" });
+    await saveCategory({ name: "Продукты", type: "expense", icon: "P", color: "#F9A825" });
+  });
+
+  const HEADER = "Дата;Тип;Счёт;Категория;Сумма;Комментарий";
+
+  it("C19: кавыченное поле с переводом строки не ломает записи (RFC 4180)", async () => {
+    const csv = [
+      HEADER,
+      "2026-06-01;Расход;Карта;Продукты;100,50;\"Первая строка\nвторая строка\"",
+      "2026-06-02;Расход;Карта;Продукты;50,00;Обычный",
+    ].join("\n");
+    const res = await importCsv(csv, "");
+    expect(res.imported).toBe(2);
+    expect(res.errors).toEqual([]);
+    const txs = (await listTransactions({})).sort((a, b) => a.date.localeCompare(b.date));
+    expect(txs).toHaveLength(2);
+    expect(txs[0].date).toBe("2026-06-01");
+    expect(txs[0].description).toBe("Первая строка\nвторая строка");
+    expect(txs[1].description).toBe("Обычный");
+  });
+
+  it("C19: fallback-категория находится регистронезависимо", async () => {
+    // Суть фикса: дефолтная «Прочие расходы» в точном регистре удалена,
+    // осталась ТОЛЬКО строчная «прочие расходы» — операция без категории
+    // обязана получить её (раньше точный регистр не находился → categoryId=null).
+    const { deleteCategory, listCategories } = await import("@/db/repo");
+    for (const c of await listCategories({ activeOnly: false })) {
+      if (c.name.toLowerCase() === "прочие расходы") await deleteCategory(c.id);
+    }
+    const lowercase = await saveCategory({ name: "прочие расходы", type: "expense", icon: "O", color: "#999999" });
+    const res = await importCsv(`${HEADER}\n2026-06-03;Расход;Карта;;30,00;без категории`, "");
+    expect(res.imported).toBe(1);
+    const txs = await listTransactions({});
+    expect(txs).toHaveLength(1);
+    expect(txs[0].categoryId).toBe(lowercase.id);
+  });
+
+  it("C19: валюта по умолчанию — baseCurrency семьи (не RUB)", async () => {
+    await saveFamilySettings({ baseCurrency: "KZT" });
+    const res = await importCsv(`${HEADER}\n2026-06-04;Расход;Карта;Продукты;10,00;`, "");
+    expect(res.imported).toBe(1);
+    const txs = await getAll<Transaction>(db0(), STORE.transactions);
+    expect(txs).toHaveLength(1);
+    expect(txs[0].currency).toBe("KZT");
+  });
+});
+
+function db0(): IDBDatabase {
+  const db = globalThis.__kaznacheiDb as IDBDatabase | undefined;
+  if (!db) throw new Error("БД не открыта");
+  return db;
+}
