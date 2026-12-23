@@ -71,8 +71,8 @@ export function parseCbrRates(json: string, baseCurrency: string): Array<{ from:
   const out: Array<{ from: string; to: string; rate: number }> = [];
   const base = baseCurrency.toUpperCase();
   if (base === "RUB") {
+    // v1.8.1: RUB→RUB не сохраняем (курс 1, pickRate возвращает 1 сам).
     for (const [code, rub] of rubPerUnit) out.push({ from: code, to: "RUB", rate: rub });
-    out.push({ from: "RUB", to: "RUB", rate: 1 });
     return out;
   }
   // Не-RUB база: кросс-курсы через рубль (base должен быть в Valute).
@@ -83,6 +83,9 @@ export function parseCbrRates(json: string, baseCurrency: string): Array<{ from:
     // 1 code = rub RUB = rub / baseRub (единиц base)
     out.push({ from: code, to: base, rate: rub / baseRub });
   }
+  // v1.8.1: RUB отсутствует в Valute — добавляем обратную пару явно,
+  // иначе RUB-счета при не-RUB базе теряют курс.
+  out.push({ from: "RUB", to: base, rate: 1 / baseRub });
   return out;
 }
 

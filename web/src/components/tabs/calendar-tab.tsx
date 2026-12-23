@@ -16,7 +16,7 @@ import { fmtMoney } from "@/domain/preferences";
 import { monthLabel } from "@/domain/format";
 import { buildMonthGrid, dayFacts, type CalendarDayCell } from "@/domain/calendar";
 import { toRateLike } from "@/domain/rates";
-import { listAccounts, listExchangeRates, listRecurringRules, listTransactions } from "@/db/repo";
+import { listAccounts, listAllTransactionIds, listExchangeRates, listRecurringRules, listTransactions } from "@/db/repo";
 import { loadFamilySettings } from "@/db/db";
 import { RecurringRule } from "@/db/schema";
 
@@ -44,9 +44,10 @@ export function CalendarTab(): ReactNode {
 
   const load = useCallback(async () => {
     const db = getDb();
-    const [fs, txList, ruleList, accs, rateList] = await Promise.all([
+    const [fs, txList, allTxIds, ruleList, accs, rateList] = await Promise.all([
       loadFamilySettings(db),
       listTransactions({}),
+      listAllTransactionIds(), // v1.8.1 (P1.4): включая tombstones
       listRecurringRules(true),
       listAccounts(),
       listExchangeRates(),
@@ -56,7 +57,7 @@ export function CalendarTab(): ReactNode {
     setRules(ruleList);
     setAccounts(accs);
     setRates(rateList);
-    setTxIds(new Set(txList.map((t) => t.id)));
+    setTxIds(allTxIds); // полный набор id — удалённый автоплатёж не «воскресает» в прогнозе
     setLoading(false);
   }, []);
 
@@ -81,7 +82,9 @@ export function CalendarTab(): ReactNode {
   );
 
   useBackClose(selectedDay !== null, () => setSelectedDay(null));
-  useBackClose(addOpen, () => setAddOpen(false));
+  // v1.8.1 (P1.6): дубль useBackClose для addOpen УБРАН — TransactionDialog
+  // (dialogs.tsx) уже регистрирует свою запись «Назад» при open; второй
+  // хук давал двойной pop и преждевременно закрывал шторку дня.
 
   const dayTxs = useMemo(() => (selectedDay ? dayFacts(txs, selectedDay) : []), [txs, selectedDay]);
   const dayForecast = useMemo(() => (selectedDay ? cells.find((c) => c.date === selectedDay)?.forecast ?? [] : []), [cells, selectedDay]);

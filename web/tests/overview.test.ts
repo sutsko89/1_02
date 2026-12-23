@@ -336,3 +336,68 @@ describe("freeToSpend — мультивалютность (T3.1/T3.6)", () => {
     expect(result.totalLimit).toBe(1000000);
   });
 });
+
+// ---------------------------------------------------------------------------
+// v1.8.1 регрессия (P0.2/P1.4)
+// ---------------------------------------------------------------------------
+describe("v1.8.1: расчётный месяц при startDay>1 (P0.2)", () => {
+  it("today 2026-12-05, startDay=15 → месяц НАЧАЛА периода 2026-11: бюджет найден, режим budget", () => {
+    // Баг v1.8.0: компонент брал monthKey = today.slice(0,7) = "2026-12" и не
+    // находил бюджет периода 2026-11-15..2026-12-14 → молча уходил в fallback.
+    const period = getBudgetPeriod("2026-12-05", 15);
+    expect(period.monthKey).toBe("2026-11");
+    expect(period.from).toBe("2026-11-15");
+    expect(period.to).toBe("2026-12-14");
+    const result = freeToSpend(
+      input({
+        today: "2026-12-05",
+        settings: { budgetPeriodStartDay: 15, baseCurrency: "RUB" },
+        budgets: [budget("__total__", 60000, "2026-11")],
+        transactions: [expense({ id: "t1", amountMinor: 10000, date: "2026-12-01" })],
+      }),
+    );
+    expect(result.mode).toBe("budget");
+    expect(result.totalLimit).toBe(60000);
+    expect(result.spentSoFar).toBe(10000);
+    expect(result.remainingPlanned).toBe(0);
+    expect(result.freeToSpend).toBe(50000);
+    expect(result.daysLeft).toBe(10); // 05..14 декабря включительно
+    expect(result.label).toBe("по бюджету до 14 дек (10 дн.)");
+  });
+
+  it("границы периода startDay=15: трата до 15.11 (в прошлом периоде) не считается", () => {
+    const result = freeToSpend(
+      input({
+        today: "2026-12-05",
+        settings: { budgetPeriodStartDay: 15, baseCurrency: "RUB" },
+        budgets: [budget("__total__", 60000, "2026-11")],
+        transactions: [
+          expense({ id: "t-old", amountMinor: 9999, date: "2026-11-14" }), // прошлый период
+          expense({ id: "t-in", amountMinor: 10000, date: "2026-11-15" }), // первый день периода
+        ],
+      }),
+    );
+    expect(result.spentSoFar).toBe(10000);
+  });
+});
+
+describe("v1.8.1: allTransactionIds без воскрешения (P1.4)", () => {
+  it("tombstone автоплатежа в allTransactionIds исключает его из remainingPlanned", () => {
+    const resurrected = freeToSpend(
+      input({
+        rules: [rule({ id: "r-del", amountMinor: 4000, startDate: "2026-01-28", dayOfMonth: 28 })],
+        transactions: [],
+        // Как раньше (id только из факта): прогноз «воскрешал» удалённый автоплатёж
+      }),
+    );
+    expect(resurrected.remainingPlanned).toBe(4000);
+    const fixed = freeToSpend(
+      input({
+        rules: [rule({ id: "r-del", amountMinor: 4000, startDate: "2026-01-28", dayOfMonth: 28 })],
+        transactions: [],
+        allTransactionIds: new Set(["rec:r-del:2026-12-28"]), // tombstone
+      }),
+    );
+    expect(fixed.remainingPlanned).toBe(0);
+  });
+});

@@ -13,6 +13,7 @@ import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { TransactionDialog, IconColorPicker } from "@/components/dialogs";
 import { confirmRequest, toast } from "@/components/feedback";
 import { Account, Goal } from "@/types-ui";
+import { useBackClose } from "@/domain/back-close";
 import { fmtMoney, haptic } from "@/domain/preferences";
 import { ACCOUNT_ICONS, localTodayIso } from "@/domain/format";
 import { toMinor } from "@/domain/money";
@@ -235,6 +236,9 @@ function GoalDialog({
   const [color, setColor] = useState("#2E7D32");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+
+  // v1.8.1 (P1.6): системный «Назад» закрывает диалог до выхода из приложения.
+  useBackClose(open, onClose);
 
   useEffect(() => {
     if (!open) return;

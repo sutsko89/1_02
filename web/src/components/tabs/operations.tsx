@@ -76,6 +76,8 @@ export interface OperationsPreset {
   dateTo?: string;
   type?: "income" | "expense" | "transfer";
   categoryId?: string;
+  /** Drill-down «По тегам» (v1.8.1, T3.3.5). */
+  tagId?: string;
   /** Долги/возвраты (операции с debtId !== null) — из «Аналитики» (T3.3). */
   debtOnly?: boolean;
   nonce: number;
@@ -104,6 +106,9 @@ export function OperationsTab({
   const [typeFilter, setTypeFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
   const [tagFilter, setTagFilter] = useState("");
+  // v1.8.1 (P1.7): «Только долги» — локальное состояние со снимаемым чипом
+  // (раньше читалось только из preset и не сбрасывалось кнопкой фильтров).
+  const [debtOnly, setDebtOnly] = useState(false);
   // Этап 2 (T2.4): единый ScopeFilter + фильтр автора операций.
   const [members, setMembers] = useState<Member[]>([]);
   const [currentMemberId, setCurrentMemberId] = useState("");
@@ -174,8 +179,12 @@ export function OperationsTab({
       setCustomFrom(preset.dateFrom ?? "");
       setCustomTo(preset.dateTo ?? "");
     }
-    if (preset.type) setTypeFilter(preset.type);
-    if (preset.categoryId) setCategoryFilter(preset.categoryId);
+    // v1.8.1 (P1.7): незаданные в preset фильтры СБРАСЫВАЮТСЯ — старые
+    // type/category/tag от предыдущего drill-down не «залипают».
+    setTypeFilter(preset.type ?? "");
+    setCategoryFilter(preset.categoryId ?? "");
+    setTagFilter(preset.tagId ?? "");
+    setDebtOnly(preset.debtOnly ?? false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [presetNonce]);
 
@@ -185,14 +194,39 @@ export function OperationsTab({
     debouncer.current.push(value);
   }
 
+  // v1.8.1 (P1.7): есть ли активные фильтры (для кнопки «Сбросить фильтры»).
+  const hasActiveFilters =
+    debtOnly ||
+    typeFilter !== "" ||
+    categoryFilter !== "" ||
+    tagFilter !== "" ||
+    accountFilter !== "all" ||
+    authorFilter !== "all" ||
+    searchInput !== "";
+
+  // v1.8.1 (P1.7): сброс всех фильтров (включая «Только долги») к дефолту.
+  function resetFilters(): void {
+    setDebtOnly(false);
+    setTypeFilter("");
+    setCategoryFilter("");
+    setTagFilter("");
+    setAccountFilter("all");
+    setAuthorFilter("all");
+    setSearchInput("");
+    debouncer.current.push("");
+    setPeriod("month");
+    setCustomFrom("");
+    setCustomTo("");
+  }
+
   // Этап 2 (T2.4): видимые операции = scope-фильтр счетов + фильтр автора.
   const visibleTxs = useMemo(() => {
     let out = transactions;
     if (scope !== "" && scope !== "all_family") out = filterTxByScope(out, accounts, currentMemberId, scope);
     if (authorFilter !== "all") out = out.filter((t) => t.authorId === authorFilter);
-    if (preset?.debtOnly) out = out.filter((t) => t.debtId != null);
+    if (debtOnly) out = out.filter((t) => t.debtId != null); // v1.8.1: локальное состояние
     return out;
-  }, [transactions, accounts, currentMemberId, scope, authorFilter, preset?.debtOnly]);
+  }, [transactions, accounts, currentMemberId, scope, authorFilter, debtOnly]);
 
   // Сводка СТРОГО по отфильтрованному набору (T1.6.2).
   const summary = useMemo(() => {
@@ -506,6 +540,26 @@ export function OperationsTab({
               className="flex-1 rounded-lg border border-line-strong bg-surface px-2 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none"
             />
           </div>
+        )}
+        {/* v1.8.1 (P1.7): снимаемый чип «Только долги» (drill-down «Долги/возвраты») */}
+        {debtOnly && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => setDebtOnly(false)}
+              className="rounded-full bg-sky-100 px-3 py-1.5 text-xs font-medium text-sky-700 active:bg-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:active:bg-sky-900"
+            >
+              Только долги ✕
+            </button>
+          </div>
+        )}
+        {/* v1.8.1 (P1.7): сброс всех фильтров одной кнопкой (включая «Только долги») */}
+        {hasActiveFilters && (
+          <button
+            onClick={resetFilters}
+            className="w-full rounded-lg bg-surface-2 py-2 text-xs font-medium text-muted active:bg-surface-3"
+          >
+            Сбросить фильтры
+          </button>
         )}
       </div>
 

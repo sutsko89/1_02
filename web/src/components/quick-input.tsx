@@ -14,7 +14,7 @@ import { confirmRequest, toast } from "./feedback";
 import { categoryIcon } from "@/domain/category-visuals";
 import { evaluateExpression } from "@/domain/calc";
 import { suggestCategory } from "@/domain/suggest";
-import { toMinor, fromMinor, formatMoney } from "@/domain/money";
+import { toMinor, fromMinor } from "@/domain/money";
 import { haptic, fmtMoney } from "@/domain/preferences";
 import { dayLabel, localIso, todayIso } from "@/domain/format";
 import { pickRate } from "@/domain/rates";
@@ -329,13 +329,13 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
             {fromAcc && type !== "transfer" ? ` ${fromAcc.currency}` : type === "transfer" && fromAcc ? ` ${fromAcc.currency}` : ""}
           </p>
           {preview != null && /[\-+*/]/.test(expr) && (
-            <p className="text-xs text-muted">= {formatMoney(Math.round(preview * 100), fromAcc?.currency ?? "RUB")}</p>
+            <p className="text-xs text-muted">= {fmtMoney(Math.round(preview * 100), fromAcc?.currency ?? "RUB")}</p>
           )}
           {/* v1.5.1: превью зачисления / предупреждение 1:1 для кросс-валютного перевода */}
           {transferRate && preview != null && (
             <p className={`text-xs ${transferRate.rate ? "text-muted" : "font-medium text-amber-600 dark:text-amber-400"}`}>
               {transferRate.rate
-                ? `Зачисление ≈ ${formatMoney(Math.round(preview * 100 * transferRate.rate), transferRate.to.currency)}`
+                ? `Зачисление ≈ ${fmtMoney(Math.round(preview * 100 * transferRate.rate), transferRate.to.currency)}`
                 : `Курса нет — зачисление 1:1 (${transferRate.to.currency})`}
             </p>
           )}

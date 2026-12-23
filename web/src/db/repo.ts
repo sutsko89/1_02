@@ -39,7 +39,7 @@ import {
   putWithOutbox,
   putMultiWithOutbox,
 } from "./db";
-import { uuid, recurringTxId, exchangeRateId } from "./ids";
+import { uuid, recurringTxId, exchangeRateId, autoExchangeRateId } from "./ids";
 import { accountBalance as domainAccountBalance } from "@/domain/balance";
 import { localTodayIso } from "@/domain/format";
 import { pickRate, toRateLike, refreshAutoRatesFromCbr, RateFetchResult } from "@/domain/rates";
@@ -344,7 +344,8 @@ export function validateTransferFields(input: TxInput): string | null {
 async function resolveExchangeRate(currency: string, baseCurrencyCode: string, explicit?: number): Promise<number> {
   if (currency === baseCurrencyCode) return 1.0;
   if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return explicit;
-  const rates = await getAll<ExchangeRate>(getDb(), STORE.exchangeRates);
+  // v1.8.1: tombstones исключены — удалённый ручной курс сразу перестаёт выбираться.
+  const rates = (await getAll<ExchangeRate>(getDb(), STORE.exchangeRates)).filter((r) => !r.deletedAt);
   return pickRate(rates.map(toRateLike), currency, baseCurrencyCode) ?? 1.0;
 }
 
@@ -1028,7 +1029,8 @@ export async function deleteDebt(id: string): Promise<void> {
 /** Сумма в целевой валюте счёта; null — курса нет. */
 async function convertCurrency(amountMinor: number, from: string, to: string): Promise<number | null> {
   if (from === to) return amountMinor;
-  const rates = await getAll<ExchangeRate>(getDb(), STORE.exchangeRates);
+  // v1.8.1: tombstones исключены — удалённый ручной курс сразу перестаёт выбираться.
+  const rates = (await getAll<ExchangeRate>(getDb(), STORE.exchangeRates)).filter((r) => !r.deletedAt);
   const rate = pickRate(rates.map(toRateLike), from, to);
   if (rate === null || !Number.isFinite(rate) || rate <= 0) return null;
   return Math.round(amountMinor * rate);
@@ -1121,8 +1123,22 @@ export async function saveDebtPayment(input: DebtPaymentInput): Promise<{ paymen
 // авто-курсы — локальный кэш устройства (source: "auto", БЕЗ outbox).
 // ---------------------------------------------------------------------------
 
+/**
+ * Активные курсы (v1.8.1: tombstones исключены — удалённый ручной курс сразу
+ * перестаёт выбираться pickRate даже в офлайне).
+ */
 export async function listExchangeRates(): Promise<ExchangeRate[]> {
-  return getAll<ExchangeRate>(getDb(), STORE.exchangeRates);
+  return (await getAll<ExchangeRate>(getDb(), STORE.exchangeRates)).filter((r) => !r.deletedAt);
+}
+
+/**
+ * ВСЕ id операций, включая tombstones (v1.8.1, P1.4): нужен прогнозу
+ * (plannedOccurrences/buildMonthGrid), чтобы удалённый автоплатёж с
+ * детерминированным id rec:<ruleId>:<date> не «воскресал» в прогнозе.
+ */
+export async function listAllTransactionIds(): Promise<Set<string>> {
+  const txs = await getAll<Transaction>(getDb(), STORE.transactions);
+  return new Set(txs.map((t) => t.id));
 }
 
 /** Ручной курс: детерминированный id "rate:FROM_TO", source "manual", в sync. */
@@ -1147,8 +1163,11 @@ export async function saveManualRate(from: string, to: string, rate: number): Pr
 /**
  * «Сбросить в авто» (T3.6.2): tombstone ручного курса (уходит в sync — на
  * других устройствах ручной курс тоже снимется) + авто-курсы обновляются
- * локально (без sync). Приоритет manual > auto действует, пока запись manual
- * существует и не удалена.
+ * локально (без sync). v1.8.1: авто-курсы хранятся под ОТДЕЛЬНЫМ id
+ * rate:auto:FROM_TO, поэтому локальный авто-курс больше НЕ перезаписывает
+ * tombstone ручного (id rate:FROM_TO) — tombstone гарантированно доходит
+ * до других устройств через batch (isSyncableEntity пропускает source
+ * === "manual", включая tombstones).
  */
 export async function resetRateToAuto(from: string, to: string): Promise<void> {
   const id = exchangeRateId(from.toUpperCase(), to.toUpperCase());
@@ -1163,25 +1182,28 @@ export async function resetRateToAuto(from: string, to: string): Promise<void> {
 /**
  * Сохранение АВТО-курсов: ЛОКАЛЬНЫЙ КЭШ — putMany БЕЗ sync_outbox
  * (фильтр isSyncableEntity всё равно пропускает только manual, но и в outbox
- * авто-курсы попадать не должны — ТЗ T3.6.1). Ручные курсы не перезаписываются:
- * manual имеет приоритет над auto до сброса в «Авто».
+ * авто-курсы попадать не должны — ТЗ T3.6.1). v1.8.1: авто-курсы пишутся
+ * под отдельным id rate:auto:FROM_TO и НЕ конфликтуют с ручными курсами
+ * (id rate:FROM_TO): приоритет manual > auto выбирает pickRate() в момент
+ * конвертации, tombstone ручного курса при сбросе не перезаписывается.
  */
 export async function saveAutoRates(rates: Array<{ from: string; to: string; rate: number }>): Promise<number> {
   const all = await getAll<ExchangeRate>(getDb(), STORE.exchangeRates);
-  const manualIds = new Set(all.filter((r) => r.source === "manual" && !r.deletedAt).map((r) => r.id));
   const now = nowUtc();
   const items: ExchangeRate[] = [];
   for (const r of rates) {
-    const id = exchangeRateId(r.from.toUpperCase(), r.to.toUpperCase());
-    if (manualIds.has(id)) continue; // manual приоритетнее auto
     if (!Number.isFinite(r.rate) || r.rate <= 0) continue;
+    const FROM = r.from.toUpperCase();
+    const TO = r.to.toUpperCase();
+    if (FROM === TO) continue; // RUB→RUB и т.п. — курс 1, запись не нужна
+    const id = autoExchangeRateId(FROM, TO);
     const existing = all.find((x) => x.id === id);
     items.push(
       stamp({
         ...(existing ?? {}),
         id,
-        fromCurrency: r.from.toUpperCase(),
-        toCurrency: r.to.toUpperCase(),
+        fromCurrency: FROM,
+        toCurrency: TO,
         rate: r.rate,
         source: "auto",
         deletedAt: null,
@@ -1204,14 +1226,18 @@ export async function updateAutoRates(): Promise<RateFetchResult> {
 
 /**
  * Пересчёт лимитов ТЕКУЩЕГО периода при смене базовой валюты (T3.6.3):
- * amountMinor конвертируется по курсу, currency = новая база. Прошлые
- * закрытые периоды (isLocked) и другие monthKey НЕ затрагиваются.
+ * amountMinor конвертируется по курсу, currency = новая база. v1.8.1:
+ * затрагиваются ТОЛЬКО бюджеты с !isLocked В СТАРОЙ валюте (isLocked —
+ * прошлые закрытые периоды; лимиты в других валютах не трогаются).
  */
 export async function recalcCurrentPeriodBudgets(oldCurrency: string, newCurrency: string, rate: number): Promise<number> {
   const monthKey = await currentBudgetMonthKey();
   const budgets = await budgetsForMonth(monthKey);
   let count = 0;
   for (const b of budgets) {
+    // v1.8.1: пересчитывать только НЕзакрытые бюджеты В СТАРОЙ валюте —
+    // isLocked (прошлые периоды) и лимиты других валют не трогаем.
+    if (b.isLocked || b.currency !== oldCurrency) continue;
     const converted = Math.round(b.amountMinor * rate);
     if (converted <= 0) continue;
     const saved = stamp({ ...b, amountMinor: converted, currency: newCurrency, periodStartDay: b.periodStartDay }) as Budget;

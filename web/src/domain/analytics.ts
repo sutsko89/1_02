@@ -145,6 +145,29 @@ export interface AnalyticsTotals {
   skippedWithoutRate: number;
 }
 
+/**
+ * Комиссия перевода (feeMinor, хранится в валюте счёта-источника) в ТЕКУЩЕЙ
+ * базовой валюте; null — курса нет (пропуск). v1.8.1 (P1.5): три ветки —
+ *  - t.currency === currentBase → feeMinor КАК ЕСТЬ (умножение на сохранённый
+ *    exchangeRateToBase давало fee × старый курс после смены базы);
+ *  - t.baseCurrencyCode === currentBase → feeMinor × exchangeRateToBase
+ *    (снимок курса операции);
+ *  - иначе → конвертация из t.baseCurrencyCode в currentBase по pickRate().
+ */
+function feeInBase(
+  t: Pick<AnalyticsTx, "currency" | "baseCurrencyCode" | "exchangeRateToBase" | "feeMinor">,
+  currentBase: string,
+  rates: readonly RateLike[],
+): number | null {
+  const fee = t.feeMinor || 0;
+  if (fee <= 0) return 0;
+  if (t.currency === currentBase) return fee;
+  const inOldBase = Math.round(fee * (t.exchangeRateToBase || 1));
+  if (t.baseCurrencyCode === currentBase) return inOldBase;
+  const rate = pickRate(rates, t.baseCurrencyCode, currentBase);
+  return rate === null || !Number.isFinite(rate) || rate <= 0 ? null : Math.round(inOldBase * rate);
+}
+
 /** Итоги периода с инвариантами T3.3. */
 export function analyticsTotals(txs: readonly AnalyticsTx[], currentBase: string, rates: readonly RateLike[]): AnalyticsTotals {
   let income = 0;
@@ -168,17 +191,9 @@ export function analyticsTotals(txs: readonly AnalyticsTx[], currentBase: string
     }
     if (t.type === "transfer") {
       if ((t.feeMinor || 0) > 0) {
-        const fee = Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1));
-        if (t.currency === currentBase || t.baseCurrencyCode === currentBase) {
-          fees += fee;
-        } else {
-          const converted = (() => {
-            const rate = pickRate(rates, t.baseCurrencyCode, currentBase);
-            return rate === null ? null : Math.round(fee * rate);
-          })();
-          if (converted === null) skipped++;
-          else fees += converted;
-        }
+        const fee = feeInBase(t, currentBase, rates);
+        if (fee === null) skipped++;
+        else fees += fee;
       }
       continue;
     }
@@ -226,14 +241,11 @@ export function expenseSegments(
       const key = t.categoryId ?? "__uncategorized__";
       map.set(key, (map.get(key) ?? 0) + amount);
     } else if (t.type === "transfer" && (t.feeMinor || 0) > 0) {
-      const fee = Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1));
-      if (t.currency === currentBase || t.baseCurrencyCode === currentBase) {
-        fees += fee;
-      } else {
-        const rate = pickRate(rates, t.baseCurrencyCode, currentBase);
-        if (rate === null) skipped++;
-        else fees += Math.round(fee * rate);
-      }
+      // Комиссия в текущей базовой валюте (v1.8.1: три ветки feeInBase —
+      // t.currency === base → feeMinor как есть, без умножения на старый курс).
+      const fee = feeInBase(t, currentBase, rates);
+      if (fee === null) skipped++;
+      else fees += fee;
     }
   }
   const segments: DonutSegment[] = Array.from(map.entries()).map(([key, amountMinor]) => ({
@@ -326,9 +338,13 @@ export function monthlyBars(
       b.expense += amount;
       b.net -= amount;
     } else if (t.type === "transfer" && (t.feeMinor || 0) > 0) {
-      const fee = Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1));
-      b.expense += fee;
-      b.net -= fee;
+      // v1.8.1 (P1.5): комиссия — независимо от txAmountInBase, по тем же
+      // трём веткам (валюта комиссии = валюта счёта-источника).
+      const fee = feeInBase(t, currentBase, rates);
+      if (fee !== null) {
+        b.expense += fee;
+        b.net -= fee;
+      }
     }
   }
   return buckets;

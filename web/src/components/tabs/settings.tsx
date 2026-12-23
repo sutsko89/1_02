@@ -18,7 +18,6 @@ import { SyncSection } from "@/components/tabs/sync";
 import { TemplatesTab } from "@/components/tabs/templates";
 import { pickRate, toRateLike } from "@/domain/rates";
 import { budgetsForMonth, currentBudgetMonthKey, listExchangeRates, saveManualRate, resetRateToAuto, updateAutoRates, recalcCurrentPeriodBudgets } from "@/db/repo";
-import { exchangeRateId } from "@/db/ids";
 import { haptic, isHapticsEnabled, isHideAmounts } from "@/domain/preferences";
 import { Account, Category, Tag } from "@/types-ui";
 import { APP_VERSION, RELEASES_URL, UpdateInfo, checkForUpdates, startUpdate } from "@/domain/updates";
@@ -280,6 +279,9 @@ export function SettingsTab(): ReactNode {
   /**
    * Смена базовой валюты (T3.6.3): история НЕ переписывается; лимиты
    * ТЕКУЩЕГО периода — по явному выбору «Оставить / Пересчитать».
+   * v1.8.1 (P1.5): при ОТСУТСТВИИ курса old→next пересчёт невозможен —
+   * предупреждаем и оставляем только вариант «Оставить в старой валюте»
+   * (раньше тихо применялся курс 1 и лимиты портились).
    */
   async function changeBaseCurrency(next: string): Promise<void> {
     if (next === baseCurrency) return;
@@ -291,26 +293,35 @@ export function SettingsTab(): ReactNode {
     });
     if (!ok) return;
     let recalc = false;
+    let recalcRate: number | null = null;
     try {
       const monthKey = await currentBudgetMonthKey();
       const currentBudgets = await budgetsForMonth(monthKey);
       if (currentBudgets.some((b) => b.currency === old)) {
-        const rate = pickRate((await listExchangeRates()).map(toRateLike), old, next) ?? 1;
-        const choice = await choiceRequest({
-          title: "Лимиты текущего периода",
-          message: `Обнаружены бюджеты периода в ${old}. Пересчитать их в ${next} по курсу ${rate}?`,
-          choices: [
-            { id: "recalc", label: `Пересчитать по курсу ${rate}`, kind: "primary" },
-            { id: "keep", label: `Оставить в ${old}` },
-          ],
-        });
-        recalc = choice === "recalc";
+        const rate = pickRate((await listExchangeRates()).map(toRateLike), old, next);
+        if (rate === null) {
+          await choiceRequest({
+            title: "Курс не найден",
+            message: `Нет курса ${old} → ${next}: задайте его ниже в разделе «Курсы валют» (или обновите авто-курсы ЦБ РФ). Лимиты текущего периода останутся в ${old} — пересчитать можно позже после появления курса.`,
+            choices: [{ id: "keep", label: `Оставить лимиты в ${old}`, kind: "primary" }],
+          });
+        } else {
+          const choice = await choiceRequest({
+            title: "Лимиты текущего периода",
+            message: `Обнаружены бюджеты периода в ${old}. Пересчитать их в ${next} по курсу ${rate}?`,
+            choices: [
+              { id: "recalc", label: `Пересчитать по курсу ${rate}`, kind: "primary" },
+              { id: "keep", label: `Оставить в ${old}` },
+            ],
+          });
+          recalc = choice === "recalc";
+          recalcRate = rate;
+        }
       }
       await saveFamilySettings({ baseCurrency: next });
       setBaseCurrency(next);
-      if (recalc) {
-        const rate = pickRate((await listExchangeRates()).map(toRateLike), old, next) ?? 1;
-        const n = await recalcCurrentPeriodBudgets(old, next, rate);
+      if (recalc && recalcRate !== null) {
+        const n = await recalcCurrentPeriodBudgets(old, next, recalcRate);
         toast(`Базовая валюта: ${next}. Лимиты текущего периода пересчитаны (${n})`, "success", 4500);
       } else {
         toast(`Базовая валюта: ${next}`, "success");
@@ -442,7 +453,6 @@ export function SettingsTab(): ReactNode {
               .filter((r) => !r.deletedAt && r.fromCurrency !== r.toCurrency)
               .sort((a, b) => a.id.localeCompare(b.id))
               .map((r) => {
-                const hasManual = rates.some((m) => m.id === exchangeRateId(r.fromCurrency, r.toCurrency) && m.source === "manual" && !m.deletedAt);
                 return (
                   <div key={r.id} className="flex items-center justify-between rounded-lg bg-surface-2 px-3 py-2 text-sm">
                     <div className="min-w-0">
@@ -463,7 +473,9 @@ export function SettingsTab(): ReactNode {
                       >
                         {r.source === "manual" ? "ручной" : "авто"}
                       </span>
-                      {hasManual && (
+                      {/* v1.8.1: кнопка «Авто» — только на строке РУЧНОГО курса
+                          (id rate:FROM_TO); авто-курсы теперь под отдельным id. */}
+                      {r.source === "manual" && (
                         <button
                           onClick={() =>
                             void (async () => {

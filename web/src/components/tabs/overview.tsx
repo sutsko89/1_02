@@ -14,12 +14,14 @@ import { ScopeFilter } from "@/db/schema";
 import { fmtMoney } from "@/domain/preferences";
 import { dayLabel, localTodayIso } from "@/domain/format";
 import { freeToSpend, type FreeToSpendResult } from "@/domain/overview";
+import { getBudgetPeriod } from "@/domain/budgets";
 import { pickRate, toRateLike } from "@/domain/rates";
 import { isAccountVisible } from "@/domain/sync/scope";
 import { Account } from "@/db/schema";
 import {
   balancesForAccounts,
   listAccounts,
+  listAllTransactionIds,
   listExchangeRates,
   listMembers,
   listRecurringRules,
@@ -59,11 +61,12 @@ export function OverviewTab({
 
   const load = useCallback(async (scopeOverride?: ScopeFilter | "") => {
     const db = getDb();
-    const [fs, local, accs, txList, rules, rateList, membersList] = await Promise.all([
+    const [fs, local, accs, txList, allTxIds, rules, rateList, membersList] = await Promise.all([
       loadFamilySettings(db),
       loadLocalSettings(db),
       listAccounts(),
       listTransactions({}),
+      listAllTransactionIds(), // v1.8.1: включая tombstones — прогноз без «воскрешения»
       listRecurringRules(true),
       listExchangeRates(),
       listMembers(),
@@ -71,7 +74,10 @@ export function OverviewTab({
     const effScope = (scopeOverride ?? scope) || ((fs.defaultScopeFilter as ScopeFilter) || "shared_and_mine");
     const today = localTodayIso();
     const balancesMap = await balancesForAccounts(accs);
-    const monthKey = today.slice(0, 7);
+    // v1.8.1 (P0.2): monthKey РАСЧЁТНОГО периода (от дня зарплаты), а не
+    // календарного месяца — иначе при зарплате > 1-го числа в начале месяца
+    // бюджеты не находятся и виджет молча уходит в fallback по счетам.
+    const monthKey = getBudgetPeriod(today, fs.budgetPeriodStartDay).monthKey;
     const budgets = await budgetsForMonth(monthKey);
 
     setAccounts(accs);
@@ -91,6 +97,7 @@ export function OverviewTab({
         settings: { budgetPeriodStartDay: fs.budgetPeriodStartDay, baseCurrency: fs.baseCurrency || "RUB" },
         budgets,
         transactions: txList,
+        allTransactionIds: allTxIds, // v1.8.1 (P1.4): прогноз без воскрешения удалённых автоплатежей
         rules,
         accounts: accs,
         balances: balancesMap,
@@ -126,16 +133,23 @@ export function OverviewTab({
   }, [load]);
 
   // Общий баланс: видимые ScopeFilter счета с includeInTotal, в базовой валюте.
+  // v1.8.1 (P2): счёт без курса ПРОПУСКАЕТСЯ (не умножается на 1!) и
+  // помечается «без курса» — иначе баланс искажается.
   const totalBalance = useMemo(() => {
     const rateLikes = rates.map(toRateLike);
     let sum = 0;
+    let skipped = 0;
     for (const a of accounts) {
       if (!a.includeInTotal) continue;
       if (!isAccountVisible(a, currentMemberId, scope === "" ? "shared_and_mine" : scope)) continue;
-      const rate = a.currency === baseCurrency ? 1 : pickRate(rateLikes, a.currency, baseCurrency) ?? 1;
+      const rate = a.currency === baseCurrency ? 1 : pickRate(rateLikes, a.currency, baseCurrency);
+      if (rate === null) {
+        skipped++;
+        continue;
+      }
       sum += Math.round((balances.get(a.id) ?? 0) * rate);
     }
-    return sum;
+    return { sum, skipped };
   }, [accounts, balances, rates, scope, currentMemberId, baseCurrency]);
 
   const membersMap = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
@@ -179,9 +193,10 @@ export function OverviewTab({
                 {hideAmounts ? "👁 Показать" : "🙈 Скрыть"}
               </button>
             </div>
-            <p className="text-3xl font-bold tabular-nums text-main">{fmtMoney(totalBalance, baseCurrency)}</p>
+            <p className="text-3xl font-bold tabular-nums text-main">{fmtMoney(totalBalance.sum, baseCurrency)}</p>
             <p className="mt-0.5 text-[11px] text-faint">
               счета «учитывать в балансе» · {activeScope?.hint}
+              {totalBalance.skipped > 0 ? ` · ${totalBalance.skipped} без курса` : ""}
             </p>
             {/* Единый переключатель ScopeFilter (T2.4/T3.1.1) */}
             <div className="no-scrollbar mt-3 flex gap-1.5 overflow-x-auto pb-1">
@@ -210,24 +225,29 @@ export function OverviewTab({
             </div>
           )}
 
-          {/* Карусель счетов (T3.1.3) */}
+          {/* Карусель счетов (T3.1.3) — только счета видимые в текущем ScopeFilter */}
           <div className="rounded-xl bg-surface p-4 shadow-sm">
             <p className="mb-2 text-sm font-semibold text-main">Счета</p>
-            {accounts.length === 0 ? (
-              <p className="py-4 text-center text-sm text-faint">Счетов ещё нет — добавьте первый в разделе «Операции» → «+ Счёт»</p>
-            ) : (
-              <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1">
-                {accounts.map((a) => (
-                  <div key={a.id} className="min-w-[130px] shrink-0 rounded-lg bg-surface-2 p-2.5">
-                    <p className="truncate text-sm text-main">{a.icon} {a.name}</p>
-                    <p className="text-sm font-semibold tabular-nums text-main">{fmtMoney(balances.get(a.id) ?? 0, a.currency)}</p>
-                    {a.visibility === "personal" && (
-                      <span className="mt-1 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">Личный</span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
+            {(() => {
+              const eff = scope === "" ? "shared_and_mine" : scope;
+              const visibleAccounts = accounts.filter((a) => isAccountVisible(a, currentMemberId, eff));
+              if (visibleAccounts.length === 0) {
+                return <p className="py-4 text-center text-sm text-faint">Счетов ещё нет — добавьте первый в разделе «Операции» → «+ Счёт»</p>;
+              }
+              return (
+                <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1">
+                  {visibleAccounts.map((a) => (
+                    <div key={a.id} className="min-w-[130px] shrink-0 rounded-lg bg-surface-2 p-2.5">
+                      <p className="truncate text-sm text-main">{a.icon} {a.name}</p>
+                      <p className="text-sm font-semibold tabular-nums text-main">{fmtMoney(balances.get(a.id) ?? 0, a.currency)}</p>
+                      {a.visibility === "personal" && (
+                        <span className="mt-1 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">Личный</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Ближайшие платежи (T3.1.4) */}

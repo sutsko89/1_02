@@ -6,7 +6,7 @@ import { RecurringDialog, TransactionDialog, applyTemplate } from "@/components/
 import { confirmRequest, toast } from "@/components/feedback";
 import { Category, RecurringRule, TxInput } from "@/types-ui";
 import { FREQUENCY_LABELS, todayIso } from "@/domain/format";
-import { formatMoney } from "@/domain/money";
+import { fmtMoney } from "@/domain/preferences";
 import {
   deleteRecurringRule,
   deleteTemplate,
@@ -132,7 +132,7 @@ export function TemplatesTab(): ReactNode {
                 </div>
                 <div className="text-right">
                   <p className={`text-sm font-semibold ${r.type === "income" ? "text-emerald-600" : "text-red-500"}`}>
-                    {formatMoney(r.amountMinor, r.currency)}
+                    {fmtMoney(r.amountMinor, r.currency)}
                   </p>
                 </div>
                 <button
@@ -256,7 +256,7 @@ export function TemplatesTab(): ReactNode {
               </div>
               <div className="text-right">
                 <p className={`text-sm font-semibold ${t.type === "income" ? "text-emerald-600" : "text-red-500"}`}>
-                  {formatMoney(t.amountMinor, t.currency)}
+                  {fmtMoney(t.amountMinor, t.currency)}
                 </p>
               </div>
               <button

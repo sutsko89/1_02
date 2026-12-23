@@ -50,7 +50,10 @@ function pad(n: number): string {
 
 /** Сумма операции в базовой валюте; null — курса нет (в календаре — 0). */
 function inBase(t: CalendarFactTx, baseCurrency: string, rates: readonly RateLike[]): number {
-  if (t.currency === baseCurrency) return Math.round(t.amountMinor * (t.exchangeRateToBase || 1));
+  // v1.8.1: операция УЖЕ в текущей базовой валюте — её сохранённый
+  // exchangeRateToBase относится к СТАРОЙ базе (смена baseCurrency) и
+  // умножать на него нельзя (иначе сумма × старый курс).
+  if (t.currency === baseCurrency) return t.amountMinor;
   // Снимок baseCurrencyCode исторический: если совпадает с текущей базой —
   // используем сохранённый exchangeRateToBase; иначе курс на текущую базу.
   if (t.baseCurrencyCode === baseCurrency) return Math.round(t.amountMinor * (t.exchangeRateToBase || 1));

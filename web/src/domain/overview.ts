@@ -123,6 +123,12 @@ export interface FreeToSpendInput {
   budgets: readonly Budget[];
   /** Все операции (функция сама отбрасывает tombstones/transfer/debt). */
   transactions: readonly (TxLike & { debtId?: string | null; date: string; type: TxLike["type"] })[];
+  /**
+   * Полный набор id операций ВКЛЮЧАЯ tombstones (v1.8.1, P1.4): удалённый
+   * автоплатёж (rec:<ruleId>:<date>) не должен «воскресать» в прогнозе.
+   * Если не задан — берутся id из `transactions` (без tombstones).
+   */
+  allTransactionIds?: ReadonlySet<string>;
   /** Активные правила повтора (без tombstones). */
   rules: readonly PlannedRuleLike[];
   /** Активные счета (без tombstones). */
@@ -168,8 +174,9 @@ export function freeToSpend(input: FreeToSpendInput): FreeToSpendResult {
   const period = getBudgetPeriod(today, settings.budgetPeriodStartDay);
   const daysLeft = daysLeftInPeriod(period, today);
 
-  // Прогноз: (today..period.to], не применённые.
-  const existingTxIds = new Set(transactions.map((t) => t.id));
+  // Прогноз: (today..period.to], не применённые. v1.8.1: id берём из полного
+  // набора (с tombstones) — удалённый автоплатёж не возвращается в прогноз.
+  const existingTxIds = input.allTransactionIds ?? new Set(transactions.map((t) => t.id));
   const planned = plannedOccurrences(rules, today, period.to, existingTxIds);
 
   // --- Режим: есть ли бюджеты на текущий период ---

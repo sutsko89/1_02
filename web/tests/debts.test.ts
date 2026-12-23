@@ -186,3 +186,40 @@ function db(): IDBDatabase {
   if (!globalThis.__kaznacheiDb) throw new Error("no db");
   return globalThis.__kaznacheiDb;
 }
+
+// ---------------------------------------------------------------------------
+// v1.8.1 регрессия (P0.3): чекбокс «Создать стартовую операцию» реально работает
+// ---------------------------------------------------------------------------
+describe("v1.8.1: saveDebt opts.createOpenTx (P0.3)", () => {
+  it("счёт + createOpenTx=true → стартовая Transaction создаётся", async () => {
+    const acc = await saveAccount({ name: "Карта", type: "debit", currency: "RUB" });
+    const r = await saveDebt(
+      { direction: "i_owe", counterparty: "Иван", principalMinor: 500000, currency: "RUB", accountId: acc.id, dueDate: null, description: "" },
+      { createOpenTx: true },
+    );
+    const txs = await getAll<Transaction>(db(), STORE.transactions);
+    const open = txs.find((t) => t.debtId === r.debt.id && t.debtAction === "open");
+    expect(open).toBeTruthy();
+  });
+
+  it("счёт + createOpenTx=false → стартовой Transaction НЕТ (баг v1.8.0: создавалась всегда)", async () => {
+    const acc = await saveAccount({ name: "Карта", type: "debit", currency: "RUB" });
+    const r = await saveDebt(
+      { direction: "i_owe", counterparty: "Пётр", principalMinor: 300000, currency: "RUB", accountId: acc.id, dueDate: null, description: "" },
+      { createOpenTx: false },
+    );
+    const txs = await getAll<Transaction>(db(), STORE.transactions);
+    expect(txs.find((t) => t.debtId === r.debt.id && t.debtAction === "open")).toBeUndefined();
+    const payments = await listDebtPayments(r.debt.id);
+    expect(payments).toHaveLength(0);
+  });
+
+  it("устный долг (без счёта) → стартовой Transaction нет независимо от флага", async () => {
+    const r = await saveDebt(
+      { direction: "owed_to_me", counterparty: "Анна", principalMinor: 100000, currency: "RUB", accountId: null, dueDate: null, description: "" },
+      { createOpenTx: true },
+    );
+    const txs = await getAll<Transaction>(db(), STORE.transactions);
+    expect(txs.find((t) => t.debtId === r.debt.id)).toBeUndefined();
+  });
+});

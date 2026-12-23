@@ -43,6 +43,8 @@ export interface AnalyticsDrillFilter {
   dateTo?: string;
   type?: "income" | "expense" | "transfer";
   categoryId?: string;
+  /** Drill-down «По тегам» (v1.8.1, T3.3.5). */
+  tagId?: string;
   debtOnly?: boolean;
   nonce: number;
 }
@@ -496,7 +498,9 @@ function StatisticsSection({
                   <button
                     key={t.tagId}
                     onClick={() =>
-                      onDrill?.({ dateFrom: range.from, dateTo: range.to, type: "expense", nonce: Date.now() })
+                      // v1.8.1 (T3.3.5): передаём tagId — «Операции» открываются
+                      // с предвыставленным фильтром по этому тегу.
+                      onDrill?.({ dateFrom: range.from, dateTo: range.to, type: "expense", tagId: t.tagId, nonce: Date.now() })
                     }
                     className="flex w-full items-center justify-between rounded px-1 py-0.5 text-xs active:bg-surface-2"
                   >

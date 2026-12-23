@@ -274,3 +274,50 @@ describe("drill-down фильтры (T3.3.2)", () => {
     expect(fee.isSystem).toBe(true); // tap → Операции { type: "transfer" } (комиссии живут на переводах)
   });
 });
+
+// ---------------------------------------------------------------------------
+// v1.8.1 регрессия (P1.5): кросс-валютный пересчёт при смене базовой валюты
+// ---------------------------------------------------------------------------
+describe("v1.8.1: комиссии переводов при смене базовой валюты (P1.5)", () => {
+  // База сменилась RUB→USD. Комиссия хранится в валюте счёта-источника.
+  it("t.currency === currentBase → feeMinor КАК ЕСТЬ (без умножения на старый курс)", () => {
+    const t: AnalyticsTx = tx({ id: "f1", type: "transfer", amountMinor: 1000, date: "2026-12-05", currency: "USD", baseCurrencyCode: "RUB", exchangeRateToBase: 90, feeMinor: 100 });
+    const totals = analyticsTotals([t], "USD", []);
+    expect(totals.fees).toBe(100); // было 9000 (баг: 100 × 90)
+    const seg = expenseSegments([t], "USD", []);
+    expect(seg.segments.find((s) => s.key === TRANSFER_FEE_CATEGORY_ID)!.amountMinor).toBe(100);
+    expect(seg.total).toBe(100);
+  });
+
+  it("t.baseCurrencyCode === currentBase → feeMinor × exchangeRateToBase (снимок)", () => {
+    // Комиссия в RUB-счёте, база снова RUB: 1 USD = 90 RUB, fee 100 (USD minor) → 9000 RUB minor
+    const t: AnalyticsTx = tx({ id: "f2", type: "transfer", amountMinor: 1000, date: "2026-12-05", currency: "USD", baseCurrencyCode: "RUB", exchangeRateToBase: 90, feeMinor: 100 });
+    const totals = analyticsTotals([t], "RUB", []);
+    expect(totals.fees).toBe(9000);
+  });
+
+  it("иная пара → конвертация из baseCurrencyCode в currentBase по pickRate", () => {
+    // Операция в EUR (снимок RUB, 1 EUR = 100 RUB), текущая база USD (1 RUB = 1/90 USD)
+    const t: AnalyticsTx = tx({ id: "f3", type: "transfer", amountMinor: 1000, date: "2026-12-05", currency: "EUR", baseCurrencyCode: "RUB", exchangeRateToBase: 100, feeMinor: 100 });
+    const rates = [{ fromCurrency: "RUB", toCurrency: "USD", rate: 1 / 90, source: "manual" as const }];
+    const totals = analyticsTotals([t], "USD", rates);
+    // fee в старой базе: 100 × 100 = 10000 RUB minor → × (1/90) ≈ 111 USD minor
+    expect(totals.fees).toBe(Math.round(10000 / 90));
+  });
+
+  it("курса нет → пропуск (skipped), не подмена единицей", () => {
+    const t: AnalyticsTx = tx({ id: "f4", type: "transfer", amountMinor: 1000, date: "2026-12-05", currency: "EUR", baseCurrencyCode: "RUB", exchangeRateToBase: 100, feeMinor: 100 });
+    const totals = analyticsTotals([t], "USD", []);
+    expect(totals.fees).toBe(0);
+    expect(totals.skippedWithoutRate).toBe(1);
+  });
+
+  it("monthlyBars: комиссия пересчитывается независимо от txAmountInBase", () => {
+    const t: AnalyticsTx = tx({ id: "f5", type: "transfer", amountMinor: 1000, date: "2026-12-05", currency: "USD", baseCurrencyCode: "RUB", exchangeRateToBase: 90, feeMinor: 100 });
+    const label = (k: string) => k;
+    const barsOld = monthlyBars([t], 6, "2026-12-20", "USD", [], label);
+    expect(barsOld.find((b) => b.key === "2026-12")!.expense).toBe(100); // было 9000 (баг)
+    const barsRub = monthlyBars([t], 6, "2026-12-20", "RUB", [], label);
+    expect(barsRub.find((b) => b.key === "2026-12")!.expense).toBe(9000);
+  });
+});
