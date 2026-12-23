@@ -82,7 +82,16 @@ export function validateAmount(value: unknown): string | null {
 export function validateDate(value: string): string | null {
   if (value && typeof value === "string") {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return "Дата должна быть в формате YYYY-MM-DD";
-    return Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()) ? `Некорректная дата: ${value}` : null;
+    const t = Date.parse(`${value}T00:00:00Z`);
+    if (Number.isNaN(t)) return `Некорректная дата: ${value}`;
+    // v2.1.0 (C20): calendar round-trip — Date нормализует 2026-02-31 в
+    // 2026-03-03 (NaN не даёт), поэтому сверяем компоненты обратно.
+    const d = new Date(t);
+    const ok =
+      d.getUTCFullYear() === Number(value.slice(0, 4)) &&
+      d.getUTCMonth() + 1 === Number(value.slice(5, 7)) &&
+      d.getUTCDate() === Number(value.slice(8, 10));
+    return ok ? null : `Некорректная дата: ${value}`;
   }
   return "Дата должна быть непустой строкой";
 }
