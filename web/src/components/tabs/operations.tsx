@@ -24,7 +24,7 @@ import { filterTxByScope } from "@/domain/sync/scope";
 import { ScopeFilter } from "@/db/schema";
 import { fmtMoney, haptic } from "@/domain/preferences";
 import { dayLabel, localIso, todayIso } from "@/domain/format";
-import { totalsByType } from "@/domain/balance";
+import { analyticsTotals } from "@/domain/analytics";
 import { debounceSearch } from "@/domain/search";
 import {
   balancesForAccounts,
@@ -32,6 +32,7 @@ import {
   duplicateTransactionToday,
   listAccounts,
   listCategories,
+  listExchangeRates,
   listMembers,
   listTags,
   listTemplates,
@@ -128,6 +129,8 @@ export function OperationsTab({
   const [accOpen, setAccOpen] = useState(false);
   const [accEditing, setAccEditing] = useState<Account | null>(null);
   const [baseCurrency, setBaseCurrency] = useState("RUB");
+  // v2.1.2 (P1 ревью v2.1.1): курсы для сводки (единые инварианты со «Статистикой»).
+  const [rates, setRates] = useState<Awaited<ReturnType<typeof listExchangeRates>>>([]);
   // v2.1.0 (C21): ref на обёртку ленты (скролл-контейнер — <main>, см. ниже).
   const listRef = useRef<HTMLDivElement | null>(null);
   // v2.1.1: корень вкладки — наблюдается ResizeObserver'ом (см. эффект ниже).
@@ -148,13 +151,14 @@ export function OperationsTab({
       search: search.trim() || undefined,
     });
     setTransactions(txs);
-    const [cats, accs, tagList, fs, ms, local] = await Promise.all([
+    const [cats, accs, tagList, fs, ms, local, rateList] = await Promise.all([
       listCategories({ activeOnly: true }),
       listAccounts(),
       listTags(),
       import("@/db/db").then((m) => m.loadFamilySettings(getDb())),
       listMembers(),
       import("@/db/db").then((m) => m.loadLocalSettings(getDb())),
+      listExchangeRates(),
     ]);
     setCategories(cats);
     setAccounts(accs);
@@ -162,6 +166,7 @@ export function OperationsTab({
     setMembers(ms);
     setCurrentMemberId(local.currentMemberId);
     setBaseCurrency(fs.baseCurrency || "RUB");
+    setRates(rateList); // v2.1.2 (P1): курсы для сводки вкладки
     setScope((prev) => prev || (fs.defaultScopeFilter as ScopeFilter) || "shared_and_mine");
     setBalances(await balancesForAccounts(accs));
   }, [period, customFrom, customTo, typeFilter, categoryFilter, tagFilter, accountFilter, search]);
@@ -233,10 +238,14 @@ export function OperationsTab({
   }, [transactions, accounts, currentMemberId, scope, authorFilter, debtOnly]);
 
   // Сводка СТРОГО по отфильтрованному набору (T1.6.2).
+  // v2.1.2 (P1 ревью v2.1.1): единые инварианты со «Статистикой» (analyticsTotals):
+  // конвертация в базовую валюту по курсам, исключение долгов (debtId != null),
+  // комиссии без двойного учёта. Раньше totalsByType складывал суммы в СВОИХ
+  // валютах операций — сводка была верной только для одноязычных расходов.
   const summary = useMemo(() => {
-    const t = totalsByType(visibleTxs);
-    return { income: t.income, expense: t.expense, fees: t.transferFees, balance: t.net };
-  }, [visibleTxs]);
+    const t = analyticsTotals(visibleTxs, baseCurrency, rates);
+    return { income: t.income, expense: t.expense, fees: t.fees, balance: t.income - t.expenseTotal, skipped: t.skippedWithoutRate };
+  }, [visibleTxs, baseCurrency, rates]);
 
   const groups = useMemo(() => {
     const byDate = new Map<string, { income: number; expense: number; items: EnrichedTx[] }>();
@@ -523,25 +532,29 @@ export function OperationsTab({
       )}
 
       {/* Сводка периода — строго по отфильтрованному набору */}
-      <div className="mb-4 grid grid-cols-4 gap-2 rounded-xl bg-surface p-3 shadow-sm">
-        <div>
-          <p className="text-xs text-muted">Доходы</p>
-          <p className="text-sm font-semibold text-emerald-600 tabular-nums">{fmtMoney(summary.income, baseCurrency)}</p>
+      <div className="mb-4 rounded-xl bg-surface p-3 shadow-sm">
+        <div className="grid grid-cols-4 gap-2">
+          <div>
+            <p className="text-xs text-muted">Доходы</p>
+            <p className="text-sm font-semibold text-emerald-600 tabular-nums">{fmtMoney(summary.income, baseCurrency)}</p>
+          </div>
+          <div>
+            <p className="text-xs text-muted">Расходы</p>
+            <p className="text-sm font-semibold text-red-500 tabular-nums">{fmtMoney(summary.expense, baseCurrency)}</p>
+          </div>
+          <div>
+            <p className="text-xs text-muted">Комиссии</p>
+            <p className="text-sm font-semibold text-amber-600 tabular-nums">{fmtMoney(summary.fees, baseCurrency)}</p>
+          </div>
+          <div>
+            <p className="text-xs text-muted">Баланс</p>
+            <p className={`text-sm font-semibold tabular-nums ${summary.balance >= 0 ? "text-main" : "text-red-600"}`}>
+              {fmtMoney(summary.balance, baseCurrency)}
+            </p>
+          </div>
         </div>
-        <div>
-          <p className="text-xs text-muted">Расходы</p>
-          <p className="text-sm font-semibold text-red-500 tabular-nums">{fmtMoney(summary.expense, baseCurrency)}</p>
-        </div>
-        <div>
-          <p className="text-xs text-muted">Комиссии</p>
-          <p className="text-sm font-semibold text-amber-600 tabular-nums">{fmtMoney(summary.fees, baseCurrency)}</p>
-        </div>
-        <div>
-          <p className="text-xs text-muted">Баланс</p>
-          <p className={`text-sm font-semibold tabular-nums ${summary.balance >= 0 ? "text-main" : "text-red-600"}`}>
-            {fmtMoney(summary.balance, baseCurrency)}
-          </p>
-        </div>
+        {/* v2.1.2 (P1): операции без курса в базовую валюту честно исключены из сводки */}
+        {summary.skipped > 0 && <p className="mt-2 text-xs text-faint">({summary.skipped} без курса)</p>}
       </div>
 
       {/* Периоды */}
