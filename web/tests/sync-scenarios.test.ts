@@ -52,7 +52,9 @@ import {
   SyncRunResult,
   buildConnectionCode,
   connectNewFamily,
+  countCloudActiveDevices,
   credsBase64,
+  ensureDirs,
   joinFamily,
   parseConnectionCode,
   runSync,
@@ -1261,4 +1263,135 @@ describe("v2.1.2 (P1 ревью v2.1.1)", () => {
     const aAccs = await getAll<Account>(a.db, STORE.accounts);
     expect(aAccs.some((x) => x.id === accB.id)).toBe(true);
   }, 30000);
+});
+
+// ---------------------------------------------------------------------------
+// v2.1.2 (P2 ревью v2.1.1): TOCTOU при pull, ensureDirs 409, битые пути
+// ---------------------------------------------------------------------------
+
+describe("v2.1.2 (P2 ревью): защита фазы записи pull", () => {
+  it("P2-04: TOCTOU — локальная правка (12:00) во время pull не затирается старым батчем (11:00)", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Первый");
+    applyDevice(a);
+    const cat = await saveCategory({ name: "Категория", type: "expense", icon: "C", color: "#1976D2" });
+    const acc = await saveAccount({ name: "Счёт", type: "cash", currency: "RUB" });
+    const tx1 = await saveTransaction({ type: "expense", amountMinor: 1000, currency: "RUB", accountId: acc.id, categoryId: cat.id, date: "2026-06-01", description: "v1 (10:00)" });
+    const familyId = await setupFamily(disk, [a]);
+    await sync(a, disk, familyId); // v1 ушла в облако и есть на A
+
+    // B подключается, правит операцию (v2, 11:00) и выгружает батч.
+    const b = await makeDevice(disk, "Второй");
+    applyDevice(b);
+    const familyKey = await a.secrets.get("sync:family_key");
+    const code = buildConnectionCode({ v: 1, familyId, familyKey: familyKey!, webdavLogin: "ivanov", webdavPassword: "app-password", label: "Наша семья" });
+    await joinFamily(
+      { db: b.db, transport: disk.transport, secrets: b.secrets, identity: { deviceId: b.deviceId, memberId: b.memberId }, webdavLogin: "ivanov", webdavPassword: "app-password", label: "Наша семья" },
+      code,
+    );
+    await sleep2();
+    await saveTransaction({ type: "expense", amountMinor: 2000, currency: "RUB", accountId: acc.id, categoryId: cat.id, date: "2026-06-01", description: "v2 (11:00)" }, tx1.id);
+    await sync(b, disk, familyId); // батч B с v2 (11:00) на «Диске»
+
+    // A держит v1 (10:00). Фаза чтения (2a) видит v1; на GET чужого батча
+    // «пользователь» успевает править операцию локально (v3, 12:00) —
+    // правка НОВЕЕ батча. Фаза записи обязана перечитать и проиграть LWW.
+    let injected = false;
+    const raceTransport: SyncTransport = {
+      async request(method: string, path: string, body?: Uint8Array): Promise<TransportResponse> {
+        const res = await disk.transport.request(method, path, body);
+        if (!injected && method === "GET" && path.includes(`batches/${encodeURIComponent(b.deviceId)}`)) {
+          injected = true;
+          applyDevice(a);
+          await saveTransaction({ type: "expense", amountMinor: 3000, currency: "RUB", accountId: acc.id, categoryId: cat.id, date: "2026-06-01", description: "v3 (12:00) локальная правка" }, tx1.id);
+        }
+        return res;
+      },
+    };
+    const res = await runSync(runDeps(a, disk, familyId, { transport: raceTransport }));
+    expect(res.status).toBe("ok");
+    expect(injected).toBe(true);
+
+    // Раньше os.put(entity) записывал v2 поверх v3 — правка 12:00 терялась.
+    const txA = await getOne<Transaction>(a.db, STORE.transactions, tx1.id);
+    expect(txA?.description).toBe("v3 (12:00) локальная правка");
+    expect(txA?.amountMinor).toBe(3000);
+  }, 30000);
+
+  it("P2-04: обычный pull (без гонки) по-прежнему применяет чужой батч (контроль)", async () => {
+    const disk = createFakeDisk();
+    const a = await makeDevice(disk, "Первый");
+    applyDevice(a);
+    const acc = await saveAccount({ name: "Счёт А", type: "cash", currency: "RUB" });
+    const familyId = await setupFamily(disk, [a]);
+    await sync(a, disk, familyId);
+
+    const b = await makeDevice(disk, "Второй");
+    applyDevice(b);
+    const familyKey = await a.secrets.get("sync:family_key");
+    const code = buildConnectionCode({ v: 1, familyId, familyKey: familyKey!, webdavLogin: "ivanov", webdavPassword: "app-password", label: "Наша семья" });
+    await joinFamily(
+      { db: b.db, transport: disk.transport, secrets: b.secrets, identity: { deviceId: b.deviceId, memberId: b.memberId }, webdavLogin: "ivanov", webdavPassword: "app-password", label: "Наша семья" },
+      code,
+    );
+    await sleep2();
+    const accB = await saveAccount({ name: "Счёт Б", type: "cash", currency: "RUB" });
+    await sync(b, disk, familyId);
+
+    await sync(a, disk, familyId);
+    const aAccs = await getAll<Account>(a.db, STORE.accounts);
+    expect(aAccs.some((x) => x.id === accB.id)).toBe(true);
+  }, 30000);
+});
+
+describe("v2.1.2 (P2 ревью): ensureDirs и битые пути указателей", () => {
+  it("P2-09: ensureDirs — 409 ЧЕСТНО повторяется после первого прохода (родители созданы)", async () => {
+    const mkcolCalls: string[] = [];
+    const transport: SyncTransport = {
+      async request(method: string, path: string): Promise<TransportResponse> {
+        if (method !== "MKCOL") throw new Error(`неожиданный метод ${method}`);
+        mkcolCalls.push(path);
+        // «Гонка» MKCOL: batches/ отвечает 409 на первую попытку.
+        if (path === "Kaznachei/fam-x/batches" && mkcolCalls.filter((p) => p === path).length === 1) {
+          return { status: 409 };
+        }
+        return { status: 201 };
+      },
+    };
+    await expect(ensureDirs(transport, "fam-x")).resolves.toBeUndefined();
+    expect(mkcolCalls.filter((p) => p === "Kaznachei/fam-x/batches").length).toBe(2);
+  });
+
+  it("P2-09: ensureDirs — повторный 409 наружу как понятная ошибка (не молчаливый успех)", async () => {
+    const transport: SyncTransport = {
+      async request(method: string, path: string): Promise<TransportResponse> {
+        if (method !== "MKCOL") throw new Error(`неожиданный метод ${method}`);
+        return path === "Kaznachei/fam-y/pointers" ? { status: 409 } : { status: 201 };
+      },
+    };
+    await expect(ensureDirs(transport, "fam-y")).rejects.toThrow(/pointers/);
+  });
+
+  it("P2-09: countCloudActiveDevices — битый %E0%A4 в пути указателя не роняет подсчёт", async () => {
+    const dir = "Kaznachei/fam-z";
+    const xml = (children: string[]): string =>
+      `<d:multistatus xmlns:d="DAV:">${children
+        .map((c) => `<d:response><d:href>/${c}</d:href></d:response>`)
+        .join("")}</d:multistatus>`;
+    const transport: SyncTransport = {
+      async request(method: string, path: string): Promise<TransportResponse> {
+        if (method === "PROPFIND" && path === `${dir}/pointers/`) {
+          return {
+            status: 207,
+            body: utf8Bytes(xml([`${dir}/pointers/dev%20ok.json`, `${dir}/pointers/bad%E0%A4dev.json`, `${dir}/pointers/dev-own.json`])),
+          };
+        }
+        throw new Error(`неожиданный запрос ${method} ${path}`);
+      },
+    };
+    // dev-own — своё (исключается); dev%20ok — чужое валидное; bad%E0%A4dev —
+    // битая percent-последовательность, раньше URIError ронял весь подсчёт.
+    const n = await countCloudActiveDevices(transport, "k".repeat(43), "fam-z", "dev-own");
+    expect(n).toBe(1);
+  });
 });
