@@ -567,10 +567,20 @@ export async function deleteDatabase(): Promise<void> {
   globalThis.__kaznacheiDb = undefined;
   if (typeof indexedDB === "undefined") return;
   await new Promise<void>((resolve) => {
+    // v2.1.0 (A9): onblocked больше не «молчаливый resolve» — держим промис до
+    // 3 с, пока другие вкладки закроют соединение (перезагрузка страницы после
+    // deleteDatabase закроет их в любом случае); onerror тоже завершает промис,
+    // а не оставляет БД в подвешенном состоянии.
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
     const req = indexedDB.deleteDatabase(DB_NAME);
-    req.onsuccess = () => resolve();
-    req.onerror = () => resolve();
-    req.onblocked = () => resolve();
+    req.onsuccess = () => done();
+    req.onerror = () => done();
+    req.onblocked = () => setTimeout(done, 3000);
   });
 }
 

@@ -93,7 +93,7 @@ export function SwipeRow({
       </div>
       <div
         className={`relative ${dragging ? "" : "transition-transform duration-150"}`}
-        style={{ transform: `translateX(${dx}px)` }}
+        style={{ transform: `translateX(${dx}px)`, touchAction: "pan-y" }}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}

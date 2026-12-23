@@ -55,6 +55,8 @@ export function dayMonthShort(iso: string): string {
 
 export interface PlannedOccurrence {
   ruleId: string;
+  /** Счёт правила — для фильтра по ScopeFilter (v2.1.0 C18). */
+  accountId: string | null;
   date: string;
   /** > 0 в валюте правила. */
   amountMinor: number;
@@ -66,7 +68,7 @@ export interface PlannedOccurrence {
 export interface PlannedRuleLike
   extends Pick<
     RecurringRule,
-    "id" | "type" | "amountMinor" | "currency" | "frequency" | "interval" | "daysOfWeek" | "dayOfMonth" | "startDate" | "endDate" | "lastAppliedDate" | "skippedDates" | "isPaused" | "deletedAt" | "description"
+    "id" | "type" | "amountMinor" | "currency" | "frequency" | "interval" | "daysOfWeek" | "dayOfMonth" | "startDate" | "endDate" | "lastAppliedDate" | "skippedDates" | "isPaused" | "deletedAt" | "description" | "accountId"
   > {
   // SyncableEntity-поля используются частично; deletedAt обязателен.
 }
@@ -102,6 +104,7 @@ export function plannedOccurrences(
       ) {
         out.push({
           ruleId: rule.id,
+          accountId: rule.accountId ?? null,
           date: cursor,
           amountMinor: rule.amountMinor,
           currency: rule.currency,
@@ -188,14 +191,22 @@ export function freeToSpend(input: FreeToSpendInput): FreeToSpendResult {
   if (hasBudgetMode) {
     const primaryBudget = totalBudget ?? categoryBudgets[0];
     const budgetCurrency = primaryBudget.currency;
-    const totalLimit = totalBudget
-      ? totalBudget.amountMinor
-      : categoryBudgets.reduce((acc, b) => {
-          // Лимиты категории в своей валюте-снимке; приводим к валюте
-          // основного бюджета (обычно та же baseCurrency-снимок).
-          const converted = convertTo(b.amountMinor, b.currency, budgetCurrency, rates);
-          return acc + (converted ?? b.amountMinor);
-        }, 0);
+    let totalLimit = 0;
+    if (totalBudget) {
+      totalLimit = totalBudget.amountMinor;
+    } else {
+      for (const b of categoryBudgets) {
+        // Лимиты категории в своей валюте-снимке; приводим к валюте
+        // основного бюджета (обычно та же baseCurrency-снимок).
+        const converted = convertTo(b.amountMinor, b.currency, budgetCurrency, rates);
+        if (converted === null) {
+          // v2.1.0 (C18): бюджет без курса ПРОПУСКАЕТСЯ — раньше складывался
+          // 1:1, смешивая валюты лимита и завышая «свободно до зарплаты».
+          continue;
+        }
+        totalLimit += converted;
+      }
+    }
 
     let spentSoFar = 0;
     let skippedWithoutRate = 0;
@@ -272,9 +283,16 @@ export function freeToSpend(input: FreeToSpendInput): FreeToSpendResult {
     liquidBalance += converted;
   }
 
+  // v2.1.0 (C18): remainingPlanned фильтруется по ScopeFilter — счёт правила
+  // должен быть видимым. Раньше вычитались и ЧУЖИЕ личные автоплатежи, хотя
+  // liquidBalance считается только по видимым счетам. Неизвестный счёт
+  // (не найден в списке) считается видимым.
+  const accById = new Map(accounts.filter((a) => !a.deletedAt).map((a) => [a.id, a]));
   let remainingPlanned = 0;
   for (const p of planned) {
     if (p.type !== "expense") continue;
+    const ruleAcc = p.accountId ? accById.get(p.accountId) : undefined;
+    if (ruleAcc && !isAccountVisible(ruleAcc, currentMemberId, scope)) continue;
     const converted = convertTo(p.amountMinor, p.currency, baseCurrency, rates);
     if (converted === null) {
       skippedWithoutRate++;

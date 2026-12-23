@@ -66,9 +66,13 @@ function tokenize(input: string): { tokens: Token[]; error?: string } {
   return { tokens };
 }
 
+/** v2.1.0 (C20): максимальная вложенность скобок в выражении. */
+const MAX_BRACKET_DEPTH = 32;
+
 class Parser {
   private pos = 0;
-
+  /** Текущая глубина скобок (против StackOverflow на гигантском вводе). */
+  private depth = 0;
   constructor(private readonly tokens: Token[]) {}
 
   /** Полный разбор: число или строка с ошибкой (однопроходный). */
@@ -133,12 +137,17 @@ class Parser {
     }
     if (tok.kind === "lparen") {
       this.pos++;
+      this.depth++;
+      if (this.depth > MAX_BRACKET_DEPTH) {
+        return "Слишком много вложенных скобок";
+      }
       const value = this.parseExpression();
       if (typeof value !== "number") return value;
       if (this.pos >= this.tokens.length || this.tokens[this.pos].kind !== "rparen") {
         return "Незакрытая скобка";
       }
       this.pos++;
+      this.depth--;
       return value;
     }
     return "Неполное выражение";

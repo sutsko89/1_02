@@ -14,6 +14,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import okhttp3.OkHttpClient;
@@ -55,12 +57,22 @@ final class GoogleDriveAuth {
     /** 1 МБ — верхний предел «ответа» браузера по loopback (защита от зависания). */
     private static final int MAX_REQUEST_LINE = 1024 * 1024;
 
+    /** v2.1.0 (C22): ОДИН переиспользуемый OkHttp-клиент с таймаутами для обмена
+     * кода на токены — раньше создавался new OkHttpClient() на каждый вход
+     * (без таймаутов: зависший обмен висел вечно). */
+    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build();
+
     private ServerSocket server;
     private Thread worker;
     private volatile boolean cancelled;
     private final AtomicReference<String> result = new AtomicReference<>(null);
-    /** CSRF-параметр state: генерируется на сессию, сверяется в редиректе. */
-    private final String state = GdriveOAuth.generateState();
+    /** CSRF-параметр state: генерируется В start() на сессию (v2.1.0 C22),
+     * сверяется с state редиректа через MessageDigest.isEqual (constant-time). */
+    private volatile String state;
 
     /**
      * Запускает loopback-сервер, открывает Chrome Custom Tab и возвращает "ok".
@@ -71,6 +83,10 @@ final class GoogleDriveAuth {
         stopWorker();
         cancelled = false;
         result.set(null);
+        // v2.1.0 (C22): state генерируется в start() — раньше генерировался при
+        // создании объекта (до старта сессии), что позволяло сессии стартовать
+        // со state, уже побывавшим в памяти дольше необходимого.
+        this.state = GdriveOAuth.generateState();
         String[] pkce = GdriveOAuth.generatePkce();
         try {
             server = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
@@ -183,8 +199,12 @@ final class GoogleDriveAuth {
                         continue;
                     }
                     String returnedState = parsed.getQueryParameter("state");
-                    // v1.7.1: CSRF-проверка state — редирект с чужим/пустым state игнорируем
-                    if (!state.equals(returnedState)) {
+                    // v1.7.1: CSRF-проверка state — редирект с чужим/пустым state игнорируем.
+                    // v2.1.0 (C22): сравнение через MessageDigest.isEqual (constant-time).
+                    if (returnedState == null || state == null
+                            || !MessageDigest.isEqual(
+                                    state.getBytes(StandardCharsets.US_ASCII),
+                                    returnedState.getBytes(StandardCharsets.US_ASCII))) {
                         respondHtml(s, "Проверка безопасности не пройдена — вернитесь в приложение и повторите вход.");
                         continue;
                     }
@@ -199,12 +219,14 @@ final class GoogleDriveAuth {
                                         : "Google не вернул код авторизации") + "}";
                     }
                     String tokens = GdriveOAuth.exchangeCode(GdriveOAuth.DEFAULT_TOKEN_BASE, clientId, clientSecret,
-                            code, codeVerifier, redirectUri, new OkHttpClient());
+                            code, codeVerifier, redirectUri, HTTP);
                     if (tokens == null) {
                         return "{\"state\":\"error\",\"error\":\"Сеть недоступна при обмене кода на токены\"}";
                     }
                     JSONObject json = new JSONObject(tokens);
-                    String refreshToken = json.optString("refresh_token", null);
+                    // v2.1.0 (A3): isNull вместо optString(key, null) — на Android
+                    // org.json при ЯВНОМ JSON-null возвращает строку "null".
+                    String refreshToken = json.isNull("refresh_token") ? null : json.optString("refresh_token", null);
                     if (refreshToken == null || refreshToken.isEmpty()) {
                         return "{\"state\":\"error\",\"error\":\"Google не вернул refresh_token — повторите вход\"}";
                     }

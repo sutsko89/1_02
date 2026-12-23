@@ -1,6 +1,5 @@
 package site.zai_ai.kaznachei_si8l.twa;
 
-import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Environment;
@@ -10,6 +9,7 @@ import android.webkit.WebView;
 /**
  * WebChromeClient для <input type="file"> (импорт JSON/CSV в «Настройках»).
  * Реплика DialogWebChromeClient из v1.4.0 (dex: onShowFileChooser).
+ * v2.1.0 (B13): удалён неиспользуемый импорт android.app.Activity.
  */
 public class DialogWebChromeClient extends WebChromeClient {
 
@@ -49,7 +49,9 @@ public class DialogWebChromeClient extends WebChromeClient {
                     if (androidx.core.content.ContextCompat.checkSelfPermission(activity,
                             android.Manifest.permission.CAMERA)
                             == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                        request.grant(request.getResources());
+                        // v2.1.0 (B13): выдаём ТОЛЬКО RESOURCE_VIDEO_CAPTURE,
+                        // не весь запрошенный набор ресурсов.
+                        request.grant(new String[]{android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE});
                     } else {
                         activity.requestWebCamera(request);
                     }

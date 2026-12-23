@@ -43,6 +43,21 @@ public final class WidgetUpdater {
         render(context, todayIso());
     }
 
+    /**
+     * v2.1.0 (A9): сброс виджета при «Удалить все данные» — снимок стирается,
+     * суточная задача WORK_WIDGET отменяется, виджет перерисовывается пустым.
+     */
+    public static void clearAndRender(Context context) {
+        widgetPrefs(context).edit().remove(KEY_STATE).apply();
+        try {
+            androidx.work.WorkManager.getInstance(context)
+                    .cancelUniqueWork(ReminderScheduler.WORK_WIDGET);
+        } catch (Exception ignored) {
+            // WorkManager недоступен (тесты) — сброс снимка уже выполнен
+        }
+        render(context, todayIso());
+    }
+
     /** Суточный пересчёт (WidgetDailyWorker ~00:05 / onUpdate виджета). */
     public static void recalcAndUpdate(Context context) {
         render(context, todayIso());

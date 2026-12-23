@@ -100,9 +100,11 @@ button {
   padding-bottom: env(safe-area-inset-bottom);
 }
 
-/* Системные поля даты в тёмной теме — иконки/выпадашки тёмные. */
+/* Системные поля даты/времени в тёмной теме — иконки/выпадашки тёмные.
+   v2.1.0 (C21): time добавлен (иконка часов оставалась светлой). */
 .dark input[type="date"],
 .dark input[type="month"],
+.dark input[type="time"],
 .dark select {
   color-scheme: dark;
 }

@@ -800,9 +800,15 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       for (const c of changes) {
         const localMap = localByStore.get(c.store as StoreName)!;
         const { toWrite } = mergeRemoteChanges(localMap, [c.entity as SyncableEntity]);
-        for (const e of toWrite) addWinner(c.store, e);
-        // Свежая запись становится локальным контекстом для последующих батчей.
-        localMap.set((c.entity as SyncableEntity).id, c.entity as SyncableEntity);
+        for (const e of toWrite) {
+          addWinner(c.store, e);
+          // v2.1.0 (A1): локальный контекст обновляет ТОЛЬКО выигравшая запись.
+          // Раньше remote-сущность попадала в localMap даже когда проигрывала
+          // (toWrite пуст): батч-1 (10:00) затирал свежую локальную правку
+          // (12:00) в контексте, и батч-2 (11:00) ложным образом «выигрывал»
+          // у подставленной 10:00 — в БД затиралась правка 12:00.
+          localMap.set(e.id, e);
+        }
       }
       acked[info.deviceId] = Math.max(acked[info.deviceId] ?? 0, info.seq);
       pulled += changes.length;
@@ -869,13 +875,29 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       const deviceList = (await getAll<{ id: string; isRevoked?: boolean; deletedAt?: string | null }>(db, STORE.devices)).filter(
         (d) => !d.deletedAt && !d.isRevoked,
       );
-      const pointerRels = parsePropfindHrefs(bodyText(await transport.request("PROPFIND", `${dir}/pointers/`, utf8Bytes(""))))
-        .map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p))
-        .filter((n) => /^pointers\/[^/]+\.json$/.test(n));
+      // v2.1.0 (A5): статус PROPFIND указателей проверяется — раньше ответ
+      // парсился без проверки (при 4xx/битом ответе parsePropfindHrefs получал
+      // не XML и кворум ложно проходил или падал на JSON.parse).
+      const pointersRes = await transport.request("PROPFIND", `${dir}/pointers/`, utf8Bytes(""));
+      if (pointersRes.status !== 207 && pointersRes.status !== 200 && pointersRes.status !== 404) {
+        return fail(transportErrorText(pointersRes, "Список указателей недоступен"));
+      }
+      const pointerRels = pointersRes.status === 404
+        ? []
+        : parsePropfindHrefs(bodyText(pointersRes))
+            .map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p))
+            .filter((n) => /^pointers\/[^/]+\.json$/.test(n));
       const others: Record<string, SyncPointer> = {};
       let allPointersRead = true;
       for (const rel of pointerRels) {
-        const devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+        // v2.1.0 (A5): decodeURIComponent в try/catch — битый
+        // (недекодируемый) путь указателя не должен ронять весь sync.
+        let devId: string;
+        try {
+          devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+        } catch {
+          continue;
+        }
         if (devId === identity.deviceId) continue;
         const getRes = await transport.request("GET", `${dir}/${rel}`);
         if (getRes.status !== 200) {
@@ -912,75 +934,103 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
         const maxExistingN = Math.max(maxSnapshotN, snapshotN);
         const nextN = maxExistingN + 1;
         const snapRel = snapshotPath(nextN);
-        // Слитый итог: по каждому (store,id) — победитель по updatedAt/deviceId.
-        const merged = new Map<string, SyncableEntity>();
-        // v1.6.1 (баг v1.6.0): сначала подмешиваем сущности ПРЕДЫДУЩЕГО
-        // snapshot-N. Без цепочки snapshot-(N+1) собирался только из свежих
-        // батчей — после ВТОРОЙ компактации всё, что вошло в snapshot-1, но
-        // не переписывалось батчами позже, исчезало для новых устройств.
-        if (maxExistingN >= 1) {
-          const prevRel = snapshotPath(maxExistingN);
-          const prevRes = await transport.request("GET", `${dir}/${prevRel}`);
-          if (prevRes.status !== 200) return fail(transportErrorText(prevRes, "Скачивание предыдущего снапшота"));
-          const prevText = await decryptFromFamily(familyKey, JSON.parse(bodyText(prevRes)), syncAad(config.familyId, prevRel));
-          const prevSnap = parseSnapshotFile(prevRel, prevText);
-          for (const [store, entities] of Object.entries(prevSnap.entities)) {
-            if (!SYNCED_STORES.includes(store as SyncedStore)) continue;
-            for (const e of entities as SyncableEntity[]) merged.set(`${store}:${e.id}`, e);
+        // v2.1.0 (A5): гонка компактации двух устройств — перед PUT повторно
+        // проверяем, что snapshot-nextN ещё не записал соперник. Если уже
+        // записан (200/207) — компактация откладывается на следующий цикл:
+        // батчи остаются на месте, повторное слияние не теряет данные.
+        const checkSnapRes = await transport.request("GET", `${dir}/${snapRel}`);
+        const snapTaken = checkSnapRes.status === 200 || checkSnapRes.status === 207;
+        if (checkSnapRes.status !== 404 && !snapTaken) {
+          return fail(transportErrorText(checkSnapRes, "Проверка снапшота перед записью"));
+        }
+        if (!snapTaken) {
+          // Слитый итог: по каждому (store,id) — победитель по updatedAt/deviceId.
+          const merged = new Map<string, SyncableEntity>();
+          // v1.6.1 (баг v1.6.0): сначала подмешиваем сущности ПРЕДЫДУЩЕГО
+          // snapshot-N. Без цепочки snapshot-(N+1) собирался только из свежих
+          // батчей — после ВТОРОЙ компактации всё, что вошло в snapshot-1, но
+          // не переписывалось батчами позже, исчезало для новых устройств.
+          if (maxExistingN >= 1) {
+            const prevRel = snapshotPath(maxExistingN);
+            const prevRes = await transport.request("GET", `${dir}/${prevRel}`);
+            if (prevRes.status !== 200) return fail(transportErrorText(prevRes, "Скачивание предыдущего снапшота"));
+            const prevText = await decryptFromFamily(familyKey, JSON.parse(bodyText(prevRes)), syncAad(config.familyId, prevRel));
+            const prevSnap = parseSnapshotFile(prevRel, prevText);
+            for (const [store, entities] of Object.entries(prevSnap.entities)) {
+              if (!SYNCED_STORES.includes(store as SyncedStore)) continue;
+              for (const e of entities as SyncableEntity[]) merged.set(`${store}:${e.id}`, e);
+            }
+            prevCovered = { ...prevSnap.covered };
           }
-          prevCovered = { ...prevSnap.covered };
-        }
-        for (const rel of batchRels) {
-          let batch = batchCache.get(rel);
-          if (!batch) {
-            const getRes = await transport.request("GET", `${dir}/${rel}`);
-            if (getRes.status !== 200) return fail(transportErrorText(getRes, `Скачивание ${rel} (компактация)`));
-            const text = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(config.familyId, rel));
-            batch = parseBatchFile(rel, text);
+          for (const rel of batchRels) {
+            let batch = batchCache.get(rel);
+            if (!batch) {
+              const getRes = await transport.request("GET", `${dir}/${rel}`);
+              if (getRes.status !== 200) return fail(transportErrorText(getRes, `Скачивание ${rel} (компактация)`));
+              const text = await decryptFromFamily(familyKey, JSON.parse(bodyText(getRes)), syncAad(config.familyId, rel));
+              batch = parseBatchFile(rel, text);
+            }
+            for (const c of filterBatchChanges(batch.changes)) {
+              const e = c.entity as SyncableEntity;
+              const prev = merged.get(`${c.store}:${e.id}`);
+              // Тот же LWW, что и в merge.ts (tombstone-aware), — единая семантика.
+              if (!prev || remoteWins(prev, e)) merged.set(`${c.store}:${e.id}`, e);
+            }
           }
-          for (const c of filterBatchChanges(batch.changes)) {
-            const e = c.entity as SyncableEntity;
-            const prev = merged.get(`${c.store}:${e.id}`);
-            // Тот же LWW, что и в merge.ts (tombstone-aware), — единая семантика.
-            if (!prev || remoteWins(prev, e)) merged.set(`${c.store}:${e.id}`, e);
+          const entities: Record<string, SyncableEntity[]> = {};
+          for (const [key, entity] of merged) {
+            const store = key.slice(0, key.lastIndexOf(":"));
+            (entities[store] ??= []).push(entity);
           }
+          // v1.6.1: covered наследуется от предыдущего снапшота (старые батчи
+          // удалены — их seq всё ещё должны считаться «покрытыми» у новых устройств).
+          const coveredAll: Record<string, number> = { ...prevCovered };
+          for (const b of batchInfos) coveredAll[b.deviceId] = Math.max(coveredAll[b.deviceId] ?? 0, b.seq);
+          const snapshot = { v: 1 as const, kind: "snapshot" as const, snapshotN: nextN, createdAt: nowIso, covered: coveredAll, entities };
+          const envelope = await encryptForFamily(familyKey, JSON.stringify(snapshot), syncAad(config.familyId, snapRel));
+          const putSnapRes = await transport.request("PUT", `${dir}/${snapRel}`, utf8Bytes(JSON.stringify(envelope)));
+          if (putSnapRes.status !== 201 && putSnapRes.status !== 204 && putSnapRes.status !== 200) {
+            return fail(transportErrorText(putSnapRes, "Сохранение снапшота"));
+          }
+          snapshotN = nextN;
+          // v2.1.0 (A5): удаляем устаревшие snapshot-K.json (K < nextN) — новый
+          // снапшот покрывает всё их содержимое. Чистка не критична: неудачное
+          // удаление повторится при следующей компактации.
+          try {
+            const afterRes = await transport.request("PROPFIND", `${dir}/`, utf8Bytes(""));
+            if (afterRes.status === 207 || afterRes.status === 200) {
+              const staleSnaps = parsePropfindHrefs(bodyText(afterRes))
+                .map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p))
+                .map((n) => ({ n, k: parseSnapshotName(n) }))
+                .filter((x): x is { n: string; k: number } => x.k !== null && x.k < nextN);
+              for (const s of staleSnaps) {
+                await transport.request("DELETE", `${dir}/${s.n}`);
+              }
+            }
+          } catch {
+            // чистка старых снапшотов не влияет на целостность синка
+          }
+          // Удаление подтверждённых батчей (лимит 200 за цикл — остальное на следующий раз).
+          for (const rel of sortBatchPaths(batchRels).slice(0, 200)) {
+            const delRes = await transport.request("DELETE", `${dir}/${rel}`);
+            if (delRes.status === 204 || delRes.status === 200 || delRes.status === 404) compacted += 1;
+          }
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction([STORE.localSettings], "readwrite");
+            const getReq = tx.objectStore(STORE.localSettings).get(local.deviceId);
+            getReq.onsuccess = () => {
+              const cur = getReq.result as LocalDeviceSettings | undefined;
+              if (!cur) return;
+              tx.objectStore(STORE.localSettings).put({
+                ...cur,
+                sync: { ...(cur.sync ?? syncState), acked, snapshotN },
+              });
+            };
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+          });
         }
-        const entities: Record<string, SyncableEntity[]> = {};
-        for (const [key, entity] of merged) {
-          const store = key.slice(0, key.lastIndexOf(":"));
-          (entities[store] ??= []).push(entity);
-        }
-        // v1.6.1: covered наследуется от предыдущего снапшота (старые батчи
-        // удалены — их seq всё ещё должны считаться «покрытыми» у новых устройств).
-        const coveredAll: Record<string, number> = { ...prevCovered };
-        for (const b of batchInfos) coveredAll[b.deviceId] = Math.max(coveredAll[b.deviceId] ?? 0, b.seq);
-        const snapshot = { v: 1 as const, kind: "snapshot" as const, snapshotN: nextN, createdAt: nowIso, covered: coveredAll, entities };
-        const envelope = await encryptForFamily(familyKey, JSON.stringify(snapshot), syncAad(config.familyId, snapRel));
-        const putSnapRes = await transport.request("PUT", `${dir}/${snapRel}`, utf8Bytes(JSON.stringify(envelope)));
-        if (putSnapRes.status !== 201 && putSnapRes.status !== 204 && putSnapRes.status !== 200) {
-          return fail(transportErrorText(putSnapRes, "Сохранение снапшота"));
-        }
-        snapshotN = nextN;
-        // Удаление подтверждённых батчей (лимит 200 за цикл — остальное на следующий раз).
-        for (const rel of sortBatchPaths(batchRels).slice(0, 200)) {
-          const delRes = await transport.request("DELETE", `${dir}/${rel}`);
-          if (delRes.status === 204 || delRes.status === 200 || delRes.status === 404) compacted += 1;
-        }
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction([STORE.localSettings], "readwrite");
-          const getReq = tx.objectStore(STORE.localSettings).get(local.deviceId);
-          getReq.onsuccess = () => {
-            const cur = getReq.result as LocalDeviceSettings | undefined;
-            if (!cur) return;
-            tx.objectStore(STORE.localSettings).put({
-              ...cur,
-              sync: { ...(cur.sync ?? syncState), acked, snapshotN },
-            });
-          };
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-          tx.onabort = () => reject(tx.error);
-        });
       }
     }
 
@@ -1008,11 +1058,10 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
     });
-    if (pulled > 0 || compacted > 0) {
-      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-        window.dispatchEvent(new CustomEvent("kaznachei-data-changed"));
-      }
-    }
+    // v2.1.0 (A2): повторный dispatch «kaznachei-data-changed» после pull убран —
+    // tx.oncomplete выше уже вызывает notifyDataChanged() (событие + реестр
+    // слушателей). Дублированное событие гоняло лишний цикл синка: pull →
+    // событие → scheduler.notifyChange() → pull, и т.д.
     return { status: "ok", pushed, pulled, compacted, driftMs };
   } catch (e) {
     return fail(e instanceof Error ? e.message : "Неизвестная ошибка синхронизации");
@@ -1027,7 +1076,13 @@ export async function loadOtherPointers(transport: SyncTransport, familyKey: str
     .map((p) => (p.startsWith(`${dir}/`) ? p.slice(dir.length + 1) : p))
     .filter((n) => /^pointers\/[^/]+\.json$/.test(n));
   for (const rel of pointerRels) {
-    const devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+    // v2.1.0 (A5): decodeURIComponent в try/catch — битый путь не роняет экран.
+    let devId: string;
+    try {
+      devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+    } catch {
+      continue;
+    }
     if (devId === ownDeviceId) continue;
     const getRes = await transport.request("GET", `${dir}/${rel}`);
     if (getRes.status !== 200) continue;

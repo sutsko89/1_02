@@ -42,10 +42,10 @@ public class WidgetMathTest {
     }
 
     @Test
-    public void stale_afterTwoDays() {
+    public void stale_afterOneDay() {
         assertFalse(WidgetMath.stale("2026-12-23", "2026-12-23")); // сегодня — свежий снимок
-        assertFalse(WidgetMath.stale("2026-12-22", "2026-12-23")); // 1 день назад — ещё свежий
-        assertTrue(WidgetMath.stale("2026-12-21", "2026-12-23"));  // 2 дня (48 ч) — устарел
+        assertTrue(WidgetMath.stale("2026-12-22", "2026-12-23"));  // 1 день назад — уже с датой (C21, было 48 ч)
+        assertTrue(WidgetMath.stale("2026-12-21", "2026-12-23"));  // 2 дня — устарел
         assertTrue(WidgetMath.stale("2026-12-20", "2026-12-23"));
     }
 

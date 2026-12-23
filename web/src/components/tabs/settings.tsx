@@ -25,10 +25,12 @@ import { applyTheme } from "@/domain/theme";
 import { CURRENCIES } from "@/domain/money";
 import { fmtMoney, setHapticsEnabled, setHideAmounts } from "@/domain/preferences";
 import { importCsv } from "@/domain/csv";
-import { buildBackupJson, parseBackup, restoreBackup, type RestoreMode } from "@/domain/backup";
+import { buildBackupJson, parseBackup, restoreBackup, MAX_BACKUP_JSON_BYTES, type RestoreMode } from "@/domain/backup";
 import { localTodayIso } from "@/domain/format";
 import { getBridge, saveOrDownload } from "@/domain/bridge";
-import { createPinSecret, validatePinFormat, verifyPin } from "@/domain/pin";
+import { SECRET_FAMILY_KEY, SECRET_GDRIVE_REFRESH_TOKEN, SECRET_GDRIVE_ROOT_FOLDER_ID, SECRET_WEBDAV_CREDS } from "@/domain/sync/service";
+import { notifyDataChanged, STORE, StoreName } from "@/db/db";
+import { createPinSecret, validatePinFormat, verifyPin, pinLockAfterFailure, pinLockSecondsLeft, isPinLocked } from "@/domain/pin";
 import { pushReminderState, scheduleNotificationsPass } from "@/domain/notifications";
 import type { LocalDeviceSettings, PinSecret } from "@/db/schema";
 import { CATEGORY_COLORS } from "@/domain/category-visuals";
@@ -53,8 +55,6 @@ import {
   importV1DumpIntoDb,
   loadFamilySettings,
   loadLocalSettings,
-  putMany,
-  STORE,
 } from "@/db/db";
 
 const THEME_OPTIONS = [
@@ -207,6 +207,10 @@ export function SettingsTab(): ReactNode {
   async function importJson(file: File): Promise<void> {
     try {
       const raw = await file.text();
+      // v2.1.0 (A8): лимит размера ДО JSON.parse (защита от OOM-краха вкладки).
+      if (new TextEncoder().encode(raw).length > MAX_BACKUP_JSON_BYTES) {
+        throw new Error(`файл больше ${Math.round(MAX_BACKUP_JSON_BYTES / (1024 * 1024))} МБ`);
+      }
       const parsed = JSON.parse(raw) as {
         schemaVersion?: number;
         data?: Record<string, unknown[]>;
@@ -216,6 +220,7 @@ export function SettingsTab(): ReactNode {
         settings?: unknown[];
         accounts?: unknown[];
         recurring?: unknown[];
+        tags?: unknown[];
       };
       // Формат v2 (с sha256) — через zod-валидацию и режимы восстановления.
       if (parsed.schemaVersion === 2) {
@@ -243,10 +248,39 @@ export function SettingsTab(): ReactNode {
       }
       // Упрощённый v2 из v1.4.1.
       if (parsed.version === 2 && parsed.data) {
+        // v2.1.0 (A8): ВАЛИДАЦИЯ ДО ОЧИСТКИ — неполный/битый файл безопасно
+        // отклоняется без изменения БД (раньше все store очищались ДО
+        // какой-либо проверки содержимого, и файл без transactions оставлял
+        // пустую базу).
+        const d = parsed.data;
+        const entityArrays: Array<[StoreName, unknown[]]> = [
+          [STORE.accounts, d.accounts ?? []],
+          [STORE.categories, d.categories ?? []],
+          [STORE.transactions, d.transactions ?? []],
+          [STORE.recurringRules, d.recurring_rules ?? []],
+          [STORE.budgets, d.budgets ?? []],
+          [STORE.templates, d.templates ?? []],
+          [STORE.members, d.members ?? []],
+          [STORE.devices, d.devices ?? []],
+          [STORE.familySettings, d.family_settings ?? []],
+        ];
+        const tagsArray = d.tags;
+        if (tagsArray !== undefined && !Array.isArray(tagsArray)) {
+          throw new Error("поле «tags» в файле не массив");
+        }
+        for (const [store, items] of entityArrays) {
+          if (!Array.isArray(items)) throw new Error(`«${store}» в файле не массив`);
+          for (const item of items) {
+            const id = (item as { id?: unknown } | null)?.id;
+            if (typeof item !== "object" || item === null || typeof id !== "string" || id.length === 0) {
+              throw new Error(`«${store}»: запись без непустого id`);
+            }
+          }
+        }
         if (
           !(await confirmRequest({
             title: "Заменить все данные?",
-            message: "Импорт удалит текущие счета, категории и операции и вставит данные из файла.",
+            message: "Импорт удалит текущие счета, категории и операции и вставит данные из файла. Сначала будет сохранён автобэкап.",
             confirmLabel: "Заменить",
             danger: true,
           }))
@@ -254,32 +288,62 @@ export function SettingsTab(): ReactNode {
           return;
         }
         const db = getDb();
-        for (const store of Object.values(STORE)) await clearStoreExport(db, store);
-        const d = parsed.data;
-        await putMany(db, STORE.accounts, d.accounts ?? []);
-        await putMany(db, STORE.categories, d.categories ?? []);
-        await putMany(db, STORE.transactions, d.transactions ?? []);
-        await putMany(db, STORE.recurringRules, d.recurring_rules ?? []);
-        await putMany(db, STORE.budgets, d.budgets ?? []);
-        await putMany(db, STORE.templates, d.templates ?? []);
-        await putMany(db, STORE.members, d.members ?? []);
-        await putMany(db, STORE.devices, d.devices ?? []);
-        await putMany(db, STORE.familySettings, d.family_settings ?? []);
-        await putMany(db, STORE.localSettings, d.local_device_settings ?? []);
+        // v2.1.0 (A8): автобэкап текущего состояния ДО записи (как у restore).
+        const autoDate = localTodayIso();
+        const autoBackupJson = await buildBackupJson(db, APP_VERSION);
+        saveOrDownload(`kaznachei_autobackup_${autoDate}.json`, autoBackupJson, "application/json");
+        // v2.1.0 (A8): ОДНА readwrite-транзакция (очистка + запись) — сбой
+        // посреди импорта больше не оставляет БД наполовину очищенной.
+        // local_device_settings НЕ трогается: идентичность устройства, ПИН и
+        // настройки блокировки/уведомлений переживают импорт.
+        const storesInTx: StoreName[] = [...entityArrays.map(([s]) => s), STORE.tags, STORE.syncOutbox];
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(storesInTx, "readwrite");
+          const os = (s: StoreName) => tx.objectStore(s);
+          for (const s of storesInTx) os(s).clear();
+          for (const [s, items] of entityArrays) {
+            for (const item of items as Record<string, unknown>[]) os(s).put(item);
+          }
+          if (Array.isArray(tagsArray)) {
+            for (const item of tagsArray as Record<string, unknown>[]) os(STORE.tags).put(item);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+        });
+        // v2.1.0 (A8): событие для вкладок и кэша снимка транзакций.
+        notifyDataChanged();
         toast("Данные импортированы. Перезапустите приложение", "success", 4000);
         await load();
         return;
       }
       // Формат v1.4.0 — миграция.
       if (Array.isArray(parsed.categories) && Array.isArray(parsed.transactions)) {
-        const { importV1DumpIntoDb } = await import("@/db/db");
-        await importV1DumpIntoDb(getDb(), {
+        // v2.1.0 (A8): подтверждение + автобэкап текущего состояния ДО миграции
+        // + событие обновления данных после записи (раньше импорт v1 шёл без
+        // подтверждения и без копии).
+        if (
+          !(await confirmRequest({
+            title: "Импортировать данные v1?",
+            message: "Данные из файла v1.4.0 будут мигрированы в формат v2. Сначала будет сохранён автобэкап текущих данных.",
+            confirmLabel: "Импортировать",
+            danger: true,
+          }))
+        ) {
+          return;
+        }
+        const db = getDb();
+        const autoDate = localTodayIso();
+        const autoBackupJson = await buildBackupJson(db, APP_VERSION);
+        saveOrDownload(`kaznachei_autobackup_${autoDate}.json`, autoBackupJson, "application/json");
+        await importV1DumpIntoDb(db, {
           accounts: (parsed.accounts ?? []) as never[],
           categories: parsed.categories as never[],
           transactions: parsed.transactions as never[],
           settings: (parsed.settings ?? []) as never[],
           recurring: (parsed.recurring ?? []) as never[],
         });
+        notifyDataChanged();
         toast("Данные v1 импортированы (мигрированы в v2). Перезапустите приложение", "success", 4000);
         await load();
         return;
@@ -411,8 +475,35 @@ export function SettingsTab(): ReactNode {
   async function disablePin(): Promise<void> {
     // v2.0.1: отключение требует текущий ПИН (панель pinDisableOpen) —
     // раньше хватило одного confirm, экран мог остаться разблокированным.
-    if (!pinSecret || !(await verifyPin(pinCurrent, pinSecret))) {
-      setPinError("Неверный текущий ПИН");
+    // v2.1.0 (B16): учитывается персистентная блокировка попыток — при 5+
+    // ошибках подряд отключение отклоняется до конца таймаута, неудачная
+    // попытка увеличивает счётчик (как на экране блокировки).
+    if (!pinSecret) {
+      setPinError("Блокировка не включена");
+      return;
+    }
+    const local = await loadLocalSettings(getDb());
+    const nowIso = new Date().toISOString();
+    if (isPinLocked(local.pinLockUntil ?? null, nowIso)) {
+      const left = pinLockSecondsLeft(local.pinLockUntil ?? null, nowIso);
+      setPinError(`Слишком много попыток — ввод заблокирован ещё ${left} с`);
+      return;
+    }
+    if (!(await verifyPin(pinCurrent, pinSecret))) {
+      const next = pinLockAfterFailure(
+        { failedAttempts: local.pinFailedAttempts ?? 0, lockUntil: local.pinLockUntil ?? null },
+        nowIso,
+      );
+      try {
+        await saveLocalSettings({ pinFailedAttempts: next.failedAttempts, pinLockUntil: next.lockUntil });
+      } catch {
+        // счётчик не критичен для целостности
+      }
+      setPinError(
+        next.lockUntil
+          ? `Неверный текущий ПИН — ввод заблокирован на ${pinLockSecondsLeft(next.lockUntil, nowIso)} с`
+          : "Неверный текущий ПИН",
+      );
       return;
     }
     if (!(await confirmRequest({
@@ -563,11 +654,14 @@ export function SettingsTab(): ReactNode {
             checked={pinEnabled}
             onChange={(e) => {
               if (e.target.checked) {
+                // v2.1.0 (B16): панели установки и отключения взаимоисключающие.
                 setPinSetupOpen(true);
+                setPinDisableOpen(false);
                 setPinError(null);
               } else {
                 // v2.0.1: отключение — через панель с обязательным текущим ПИНом.
                 setPinDisableOpen(true);
+                setPinSetupOpen(false);
                 setPinCurrent("");
                 setPinError(null);
               }
@@ -580,6 +674,7 @@ export function SettingsTab(): ReactNode {
           <div className="mt-3 space-y-2 rounded-lg bg-surface-2 p-3">
             <p className="text-xs font-medium text-main">Отключение блокировки</p>
             <input
+              type="password"
               className={inputCls}
               value={pinCurrent}
               onChange={(e) => setPinCurrent(e.target.value.replace(/\D/g, "").slice(0, 6))}
@@ -613,6 +708,7 @@ export function SettingsTab(): ReactNode {
             <p className="text-xs font-medium text-main">{pinEnabled ? "Смена ПИНа" : "Задайте новый ПИН"}</p>
             {pinEnabled && (
               <input
+                type="password"
                 className={inputCls}
                 value={pinCurrent}
                 onChange={(e) => setPinCurrent(e.target.value.replace(/\D/g, "").slice(0, 6))}
@@ -622,19 +718,21 @@ export function SettingsTab(): ReactNode {
               />
             )}
             <input
+              type="password"
               className={inputCls}
               value={pin1}
               onChange={(e) => setPin1(e.target.value.replace(/\D/g, "").slice(0, 6))}
               inputMode="numeric"
-              autoComplete="off"
+              autoComplete="new-password"
               placeholder="Новый ПИН (4–6 цифр)"
             />
             <input
+              type="password"
               className={inputCls}
               value={pin2}
               onChange={(e) => setPin2(e.target.value.replace(/\D/g, "").slice(0, 6))}
               inputMode="numeric"
-              autoComplete="off"
+              autoComplete="new-password"
               placeholder="Повторите ПИН"
             />
             {pinError && <p className="text-xs text-red-500">{pinError}</p>}
@@ -664,7 +762,9 @@ export function SettingsTab(): ReactNode {
         {pinEnabled && !pinSetupOpen && (
           <button
             onClick={() => {
+              // v2.1.0 (B16): панели установки и отключения взаимоисключающие.
               setPinSetupOpen(true);
+              setPinDisableOpen(false);
               setPinCurrent("");
               setPinError(null);
             }}
@@ -1261,9 +1361,61 @@ export function SettingsTab(): ReactNode {
                   danger: true,
                 })
               ) {
+                // v2.1.0 (A9): полный сброс ЛОКАЛЬНОГО контекста, а не только БД.
+                const bridge = getBridge();
+                if (bridge) {
+                  // 1. WorkManager: пустой ReminderState отменяет вечернее и
+                  //    регулярные напоминания; пустой WidgetState стирает снимок,
+                  //    отменяет WORK_WIDGET и перерисовывает виджет пустым.
+                  try {
+                    bridge.syncReminderState?.("");
+                  } catch {
+                    // не критично
+                  }
+                  try {
+                    bridge.updateWidgetData?.("");
+                  } catch {
+                    // не критично
+                  }
+                  // 2. FLAG_SECURE и lockGuard сбрасываются — блокировки больше нет.
+                  try {
+                    bridge.setSecureFlag?.(false);
+                  } catch {
+                    // не критично
+                  }
+                  try {
+                    bridge.setLockGuard?.(false);
+                  } catch {
+                    // не критично
+                  }
+                  // 3. Нативные секреты (EncryptedSharedPreferences): ключ семьи,
+                  //    WebDAV-креды, Google-токены.
+                  for (const key of [
+                    SECRET_FAMILY_KEY,
+                    SECRET_WEBDAV_CREDS,
+                    SECRET_GDRIVE_REFRESH_TOKEN,
+                    SECRET_GDRIVE_ROOT_FOLDER_ID,
+                  ]) {
+                    try {
+                      bridge.secureDelete?.(key);
+                    } catch {
+                      // не критично
+                    }
+                  }
+                }
+                // 4. localStorage-хвосты (метка момента сворачивания для автоблокировки).
+                try {
+                  localStorage.removeItem("kaznachei-lock-hidden-at");
+                } catch {
+                  // не критично
+                }
                 await clearAllData();
+                // v2.1.0 (A9): onblocked/onerror обрабатываются в deleteDatabase —
+                // другие вкладки не оставляют соединение открытым навсегда.
                 await deleteDatabase();
-                toast("Данные удалены. Перезапустите приложение", "success", 4000);
+                // v2.1.0 (A9): перезагрузка вместо «перезапустите приложение» —
+                // кэши, слушатели и мост гарантированно пересоздаются с пустой БД.
+                window.location.reload();
               }
             })()
           }
@@ -1339,16 +1491,6 @@ function TagCreateInline({ onCreated }: { onCreated: () => void }): ReactNode {
 function getDb(): IDBDatabase {
   if (!globalThis.__kaznacheiDb) throw new Error("БД не открыта");
   return globalThis.__kaznacheiDb;
-}
-
-async function clearStoreExport(db: IDBDatabase, store: string): Promise<void> {
-  const tx = db.transaction(store, "readwrite");
-  tx.objectStore(store).clear();
-  await new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
-  });
 }
 
 export { ConfirmHost };

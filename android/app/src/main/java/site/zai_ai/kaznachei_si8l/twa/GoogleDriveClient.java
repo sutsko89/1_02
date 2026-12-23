@@ -3,10 +3,10 @@ package site.zai_ai.kaznachei_si8l.twa;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -104,10 +104,13 @@ public class GoogleDriveClient {
     private final OkHttpClient client;
     /** Кодировщик base64 (мост передаёт android.util.Base64 NO_WRAP; тесты — java.util.Base64). */
     private final Function<byte[], String> base64Encode;
-    /** Кеш относительного пути (после отрезания префикса) → fileId; сбрасывается при 404. */
-    private final Map<String, String> pathToFileId = new HashMap<>();
-    private String accessToken;
-    private long accessTokenExpiresAtMs = 0;
+    /** Кеш относительного пути (после отрезания префикса) → fileId; сбрасывается при 404.
+     * v2.1.0 (A3): ConcurrentHashMap — кеш читается/пишется из разных потоков
+     * JavaBridge (синк + запросы UI), HashMap не был потокобезопасным. */
+    private final Map<String, String> pathToFileId = new ConcurrentHashMap<>();
+    /** v2.1.0 (A3): volatile — токен обновляется в одном потоке, читается в других. */
+    private volatile String accessToken;
+    private volatile long accessTokenExpiresAtMs = 0;
 
     /** Продакшн: фиксированные allowlist-базы, base64 — android.util.Base64. */
     public GoogleDriveClient(String clientId, String clientSecret, String refreshToken,
@@ -150,8 +153,13 @@ public class GoogleDriveClient {
      * Виртуальная WebDAV-операция. path — относительный путь от корня Диска в
      * терминах протокола синка: «Kaznachei/<familyId>/...»; пустой путь
      * допустим только для PROPFIND (probe доступности).
+     *
+     * v2.1.0 (A3): synchronized — клиент использовался из нескольких потоков
+     * JavaBridge одновременно (авто-синк по расписанию + ручной цикл + UI):
+     * гонка за accessToken/pathToFileId приводила к двойному refresh-токену
+     * и порче кеша путей.
      */
-    public String request(String method, String path, byte[] body) {
+    public synchronized String request(String method, String path, byte[] body) {
         if (method == null || !METHODS.contains(method)) {
             return error("Метод не входит в allowlist Google Диска");
         }
@@ -187,7 +195,7 @@ public class GoogleDriveClient {
         } catch (RevokedException e) {
             // v1.7.0: 401 invalid_grant → понятное сообщение + флаг revoked:
             // runSync переводит это в статус "revoked" (планировщик останавливается).
-            return "{\"status\":0,\"error\":\"" + jsonEscape(e.getMessage()) + "\",\"revoked\":true}";
+            return "{\"status\":0,\"error\":" + org.json.JSONObject.quote(e.getMessage() == null ? "" : e.getMessage()) + ",\"revoked\":true}";
         } catch (Exception e) {
             return error("Сеть недоступна: " + safe(e.getMessage()));
         }
@@ -199,7 +207,7 @@ public class GoogleDriveClient {
      * sync:gdrive_root_folder_id). Только для ПЕРВОГО подключения — у клиента
      * rootFolderId == null (виртуальный корень = корень Диска «root»).
      */
-    public String resolveOrCreateRoot(String path) {
+    public synchronized String resolveOrCreateRoot(String path) {
         if (path == null || !path.startsWith(DISK_ROOT_NAME + "/") || !isValidPath(path, false)) {
             return error("Разрешены только пути вида " + DISK_ROOT_NAME + "/<familyId>");
         }
@@ -212,7 +220,7 @@ public class GoogleDriveClient {
             if (cap.date != null) out.put("date", cap.date);
             return out.toString();
         } catch (RevokedException e) {
-            return "{\"status\":0,\"error\":\"" + jsonEscape(e.getMessage()) + "\",\"revoked\":true}";
+            return "{\"status\":0,\"error\":" + org.json.JSONObject.quote(e.getMessage() == null ? "" : e.getMessage()) + ",\"revoked\":true}";
         } catch (Exception e) {
             return error("Сеть недоступна: " + safe(e.getMessage()));
         }
@@ -321,8 +329,10 @@ public class GoogleDriveClient {
                 .put("name", name)
                 .put("parents", new JSONArray().put(parentId))
                 .put("mimeType", "application/octet-stream");
+        // v2.1.0 (C22): случайный boundary — OkHttp генерирует его сам, если не
+        // задан (фиксированный "kaznachei" позволял подобрать/подстроить тело).
         MultipartBody multipart = new MultipartBody.Builder()
-                .setType(MediaType.parse("multipart/related; boundary=kaznachei"))
+                .setType(MediaType.parse("multipart/related"))
                 .addPart(RequestBody.create(meta.toString(), JSON_TYPE))
                 .addPart(RequestBody.create(payload, OCTET_STREAM))
                 .build();
@@ -460,7 +470,10 @@ public class GoogleDriveClient {
             JSONObject list = new JSONObject(new String(r.body == null ? new byte[0] : r.body, "UTF-8"));
             JSONArray files = list.optJSONArray("files");
             if (files != null && files.length() > 0) return files.getJSONObject(0).getString("id");
-            pageToken = list.optString("nextPageToken", null);
+            // v2.1.0 (A3): isNull вместо optString(key, null) — на Android org.json
+            // optString при ЯВНОМ JSON-null возвращает строку "null" (не Java-null),
+            // и пагинация уходила в бесконечный запрос с pageToken="null".
+            pageToken = list.isNull("nextPageToken") ? null : list.optString("nextPageToken", null);
             if (pageToken == null || pageToken.isEmpty()) return null;
         }
         return null;
@@ -484,7 +497,8 @@ public class GoogleDriveClient {
             if (files != null) {
                 for (int i = 0; i < files.length(); i++) all.put(files.getJSONObject(i));
             }
-            pageToken = list.optString("nextPageToken", null);
+            // v2.1.0 (A3): isNull вместо optString(key, null) — см. findChild.
+            pageToken = list.isNull("nextPageToken") ? null : list.optString("nextPageToken", null);
             if (pageToken == null || pageToken.isEmpty()) break;
         }
         return all;
@@ -615,10 +629,6 @@ public class GoogleDriveClient {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Валидация пути и утилиты
-    // ------------------------------------------------------------------
-
     /**
      * Сегменты пути — только [A-Za-z0-9._~-] (все имена протокола синка — ASCII:
      * Kaznachei, fam-*, batches/, encodeURIComponent(deviceId) для UUID,
@@ -659,7 +669,9 @@ public class GoogleDriveClient {
 
     private String statusJson(int status, String date, byte[] body) {
         StringBuilder sb = new StringBuilder("{\"status\":").append(status);
-        if (date != null) sb.append(",\"date\":\"").append(jsonEscape(date)).append('"');
+        // v2.1.0 (C22): JSONObject.quote — полное экранирование управляющих
+        // символов (\t, \u0001…), сам расставляет кавычки.
+        if (date != null) sb.append(",\"date\":").append(org.json.JSONObject.quote(date));
         if (body != null) {
             sb.append(",\"bodyBase64\":\"")
                     .append(base64Encode.apply(body))
@@ -669,7 +681,7 @@ public class GoogleDriveClient {
     }
 
     private static String error(String message) {
-        return "{\"status\":0,\"error\":\"" + jsonEscape(message) + "\"}";
+        return "{\"status\":0,\"error\":" + org.json.JSONObject.quote(message == null ? "" : message) + "}";
     }
 
     private static String xmlEscape(String s) {
@@ -678,11 +690,5 @@ public class GoogleDriveClient {
 
     private static String safe(String s) {
         return s == null ? "ошибка сети" : s.replace("\n", " ").replace("\r", " ");
-    }
-
-    private static String jsonEscape(String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"")
-                .replace("\n", " ").replace("\r", " ");
     }
 }

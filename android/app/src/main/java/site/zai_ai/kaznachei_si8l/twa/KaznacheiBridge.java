@@ -326,11 +326,13 @@ public class KaznacheiBridge {
         // не умеет PROPFIND/MKCOL (и в v1.6.0 setRequestMethod вообще не
         // вызывался: все 5 методов уходили как GET, Яндекс отвечал 405).
         // Клиент кешируется (пул соединений OkHttp), пересоздаётся при смене кред.
+        // v2.1.0 (C22): synchronized — два потока JavaBridge одновременно могли
+        // создать два клиента (гонка пересоздания при смене кред).
         WebDavClient client = webDavClient(creds);
         return client.request(method, path, body);
     }
 
-    private WebDavClient webDavClient(String creds) {
+    private synchronized WebDavClient webDavClient(String creds) {
         if (webDavClient == null || !creds.equals(webDavCreds)) {
             webDavCreds = creds;
             webDavClient = new WebDavClient(creds, "Kaznachei/" + BuildConfig.VERSION_NAME);
@@ -437,7 +439,7 @@ public class KaznacheiBridge {
         String root = secureGet(KEY_GDRIVE_ROOT);
         if (root != null && !root.isEmpty()) {
             // Уже привязаны — повторное разрешение не меняет папку.
-            return "{\"status\":200,\"rootFolderId\":\"" + jsonEscape(root) + "\"}";
+            return "{\"status\":200,\"rootFolderId\":" + org.json.JSONObject.quote(root) + "}";
         }
         GoogleDriveClient client = new GoogleDriveClient(
                 BuildConfig.GDRIVE_CLIENT_ID, BuildConfig.GDRIVE_CLIENT_SECRET,
@@ -451,7 +453,7 @@ public class KaznacheiBridge {
      * НЕ блокирует мост. Возвращает "ok" или текст ошибки.
      */
     @JavascriptInterface
-    public String gdriveAuthStart() {
+    public synchronized String gdriveAuthStart() {
         if (BuildConfig.GDRIVE_CLIENT_ID == null || BuildConfig.GDRIVE_CLIENT_ID.isEmpty()
                 || BuildConfig.GDRIVE_CLIENT_SECRET == null || BuildConfig.GDRIVE_CLIENT_SECRET.isEmpty()) {
             return "OAuth-клиент Google не настроен в этой сборке (GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET) — см. docs/gdrive-setup.md";
@@ -480,13 +482,6 @@ public class KaznacheiBridge {
     public String gdriveAuthCancel() {
         if (gdriveAuth != null) gdriveAuth.cancel();
         return "ok";
-    }
-
-    /** Минимальное JSON-экранирование для коротких сообщений об ошибке. */
-    private static String jsonEscape(String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"")
-                .replace("\n", " ").replace("\r", " ");
     }
 
     // ------------------------------------------------------------------
@@ -765,6 +760,15 @@ public class KaznacheiBridge {
     }
 
     static void showNotification(Context context, String title, String text) {
+        showNotification(context, title, text, null);
+    }
+
+    /**
+     * v2.1.0 (B11): уведомление с опциональным PendingIntent (тап — установка
+     * APK). PendingIntent создаётся вызывающим (receiver) с
+     * FLAG_UPDATE_CURRENT | FLAG_IMMUTABLE. Тап по уведомлению больше не «мертв».
+     */
+    static void showNotification(Context context, String title, String text, android.app.PendingIntent contentIntent) {
         ensureNotificationChannel(context);
         android.app.Notification.Builder builder =
                 Build.VERSION.SDK_INT >= 26
@@ -774,6 +778,9 @@ public class KaznacheiBridge {
                 .setContentTitle(title)
                 .setContentText(text)
                 .setAutoCancel(true);
+        if (contentIntent != null) {
+            builder.setContentIntent(contentIntent);
+        }
         android.app.NotificationManager nm =
                 (android.app.NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
@@ -1034,6 +1041,16 @@ public class KaznacheiBridge {
      */
     @JavascriptInterface
     public String updateWidgetData(String json) {
+        // v2.1.0 (A9): пустой снимок — сброс виджета (стирается WidgetState,
+        // отменяется WORK_WIDGET) — используется при «Удалить все данные».
+        if (json != null && json.isEmpty()) {
+            try {
+                WidgetUpdater.clearAndRender(activity);
+                return "ok";
+            } catch (Exception e) {
+                return "Ошибка WidgetState: " + e.getMessage();
+            }
+        }
         if (json == null) return "Некорректный WidgetState";
         try {
             WidgetUpdater.storeAndRender(activity, json);
@@ -1051,6 +1068,17 @@ public class KaznacheiBridge {
             return "ok";
         } catch (Exception e) {
             return "Ошибка WidgetState: " + e.getMessage();
+        }
+    }
+
+    /**
+     * v2.1.0 (B13): отмена незавершённой OAuth-сессии Google при разрушении
+     * активности (onDestroy) — loopback-сервер и поток ожидания не переживают
+     * активность и не держат порт/поток зря.
+     */
+    void cancelPendingAuth() {
+        if (gdriveAuth != null) {
+            gdriveAuth.cancel();
         }
     }
 

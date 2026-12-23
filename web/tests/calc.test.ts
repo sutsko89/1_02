@@ -48,4 +48,14 @@ describe("evaluateExpression", () => {
     expect(evaluateExpression("").ok).toBe(false);
     expect(evaluateExpression("   ").ok).toBe(false);
   });
+
+  it("C20: глубокая вложенность скобок ограничена (без StackOverflow)", () => {
+    // 32 уровня — работают; 33+ — понятная ошибка вместо падения.
+    const ok32 = `${"(".repeat(32)}10${")".repeat(32)}`;
+    expect(evaluateExpression(ok32)).toEqual({ ok: true, value: 10 });
+    const tooDeep = `${"(".repeat(40)}10${")".repeat(40)}`;
+    const r = evaluateExpression(tooDeep);
+    expect(r.ok).toBe(false);
+    expect(r.error).toBe("Слишком много вложенных скобок");
+  });
 });

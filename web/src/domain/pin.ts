@@ -20,6 +20,9 @@ export const PIN_MIN_LEN = 4;
 export const PIN_MAX_LEN = 6;
 export const PIN_MAX_ATTEMPTS = 5;
 export const PIN_BASE_LOCK_SECONDS = 30;
+/** v2.1.0 (C20): потолок экспоненциального таймаута (30 мин) — без него
+ * счётчик ×2 за каждый раунд из 5 ошибок растёт неограниченно. */
+export const PIN_MAX_LOCK_SECONDS = 1800;
 
 import type { PinSecret } from "@/db/schema";
 
@@ -99,7 +102,9 @@ export function pinLockAfterFailure(state: PinLockState, nowIso: string): PinLoc
     return { failedAttempts, lockUntil: null };
   }
   const round = Math.floor(failedAttempts / PIN_MAX_ATTEMPTS); // 1-й, 2-й, 3-й раунд из 5…
-  const seconds = PIN_BASE_LOCK_SECONDS * Math.pow(2, round - 1); // 30 с → 1 мин → 2 мин → …
+  // v2.1.0 (C20): потолок PIN_MAX_LOCK_SECONDS (30 мин) — без него
+  // экспоненциальный рост 30 с ×2 не ограничен.
+  const seconds = Math.min(PIN_BASE_LOCK_SECONDS * Math.pow(2, round - 1), PIN_MAX_LOCK_SECONDS);
   const lockUntil = new Date(Date.parse(nowIso) + seconds * 1000).toISOString();
   return { failedAttempts, lockUntil };
 }

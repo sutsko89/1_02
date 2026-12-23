@@ -30,32 +30,55 @@ public final class ReminderScheduler {
 
     /** Сохранение снимка и переустановка задач (или отмена при выключенных тумблерах). */
     public static void apply(Context context, String stateJson) {
+        // v2.1.0 (B12): ПРЕДЫДУЩИЙ снимок читаем до перезаписи — расписание
+        // переустанавливается ТОЛЬКО при реальном изменении (enabled, time).
+        // Раньше UPDATE-политика применялась на КАЖДЫЙ syncReminderState (после
+        // каждой мутации/синка): initialDelay сбрасывался, и вечернее/регулярное
+        // напоминание откладывалось на «24 ч от последней мутации» — задача
+        // могла не сработать никогда.
+        ReminderState prev = loadState(context);
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putString(KEY_STATE, stateJson).apply();
         LocalNotifications.ensureChannels(context);
         ReminderState state = ReminderState.parse(stateJson);
         WorkManager wm = WorkManager.getInstance(context);
+        boolean eveningChanged = prev == null
+                || prev.eveningEnabled != state.eveningEnabled
+                || !eq(prev.eveningTime, state.eveningTime);
+        boolean recurringChanged = prev == null
+                || prev.recurringEnabled != state.recurringEnabled
+                || !eq(prev.recurringTime, state.recurringTime);
         if (state.eveningEnabled) {
-            wm.enqueueUniquePeriodicWork(WORK_EVENING, ExistingPeriodicWorkPolicy.UPDATE,
-                    new PeriodicWorkRequest.Builder(EveningReminderWorker.class, 24, TimeUnit.HOURS)
-                            .setInitialDelay(initialDelayMs(state.eveningTime), TimeUnit.MILLISECONDS)
-                            .build());
+            if (eveningChanged) {
+                wm.enqueueUniquePeriodicWork(WORK_EVENING, ExistingPeriodicWorkPolicy.UPDATE,
+                        new PeriodicWorkRequest.Builder(EveningReminderWorker.class, 24, TimeUnit.HOURS)
+                                .setInitialDelay(initialDelayMs(state.eveningTime), TimeUnit.MILLISECONDS)
+                                .build());
+            }
         } else {
             wm.cancelUniqueWork(WORK_EVENING);
         }
         if (state.recurringEnabled) {
-            wm.enqueueUniquePeriodicWork(WORK_RECURRING, ExistingPeriodicWorkPolicy.UPDATE,
-                    new PeriodicWorkRequest.Builder(RecurringReminderWorker.class, 24, TimeUnit.HOURS)
-                            .setInitialDelay(initialDelayMs(state.recurringTime), TimeUnit.MILLISECONDS)
-                            .build());
+            if (recurringChanged) {
+                wm.enqueueUniquePeriodicWork(WORK_RECURRING, ExistingPeriodicWorkPolicy.UPDATE,
+                        new PeriodicWorkRequest.Builder(RecurringReminderWorker.class, 24, TimeUnit.HOURS)
+                                .setInitialDelay(initialDelayMs(state.recurringTime), TimeUnit.MILLISECONDS)
+                                .build());
+            }
         } else {
             wm.cancelUniqueWork(WORK_RECURRING);
         }
-        // Суточный пересчёт виджета ~00:05 (T4.3.3) — всегда, задача лёгкая.
-        wm.enqueueUniquePeriodicWork(WORK_WIDGET, ExistingPeriodicWorkPolicy.UPDATE,
+        // Суточный пересчёт виджета ~00:05 (T4.3.3) — KEEP: задача уже спланирована,
+        // повторный enqueue с UPDATE сбрасывал initialDelay и виджет не пересчитывался
+        // никогда (каждая мутация откладывала пересчёт ещё на 24 ч).
+        wm.enqueueUniquePeriodicWork(WORK_WIDGET, ExistingPeriodicWorkPolicy.KEEP,
                 new PeriodicWorkRequest.Builder(WidgetDailyWorker.class, 24, TimeUnit.HOURS)
                         .setInitialDelay(initialDelayMs("00:05"), TimeUnit.MILLISECONDS)
                         .build());
+    }
+
+    private static boolean eq(String a, String b) {
+        return a == null ? b == null : a.equals(b);
     }
 
     /** Отмена всех задач (сброс состояния синхронизации уведомлений). */
@@ -88,6 +111,12 @@ public final class ReminderScheduler {
             }
         } catch (NumberFormatException ignored) {
             // некорректное время — 00:00
+        }
+        // v2.1.0 (B12): диапазон 0..23 / 0..59 — Calendar.set(HOUR_OF_DAY, 25)
+        // молча переполнялся на следующие сутки, напоминание уходило в будущее.
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+            hour = 0;
+            minute = 0;
         }
         Calendar target = (Calendar) now.clone();
         target.set(Calendar.HOUR_OF_DAY, hour);

@@ -19,9 +19,13 @@
  *  - автобэкап можно передать уже собранным (UI сохраняет файл до записи).
  */
 import { z } from "zod";
-import { STORE, StoreName, getAll, putMany } from "@/db/db";
+import { STORE, StoreName, getAll, notifyDataChanged, putManyWithOutbox } from "@/db/db";
 import { FamilySettings } from "@/db/schema";
 import { APP_VERSION } from "./updates";
+// v2.1.0 (A7): LWW-правило переиспользуется из sync/merge — tombstone-aware
+// (эффективное время tombstone = max(updatedAt, deletedAt), старая запись
+// не воскрешает tombstone).
+import { remoteWins as mergeRemoteWins } from "./sync/merge";
 
 /** Синхронизируемые store в порядке записи (exchange_rates — только manual). */
 const SYNC_STORE_KEYS = [
@@ -250,8 +254,16 @@ export interface ParsedBackup {
   recomputedSha256: string;
 }
 
+/** v2.1.0 (A7): максимум распарсиваемого JSON — 50 МБ (защита от OOM-краха
+ * вкладки при восстановлении случайно выбранного файла-гиганта). */
+export const MAX_BACKUP_JSON_BYTES = 50 * 1024 * 1024;
+
 /** Разбор и валидация файла бэкапа. Бросает Error с понятным текстом. */
 export async function parseBackup(text: string): Promise<ParsedBackup> {
+  const byteLength = new TextEncoder().encode(text).length;
+  if (byteLength > MAX_BACKUP_JSON_BYTES) {
+    throw new Error(`Файл слишком большой (${Math.round(byteLength / (1024 * 1024))} МБ) — максимум ${Math.round(MAX_BACKUP_JSON_BYTES / (1024 * 1024))} МБ`);
+  }
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -282,14 +294,11 @@ export interface RestoreResult {
   written: number;
 }
 
-/** LWW-сравнение (Этап 2 semantics заранее): updatedAt, при равенстве — deviceId. */
-function remoteWins(remote: Record<string, unknown>, local: Record<string, unknown> | undefined): boolean {
-  if (!local) return true;
-  const ru = String(remote.updatedAt ?? "");
-  const lu = String(local.updatedAt ?? "");
-  if (ru !== lu) return ru > lu;
-  return String(remote.deviceId ?? "") > String(local.deviceId ?? "");
-}
+/**
+ * LWW-правило для «Объединить» — переиспользовано из sync/merge.ts (v2.1.0, A7):
+ * tombstone-aware (эффективное время tombstone = max(updatedAt, deletedAt)),
+ * та же семантика, что и в синке. Локальная копия удалена.
+ */
 
 /**
  * Восстановление бэкапа. Автобэкап текущего состояния делается ДО изменений
@@ -357,10 +366,15 @@ export async function restoreBackup(
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
     });
+    // v2.1.0 (A7): replace пишет store напрямую мимо putMany/putWithOutbox —
+    // без события вкладки и кэш снимка транзакций оставались на старых данных.
+    notifyDataChanged();
     return { mode, autoBackupJson, written };
   }
 
-  // Объединить (LWW merge): по id, побеждает свежий updatedAt (ничья — больший deviceId).
+  // Объединить (LWW merge): по id, побеждает свежий updatedAt (ничья — больший deviceId);
+  // v2.1.0 (A7): tombstone-aware правило из sync/merge.ts + запись через sync_outbox,
+  // иначе объединённые из бэкапа записи не уезжали на другие устройства при синке.
   let written = 0;
   for (const store of allStores) {
     const remoteItems = (data[store] ?? []) as Record<string, unknown>[];
@@ -371,12 +385,13 @@ export async function restoreBackup(
     for (const remote of remoteItems) {
       const id = String(remote.id);
       const local = localById.get(id);
-      if (remoteWins(remote, local)) {
+      // Локальной записи нет — remote побеждает (как и раньше).
+      if (!local || mergeRemoteWins(local as never, remote as never)) {
         winners.push(remote);
       }
     }
     if (winners.length > 0) {
-      await putMany(db, store, winners);
+      await putManyWithOutbox(db, store, winners, (item) => String((item as { updatedAt?: string }).updatedAt ?? new Date().toISOString()));
       written += winners.length;
     }
   }

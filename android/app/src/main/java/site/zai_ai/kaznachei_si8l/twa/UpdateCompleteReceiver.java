@@ -87,28 +87,12 @@ public class UpdateCompleteReceiver extends BroadcastReceiver {
             return;
         }
 
-        // T0.3.2: повторная проверка SHA-256 в нативном коде.
-        String actualSha;
-        try (InputStream in = new java.io.FileInputStream(externalApk)) {
-            actualSha = KaznacheiBridge.sha256Hex(in);
-        } catch (Exception e) {
-            //noinspection ResultOfMethodCallIgnored
-            externalApk.delete();
-            notify(context, false, version, "Не удалось вычислить SHA-256");
-            return;
-        }
-
-        if (!KaznacheiBridge.checksumEquals(expectedSha, actualSha)) {
-            // T0.3.2: несовпадение — удалить файл, установщик НЕ запускать.
-            //noinspection ResultOfMethodCallIgnored
-            externalApk.delete();
-            dm.remove(downloadId);
-            notify(context, false, version, "Контрольная сумма не совпала");
-            return;
-        }
-
-        // Переносим проверенный APK в приватный files/updates/ (единственная
-        // подпапка, обслуживаемая UpdateFileProvider — T0.2).
+        // v2.1.0 (B11): СНАЧАЛА копируем APK в приватный files/updates/
+        // (единственная подпапка, обслуживаемая UpdateFileProvider), ЗАТЕМ
+        // проверяем SHA-256 по СКОПИРОВАННОМУ файлу. Раньше проверялся файл
+        // в staging-каталоге DownloadManager, а затем тот же файл копировался —
+        // между проверкой и копированием содержимое могло подмениться
+        // (TOCTOU), а ошибка копирования оставляла не проверенный APK.
         File internalApk = new File(KaznacheiBridge.updatesDir(context), KaznacheiBridge.UPDATE_APK_NAME);
         try (InputStream in = new java.io.FileInputStream(externalApk);
              OutputStream out = new FileOutputStream(internalApk)) {
@@ -118,6 +102,8 @@ public class UpdateCompleteReceiver extends BroadcastReceiver {
                 out.write(buffer, 0, read);
             }
         } catch (Exception e) {
+            //noinspection ResultOfMethodCallIgnored
+            internalApk.delete();
             notify(context, false, version, "Не удалось подготовить установку");
             return;
         }
@@ -125,17 +111,43 @@ public class UpdateCompleteReceiver extends BroadcastReceiver {
         externalApk.delete();
         dm.remove(downloadId);
 
-        notify(context, true, version, "Контрольная сумма совпала");
+        // T0.3.2 (v2.1.0 B11): SHA-256 по файлу В files/updates/ — ровно то,
+        // что будет установлено. При ошибке/несовпадении копия удаляется.
+        String actualSha;
+        try (InputStream in = new java.io.FileInputStream(internalApk)) {
+            actualSha = KaznacheiBridge.sha256Hex(in);
+        } catch (Exception e) {
+            //noinspection ResultOfMethodCallIgnored
+            internalApk.delete();
+            notify(context, false, version, "Не удалось вычислить SHA-256");
+            return;
+        }
 
-        // Автозапуск установщика (как в v1.4.0).
+        if (!KaznacheiBridge.checksumEquals(expectedSha, actualSha)) {
+            // T0.3.2: несовпадение — удалить копию, установщик НЕ запускать.
+            //noinspection ResultOfMethodCallIgnored
+            internalApk.delete();
+            notify(context, false, version, "Контрольная сумма не совпала");
+            return;
+        }
+
+        // v2.1.0 (B11): уведомление «Обновление готово» с PendingIntent на
+        // установщик (FLAG_UPDATE_CURRENT | FLAG_IMMUTABLE) — тап по
+        // уведомлению запускает установку, даже если автозапуск не удался.
         Uri apkUri = UpdateFileProvider.uriFor(context, internalApk);
         Intent install = new Intent(Intent.ACTION_VIEW);
         install.setDataAndType(apkUri, "application/vnd.android.package-archive");
         install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        android.app.PendingIntent contentIntent = android.app.PendingIntent.getActivity(
+                context, 1003, install,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+        notify(context, true, version, "Контрольная сумма совпала", contentIntent);
+
+        // Автозапуск установщика (как в v1.4.0).
         try {
             context.startActivity(install);
         } catch (Exception ignored) {
-            // установщик недоступен — уведомление уже показано
+            // установщик недоступен — уведомление уже показано, тап повторит попытку
         }
     }
 
@@ -154,12 +166,17 @@ public class UpdateCompleteReceiver extends BroadcastReceiver {
     }
 
     private void notify(Context context, boolean success, String version, String detail) {
+        notify(context, success, version, detail, null);
+    }
+
+    private void notify(Context context, boolean success, String version, String detail,
+                        android.app.PendingIntent contentIntent) {
         String title = success
                 ? context.getString(R.string.notification_update_ready)
                 : context.getString(R.string.notification_update_corrupt);
         String text = success
                 ? "Казначей v" + version + " — запуск установки"
                 : "Казначей v" + version + ": " + detail;
-        KaznacheiBridge.showNotification(context, title, text);
+        KaznacheiBridge.showNotification(context, title, text, contentIntent);
     }
 }

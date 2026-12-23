@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   PIN_BASE_LOCK_SECONDS,
   PIN_MAX_ATTEMPTS,
+  PIN_MAX_LOCK_SECONDS,
   createPinSecret,
   isPinLocked,
   pinLockAfterFailure,
@@ -75,6 +76,14 @@ describe("T4.1 — персистентная блокировка по ошиб
     expect(pinLockSecondsLeft(state.lockUntil, now)).toBe(60);
     for (let i = 10; i < 15; i++) state = pinLockAfterFailure(state, now);
     expect(pinLockSecondsLeft(state.lockUntil, now)).toBe(120);
+  });
+
+  it("C20: экспоненциальный таймаут ограничен потолком (30 мин)", () => {
+    let state = pinLockReset();
+    for (let i = 0; i < 40 * PIN_MAX_ATTEMPTS; i++) state = pinLockAfterFailure(state, now);
+    // 40 раундов без потолка дали бы 30 с × 2^39 ≈ 16 409 лет.
+    expect(pinLockSecondsLeft(state.lockUntil, now)).toBe(PIN_MAX_LOCK_SECONDS);
+    expect(PIN_MAX_LOCK_SECONDS).toBe(1800);
   });
 
   it("счётчик переживает перезапуск (состояние хранится в IndexedDB, здесь — чистая логика)", () => {

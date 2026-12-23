@@ -106,6 +106,9 @@ export interface SpendTx
     // v1.5.1 (P0): categoryId обязателен в контракте SpendTx — без него
     // категориальный бюджет невозможно отделить от общего бюджета.
     | "categoryId"
+    // v2.1.0 (A6): debtId обязателен — долги/возвраты исключаются из
+    // расхода бюджета (единое правило с overview.ts и analytics.ts).
+    | "debtId"
   > {
   id: string;
 }
@@ -133,6 +136,10 @@ export function spentForBudget(
   const isTotal = budget.categoryId === TOTAL_BUDGET_CATEGORY_ID;
   for (const t of txs) {
     if (t.deletedAt || t.type !== "expense") continue;
+    // v2.1.0 (A6): долги/возвраты (debtId != null) — вне обычных расходов,
+    // единое правило с overview.ts:204 и analytics.ts. Раньше платёж по
+    // долгу учитывался в бюджете и ложил порог 80%/100%.
+    if (t.debtId != null) continue;
     if (!isTotal && t.categoryId !== budget.categoryId) continue;
     const converted = toBudgetCurrency(t, budget.currency, rates);
     if (converted === null) {
@@ -144,6 +151,9 @@ export function spentForBudget(
   if (isTotal) {
     for (const t of txs) {
       if (t.deletedAt || t.type !== "transfer") continue;
+      // v2.1.0 (A6): комиссии по долговым переводам тоже исключаются
+      // (единое правило с analytics.ts:335).
+      if (t.debtId != null) continue;
       if (t.baseCurrencyCode === budget.currency) {
         spent += Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1));
       } else {

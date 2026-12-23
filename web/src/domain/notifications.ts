@@ -46,6 +46,8 @@ export interface AlertTxLike {
   feeMinor: number;
   categoryId: string | null;
   deletedAt: string | null;
+  /** v2.1.0 (A6): долги/возвраты исключаются из порогов (spentForBudget). */
+  debtId: string | null;
 }
 
 export interface BudgetAlert {
@@ -64,12 +66,17 @@ function nextOccurrenceAfter(rule: RecurringRule, today: string): string | null 
     cursor = nextOccurrence(rule, cursor);
     guard++;
   }
+  // v2.1.0 (C20): guard исчерпан (2000 шагов), а cursor всё ещё в прошлом —
+  // раньше возвращалась ПРОШЛАЯ дата (ложное «ближайшее» напоминание);
+  // теперь null — правило пропускается.
+  if (cursor <= today) return null;
   if (rule.endDate && cursor > rule.endDate) return null;
   while (rule.skippedDates.includes(cursor) && guard < 2000) {
     cursor = nextOccurrence(rule, cursor);
     guard++;
     if (rule.endDate && cursor > rule.endDate) return null;
   }
+  if (cursor <= today) return null; // защита после цикла пропусков
   return cursor;
 }
 

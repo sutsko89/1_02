@@ -239,7 +239,10 @@ export function transportErrorText(res: TransportResponse, action: string): stri
   switch (res.status) {
     case 401:
     case 403:
-      return `${action}: неверный логин или пароль приложения Яндекса (${res.status})`;
+      // v2.1.0 (C20): нейтральный текст — транспорт общий для WebDAV и Google
+      // Диска, «логин/пароль Яндекса» вводил в заблуждение при 401 invalid_grant
+      // Google; причина показывается без названий провайдеров.
+      return `${action}: доступ запрещён (${res.status}) — переподключите синхронизацию или проверьте ключи доступа`;
     case 402:
       // v1.7.0: Яндекс закрыл бесплатный WebDAV — без подписки Яндекс 360 Disk отвечает 402.
       return "Яндекс.Диск требует платную подписку Яндекс 360 для WebDAV. Выберите Google Диск — он бесплатный (HTTP 402)";
