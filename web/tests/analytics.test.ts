@@ -344,3 +344,65 @@ describe("v2.0.0 — monthlyBars: 3-валютный transfer с комисси�
     expect(bars.find((b) => b.key === "2026-12")!.net).toBe(-45000);
   });
 });
+
+describe("v2.1.2 (P3): addDays через Date.UTC и feeInBase без двойного округления", () => {
+  it("P3-01: addDays (через analyticsRange custom) — границы месяца/года/високосного дня", () => {
+    // Граница ГОДА: 2023-12-30..2024-01-02 (4 дня) → prevTo = 2023-12-29.
+    const year = analyticsRange("custom", "2024-01-02", 1, { from: "2023-12-30", to: "2024-01-02" });
+    expect(year.prevTo).toBe("2023-12-29");
+    expect(year.prevFrom).toBe("2023-12-26");
+    // Високосный ФЕВРАЛЬ: 2024-03-01..2024-03-04 (4 дня) → prevTo = 2024-02-29
+    // (день существует только в високосный год; раньше DST-арифметика
+    // локальной даты могла сдвигать календарный день).
+    const leap = analyticsRange("custom", "2024-03-04", 1, { from: "2024-03-01", to: "2024-03-04" });
+    expect(leap.prevTo).toBe("2024-02-29");
+    expect(leap.prevFrom).toBe("2024-02-26");
+    // Невисокосный февраль (2025) — та же арифметика без 29-го дня.
+    const plain = analyticsRange("custom", "2025-03-04", 1, { from: "2025-03-01", to: "2025-03-04" });
+    expect(plain.prevTo).toBe("2025-02-28");
+    expect(plain.prevFrom).toBe("2025-02-25");
+    // Граница МЕСЯЦА: 2024-03-31..2024-04-03 → prevTo = 2024-03-30.
+    const month = analyticsRange("custom", "2024-04-03", 1, { from: "2024-03-31", to: "2024-04-03" });
+    expect(month.prevTo).toBe("2024-03-30");
+    expect(month.prevFrom).toBe("2024-03-27");
+  });
+
+  it("P3-02: feeInBase — ОДНО округление: 101×0.333×3 → 101 (двойное давало 102)", () => {
+    const t = tx({
+      id: "t-fee",
+      type: "transfer",
+      amountMinor: 1000000,
+      currency: "USD",
+      baseCurrencyCode: "EUR",
+      exchangeRateToBase: 0.333,
+      feeMinor: 101,
+      date: "2026-12-20",
+      categoryId: null,
+    });
+    const rates = [{ fromCurrency: "EUR", toCurrency: "RUB", rate: 3, source: "manual" as const }];
+    // Раньше: round(101×0.333)=34 → 34×3=102; теперь: round(101×0.333×3)=101.
+    const totals = analyticsTotals([t], "RUB", rates);
+    expect(totals.fees).toBe(101);
+    expect(totals.expenseTotal).toBe(101);
+    // Инвариант donut: сегмент «Комиссии переводов» == expenseTotal.
+    const seg = expenseSegments([t], "RUB", rates);
+    expect(seg.total).toBe(101);
+    expect(seg.segments.find((s) => s.key === TRANSFER_FEE_CATEGORY_ID)?.amountMinor).toBe(101);
+  });
+
+  it("P3-02: feeInBase — ветка baseCurrencyCode === currentBase округляет один раз (контроль)", () => {
+    const t = tx({
+      id: "t-fee-2",
+      type: "transfer",
+      amountMinor: 1000000,
+      currency: "USD",
+      baseCurrencyCode: "RUB",
+      exchangeRateToBase: 0.333,
+      feeMinor: 101,
+      date: "2026-12-20",
+      categoryId: null,
+    });
+    const totals = analyticsTotals([t], "RUB", []);
+    expect(totals.fees).toBe(34); // round(101×0.333) — единственное округление
+  });
+});

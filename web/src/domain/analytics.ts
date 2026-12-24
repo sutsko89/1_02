@@ -44,7 +44,12 @@ function shiftMonths(iso: string, delta: number): string {
 }
 
 function addDays(iso: string, days: number): string {
-  return localIso(new Date(new Date(`${iso}T00:00:00`).getTime() + days * 86_400_000));
+  // v2.1.2 (P3): чистая UTC-арифметика по календарным дням (по аналогии с
+  // shiftMonths) — без DST-сдвига: локальный `new Date(...)+86_400_000`
+  // в зонах с переходом на зимнее/летнее время на границе дня с 25 часами
+  // возвращал ТОТ ЖЕ день (потеря суток) вместо следующего.
+  const next = new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86_400_000);
+  return `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, "0")}-${String(next.getUTCDate()).padStart(2, "0")}`;
 }
 
 export interface AnalyticsRange {
@@ -153,6 +158,8 @@ export interface AnalyticsTotals {
  *  - t.baseCurrencyCode === currentBase → feeMinor × exchangeRateToBase
  *    (снимок курса операции);
  *  - иначе → конвертация из t.baseCurrencyCode в currentBase по pickRate().
+ * v2.1.2 (P3): в третьей ветке ОДНО округление в конце — раньше двойное
+ * Math.round (fee→base, затем base→current) накапливал ±1 минорную единицу.
  */
 function feeInBase(
   t: Pick<AnalyticsTx, "currency" | "baseCurrencyCode" | "exchangeRateToBase" | "feeMinor">,
@@ -162,10 +169,10 @@ function feeInBase(
   const fee = t.feeMinor || 0;
   if (fee <= 0) return 0;
   if (t.currency === currentBase) return fee;
-  const inOldBase = Math.round(fee * (t.exchangeRateToBase || 1));
-  if (t.baseCurrencyCode === currentBase) return inOldBase;
+  if (t.baseCurrencyCode === currentBase) return Math.round(fee * (t.exchangeRateToBase || 1));
   const rate = pickRate(rates, t.baseCurrencyCode, currentBase);
-  return rate === null || !Number.isFinite(rate) || rate <= 0 ? null : Math.round(inOldBase * rate);
+  if (rate === null || !Number.isFinite(rate) || rate <= 0) return null;
+  return Math.round(fee * (t.exchangeRateToBase || 1) * rate);
 }
 
 /** Итоги периода с инвариантами T3.3. */

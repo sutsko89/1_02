@@ -150,9 +150,14 @@ export function TemplatesTab(): ReactNode {
                           danger: true,
                         })
                       ) {
-                        await deleteRecurringRule(r.id);
-                        await load();
-                        toast("Повтор удалён", "success");
+                        // v2.1.2 (P2): async-мутации БД в try/catch с toast-ошибкой.
+                        try {
+                          await deleteRecurringRule(r.id);
+                          await load();
+                          toast("Повтор удалён", "success");
+                        } catch (e) {
+                          toast(e instanceof Error ? e.message : "Не удалось удалить повтор", "error");
+                        }
                       }
                     })()
                   }
@@ -166,10 +171,15 @@ export function TemplatesTab(): ReactNode {
                 <button
                   onClick={() =>
                     void (async () => {
-                      const { saveRecurringRule } = await import("@/db/repo");
-                      await saveRecurringRule({ id: r.id, isPaused: !r.isPaused });
-                      await load();
-                      toast(r.isPaused ? "Возобновлено" : "На паузе", "success");
+                      // v2.1.2 (P2): async-мутации БД в try/catch с toast-ошибкой.
+                      try {
+                        const { saveRecurringRule } = await import("@/db/repo");
+                        await saveRecurringRule({ id: r.id, isPaused: !r.isPaused });
+                        await load();
+                        toast(r.isPaused ? "Возобновлено" : "На паузе", "success");
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "Не удалось изменить паузу", "error");
+                      }
                     })()
                   }
                   className="rounded-lg bg-surface-2 px-2.5 py-1.5 text-xs font-medium text-main active:bg-surface-3"
@@ -179,10 +189,14 @@ export function TemplatesTab(): ReactNode {
                 <button
                   onClick={() =>
                     void (async () => {
-                      const { skipNextRecurring } = await import("@/db/repo");
-                      const date = await skipNextRecurring(r.id, todayIso());
-                      await load();
-                      toast(date ? `Ближайший платёж ${date} пропущен` : "Нет будущих платежей", date ? "success" : "info");
+                      try {
+                        const { skipNextRecurring } = await import("@/db/repo");
+                        const date = await skipNextRecurring(r.id, todayIso());
+                        await load();
+                        toast(date ? `Ближайший платёж ${date} пропущен` : "Нет будущих платежей", date ? "success" : "info");
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "Не удалось пропустить платёж", "error");
+                      }
                     })()
                   }
                   className="rounded-lg bg-surface-2 px-2.5 py-1.5 text-xs font-medium text-main active:bg-surface-3"
@@ -192,10 +206,14 @@ export function TemplatesTab(): ReactNode {
                 <button
                   onClick={() =>
                     void (async () => {
-                      const { applyRecurringNow } = await import("@/db/repo");
-                      const tx = await applyRecurringNow(r.id, todayIso());
-                      await load();
-                      toast(tx ? `Создано на ${tx.date}` : "Нет будущих платежей", tx ? "success" : "info");
+                      try {
+                        const { applyRecurringNow } = await import("@/db/repo");
+                        const tx = await applyRecurringNow(r.id, todayIso());
+                        await load();
+                        toast(tx ? `Создано на ${tx.date}` : "Нет будущих платежей", tx ? "success" : "info");
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "Не удалось создать платёж", "error");
+                      }
                     })()
                   }
                   className="rounded-lg bg-surface-2 px-2.5 py-1.5 text-xs font-medium text-main active:bg-surface-3"
@@ -274,9 +292,14 @@ export function TemplatesTab(): ReactNode {
                         danger: true,
                       })
                     ) {
-                      await deleteTemplate(t.id);
-                      await load();
-                      toast("Шаблон удалён", "success");
+                      // v2.1.2 (P2): async-мутация в try/catch с toast-ошибкой.
+                      try {
+                        await deleteTemplate(t.id);
+                        await load();
+                        toast("Шаблон удалён", "success");
+                      } catch (e) {
+                        toast(e instanceof Error ? e.message : "Не удалось удалить шаблон", "error");
+                      }
                     }
                   })()
                 }

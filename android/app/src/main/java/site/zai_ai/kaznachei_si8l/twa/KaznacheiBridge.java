@@ -247,6 +247,46 @@ public class KaznacheiBridge {
         return url.startsWith(ALLOWED_UPDATE_PREFIX) || url.startsWith(CBR_RATES_PREFIX);
     }
 
+    /**
+     * v2.1.2 (P2): hosts-цели редиректов ветки GitHub releases. Сам fetchText
+     * стартует только с github.com (ALLOWED_UPDATE_PREFIX); github.com отдаёт
+     * 302 на release-assets.githubusercontent.com / objects.githubusercontent.com —
+     * только эти хосты разрешены как цели переходов.
+     */
+    private static final Set<String> GITHUB_RELEASE_REDIRECT_HOSTS = new HashSet<>(
+            Arrays.asList("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"));
+
+    /**
+     * v2.1.2 (P2): редиректы fetchText проверяются по ВЕТКЕ исходного URL
+     * (package-private — JVM-тест KaznacheiBridgeAllowlistTest):
+     *  - исходный URL из ALLOWED_UPDATE_PREFIX (GitHub releases) → цели только
+     *    на хостах github.com / release-assets.githubusercontent.com /
+     *    objects.githubusercontent.com;
+     *  - исходный URL из CBR_RATES_PREFIX (ЦБ РФ) → цель только
+     *    www.cbr-xml-daily.ru;
+     *  - всё остальное (включая webdav.yandex.ru и googleapis.com), а также
+     *    любые http://-цели — запрет. Кросс-ветковые переходы (ЦБ → GitHub и
+     *    наоборот) запрещены.
+     */
+    static boolean isFetchRedirectAllowed(String initialUrl, String targetUrl) {
+        if (initialUrl == null || targetUrl == null) return false;
+        // Схема обеих сторон строго https.
+        if (!initialUrl.startsWith("https://") || !targetUrl.startsWith("https://")) return false;
+        final boolean githubBranch = initialUrl.startsWith(ALLOWED_UPDATE_PREFIX);
+        final boolean cbrBranch = initialUrl.startsWith(CBR_RATES_PREFIX);
+        if (githubBranch == cbrBranch) return false; // исходный URL вне allowlist-веток
+        final String host;
+        try {
+            host = new URL(targetUrl).getHost();
+        } catch (Exception e) {
+            return false;
+        }
+        if (host == null) return false;
+        return githubBranch
+                ? GITHUB_RELEASE_REDIRECT_HOSTS.contains(host)
+                : "www.cbr-xml-daily.ru".equals(host);
+    }
+
     @JavascriptInterface
     public String fetchText(String url) {
         if (url == null || !url.startsWith("https://")) return null;
@@ -258,26 +298,47 @@ public class KaznacheiBridge {
         }
         HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URL(url).openConnection();
-            connection.setInstanceFollowRedirects(true); // github.com → release-assets.githubusercontent.com
-            connection.setConnectTimeout(10_000);
-            connection.setReadTimeout(10_000);
-            connection.setRequestProperty("Accept", "text/plain, */*");
-            connection.setRequestProperty("User-Agent", "Kaznachei/" + BuildConfig.VERSION_NAME);
-            final int code = connection.getResponseCode();
-            if (code < 200 || code >= 300) return null;
-            try (InputStream in = connection.getInputStream()) {
-                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                byte[] chunk = new byte[8192];
-                long total = 0;
-                int read;
-                while ((read = in.read(chunk)) != -1) {
-                    total += read;
-                    if (total > MAX_FETCH_BYTES) return null; // checksums.txt не бывает таким большим
-                    buffer.write(chunk, 0, read);
+            // v2.1.2 (P2): setInstanceFollowRedirects(false) — редиректы
+            // (301/302/303/307/308) обрабатываются вручную, каждый переход
+            // проверяется isFetchRedirectAllowed по ветке ИСХОДНОГО URL
+            // (макс. 5 переходов). Раньше экземплярный follow разрешал
+            // переход на ЛЮБОЙ хост, куда редиректнул github.com/ЦБ.
+            String currentUrl = url;
+            for (int hop = 0; hop < 5; hop++) {
+                if (connection != null) connection.disconnect();
+                connection = (HttpURLConnection) new URL(currentUrl).openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(10_000);
+                connection.setReadTimeout(10_000);
+                connection.setRequestProperty("Accept", "text/plain, */*");
+                connection.setRequestProperty("User-Agent", "Kaznachei/" + BuildConfig.VERSION_NAME);
+                final int code = connection.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    final String location = connection.getHeaderField("Location");
+                    if (location == null || location.isEmpty()) return null;
+                    // Корректный резолв относительного Location (RFC 7231) от текущего URL.
+                    final URL target = new URL(new URL(currentUrl), location);
+                    final String targetUrl = target.toString();
+                    if (!targetUrl.startsWith("https://")) return null;
+                    if (!isFetchRedirectAllowed(url, targetUrl)) return null;
+                    currentUrl = targetUrl;
+                    continue;
                 }
-                return buffer.toString("UTF-8");
+                if (code < 200 || code >= 300) return null;
+                try (InputStream in = connection.getInputStream()) {
+                    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[8192];
+                    long total = 0;
+                    int read;
+                    while ((read = in.read(chunk)) != -1) {
+                        total += read;
+                        if (total > MAX_FETCH_BYTES) return null; // checksums.txt не бывает таким большим
+                        buffer.write(chunk, 0, read);
+                    }
+                    return buffer.toString("UTF-8");
+                }
             }
+            return null; // слишком много редиректов (более 5)
         } catch (Exception e) {
             return null;
         } finally {

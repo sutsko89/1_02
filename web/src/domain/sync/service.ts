@@ -27,7 +27,17 @@ import {
 } from "@/db/db";
 import { notifyAfterDataChange } from "@/domain/notifications";
 import { LocalSyncState, LocalDeviceSettings, SyncableEntity } from "@/db/schema";
-import { decryptFromFamily, encryptForFamily, generateFamilyKey, syncAad, utf8Bytes } from "./crypto";
+import {
+  base64UrlToBytes,
+  bytesToBase64,
+  bytesToBase64Url,
+  decryptFromFamily,
+  encryptForFamily,
+  generateFamilyKey,
+  syncAad,
+  utf8Bytes,
+  utf8FromBytes,
+} from "./crypto";
 import {
   BatchChange,
   SYNCED_STORES,
@@ -130,7 +140,10 @@ const CONNECTION_RE = /^KAZ1\.([A-Za-z0-9_-]+)$/;
 /** Код подключения для QR/копирования: KAZ1.<base64url(json payload)>. */
 export function buildConnectionCode(payload: ConnectionPayload): string {
   const json = JSON.stringify(payload);
-  const b64 = btoa(unescape(encodeURIComponent(json))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  // v2.1.2 (P3): bytesToBase64Url(utf8Bytes(json)) вместо устаревших
+  // escape/unescape — честное UTF-8 → base64url (кириллица/emoji в label
+  // не зависят от latin1-трюка escape/encodeURIComponent).
+  const b64 = bytesToBase64Url(utf8Bytes(json));
   return `KAZ1.${b64}`;
 }
 
@@ -142,14 +155,22 @@ const GDRIVE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 export function parseConnectionCode(code: string): ConnectionPayload {
   const m = CONNECTION_RE.exec(code.trim());
   if (!m) throw new Error("Код подключения не распознан (ожидается KAZ1.…)");
-  const b64 = m[1].replace(/-/g, "+").replace(/_/g, "/");
   let json: string;
   try {
-    json = decodeURIComponent(escape(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4))));
+    // v2.1.2 (P3): base64url → байты → TextDecoder вместо устаревшего
+    // escape/atob-трюка (честное декодирование UTF-8 payload).
+    json = utf8FromBytes(base64UrlToBytes(m[1]));
   } catch {
     throw new Error("Код подключения повреждён");
   }
-  const parsed = JSON.parse(json) as Partial<ConnectionPayload>;
+  // v2.1.2 (P2): битый JSON внутри валидного base64 (обрезанный QR,
+  // повреждённый код) — раньше наружу уходил сырой SyntaxError JSON.parse.
+  let parsed: Partial<ConnectionPayload>;
+  try {
+    parsed = JSON.parse(json) as Partial<ConnectionPayload>;
+  } catch {
+    throw new Error("Код подключения повреждён");
+  }
   if (
     parsed.v !== 1 ||
     typeof parsed.familyId !== "string" ||
@@ -198,7 +219,8 @@ export interface SyncConfig {
 
 /** base64("login:password приложения") — формат ключа SECRET_WEBDAV_CREDS. */
 export function credsBase64(login: string, password: string): string {
-  return btoa(unescape(encodeURIComponent(`${login}:${password}`)));
+  // v2.1.2 (P3): bytesToBase64(utf8Bytes(...)) вместо escape/unescape.
+  return bytesToBase64(utf8Bytes(`${login}:${password}`));
 }
 
 export function familyDir(familyId: string): string {
@@ -255,13 +277,28 @@ export async function ensureDirs(transport: SyncTransport, familyId: string, dev
   // v1.6.1 (баг v1.6.0): батчи пишутся в batches/<deviceId>/ — без MKCOL
   // подкаталога устройства PUT ловил 409 Conflict на Яндекс.Диске.
   if (deviceId) dirs.push(`${familyDir(familyId)}/batches/${encodeURIComponent(deviceId)}`);
+  // v2.1.2 (P2): комментарий приведён в соответствие с логикой — 409
+  // (промежуточный каталог отсутствует / гонка MKCOL) теперь ЧЕСТНО
+  // повторяется ОДИН раз после первого прохода, когда родительские каталоги
+  // уже созданы. Повторный 4xx — реальная ошибка, наружу с понятным текстом
+  // (раньше 409 молча игнорировался, и каталог мог так и не создаться).
+  const conflicted: string[] = [];
   for (const dir of dirs) {
     const res = await transport.request("MKCOL", dir, utf8Bytes(""));
-    if (res.status !== 201 && res.status !== 405) {
-      if (res.status === 401 || res.status === 403) throw new Error(transportErrorText(res, "Подключение"));
-      // 409 (промежуточный каталог отсутствует) — повторим целиком после первого уровня
-      if (res.status !== 409) throw new Error(transportErrorText(res, `Создание каталога ${dir}`));
+    if (res.status === 201 || res.status === 405) continue;
+    if (res.status === 401 || res.status === 403) throw new Error(transportErrorText(res, "Подключение"));
+    if (res.status === 409) {
+      conflicted.push(dir);
+      continue;
     }
+    throw new Error(transportErrorText(res, `Создание каталога ${dir}`));
+  }
+  // Второй проход: только конфликтовавшие каталоги — родители уже на месте.
+  for (const dir of conflicted) {
+    const res = await transport.request("MKCOL", dir, utf8Bytes(""));
+    if (res.status === 201 || res.status === 405) continue;
+    if (res.status === 401 || res.status === 403) throw new Error(transportErrorText(res, "Подключение"));
+    throw new Error(transportErrorText(res, `Создание каталога ${dir}`));
   }
 }
 
@@ -285,7 +322,14 @@ export async function connectNewFamily(deps: ConnectDeps): Promise<{ familyId: s
     await deps.secrets.set(SECRET_GDRIVE_REFRESH_TOKEN, deps.gdriveRefreshToken);
   }
   await probeTransport(deps.transport);
-  const familyId = `fam-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  // v2.1.2 (P3): суффикс familyId из crypto.getRandomValues вместо
+  // Math.random() — криптостойкий идентификатор семьи (символы [0-9a-z]
+  // удовлетворяют формату familyId).
+  const rnd = new Uint8Array(5);
+  crypto.getRandomValues(rnd);
+  const familyId = `fam-${Date.now().toString(36)}-${Array.from(rnd)
+    .map((b) => b.toString(36).padStart(2, "0"))
+    .join("")}`;
   const familyKey = generateFamilyKey();
   const config: SyncConfig = { familyId, webdavLogin: deps.webdavLogin ?? "", label: deps.label, provider };
   if (provider === "gdrive") {
@@ -356,7 +400,15 @@ export async function countCloudActiveDevices(
     .filter((n) => /^pointers\/[^/]+\.json$/.test(n));
   const others = new Set<string>();
   for (const rel of pointerRels) {
-    const devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+    // v2.1.2 (P2): decodeURIComponent в try/catch — битый (недекодируемый)
+    // путь указателя пропускается, как в компактации (A5) и loadOtherPointers.
+    // Раньше URIError на «%E0%A4…» ронял весь подсчёт и joinFamily.
+    let devId: string;
+    try {
+      devId = decodeURIComponent(rel.slice("pointers/".length, -".json".length));
+    } catch {
+      continue;
+    }
     if (devId !== ownDeviceId) others.add(devId);
   }
   if (others.size === 0) return 0;
@@ -866,13 +918,27 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
     }
 
     // 3. Запись победителей: ОДНА транзакция на все затронутые store (T2.3).
+    // v2.1.2 (P2): защита от TOCTOU — между фазой чтения (2a) и записью
+    // локальная запись могла измениться (правка пользователя во время
+    // сетевого pull). Перед put перечитываем текущую запись и пишем только
+    // если записи нет или удалённая выигрывает по LWW (remoteWins) —
+    // свежая локальная правка не затирается устаревшим батчем.
+    let writtenCount = 0;
     if (winnersByStore.size > 0) {
       const stores = [...winnersByStore.keys()];
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction([...stores, STORE.localSettings], "readwrite");
         for (const store of stores) {
           const os = tx.objectStore(store);
-          for (const entity of winnersByStore.get(store)!) os.put(entity);
+          for (const entity of winnersByStore.get(store)!) {
+            const getReq = os.get(entity.id);
+            getReq.onsuccess = () => {
+              const cur = getReq.result as SyncableEntity | undefined;
+              if (cur !== undefined && cur !== null && !remoteWins(cur, entity)) return;
+              os.put(entity);
+              writtenCount += 1;
+            };
+          }
         }
         const localNow = tx.objectStore(STORE.localSettings).get(local.deviceId);
         localNow.onsuccess = () => {
@@ -889,13 +955,17 @@ export async function runSync(deps: SyncRunDeps): Promise<SyncRunResult> {
           resolve();
           // v2.0.0 (B0.2): pull изменил локальные данные — синхронный сброс
           // кэша снимка транзакций + событие kaznachei-data-changed для вкладок.
-          notifyDataChanged();
-          // v2.0.0 (T4.2/T4.3): после pull — пороги бюджета 80%/100%,
-          // ReminderState и WidgetState (строго локальные снимки).
-          try {
-            notifyAfterDataChange();
-          } catch {
-            // уведомления не критичны для целостности синка
+          // v2.1.2 (P2): уведомления — только если реально записана хотя бы
+          // одна сущность (пустой pull не будит вкладки/виджет/напоминания).
+          if (writtenCount > 0) {
+            notifyDataChanged();
+            // v2.0.0 (T4.2/T4.3): после pull — пороги бюджета 80%/100%,
+            // ReminderState и WidgetState (строго локальные снимки).
+            try {
+              notifyAfterDataChange();
+            } catch {
+              // уведомления не критичны для целостности синка
+            }
           }
         };
         tx.onerror = () => reject(tx.error);

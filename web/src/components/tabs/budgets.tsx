@@ -118,10 +118,20 @@ function LimitsSection({ active = true }: { active?: boolean }): ReactNode {
     const total = spentForBudget(txs as EnrichedTx[], { categoryId: TOTAL_BUDGET_CATEGORY_ID, currency: budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID)?.currency ?? fs.baseCurrency }, rates);
     setTotalSpent(total.spent);
     setTotalSkipped(total.skipped);
+    // v2.1.2 (P2): комиссии — только обычных переводов (debtId == null, как в
+    // budgets.ts spentForBudget: долговые переводы не входят). feeMinor хранится
+    // в валюте счёта-источника: при t.currency === totalCurrency берём как есть
+    // (унисон с фиксом PR 1 в budgets.ts), иначе — снимок курса операции
+    // (baseCurrencyCode === totalCurrency).
+    const totalCurrency = budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID)?.currency ?? fs.baseCurrency;
     setFeesSpent(
       (txs as EnrichedTx[])
-        .filter((t) => t.type === "transfer" && !t.deletedAt && t.baseCurrencyCode === (budgetItems.find((b) => b.categoryId === TOTAL_BUDGET_CATEGORY_ID)?.currency ?? fs.baseCurrency))
-        .reduce((acc, t) => acc + Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1)), 0),
+        .filter((t) => t.type === "transfer" && !t.deletedAt && t.debtId == null)
+        .reduce((acc, t) => {
+          if (t.currency === totalCurrency) return acc + (t.feeMinor || 0);
+          if (t.baseCurrencyCode === totalCurrency) return acc + Math.round((t.feeMinor || 0) * (t.exchangeRateToBase || 1));
+          return acc;
+        }, 0),
     );
     // Лимиты категорий: rollover подтягивает остаток прошлого периода.
     const prevStats = new Map<string, { limit: number; spent: number }>();
@@ -141,8 +151,16 @@ function LimitsSection({ active = true }: { active?: boolean }): ReactNode {
         budgetScope !== "all_family"
           ? filterTxByScope(prevRawTxs as EnrichedTx[], accs, local.currentMemberId, budgetScope)
           : (prevRawTxs as EnrichedTx[]);
+      // v2.1.2 (P2): перенос — только при совпадении валют прошлого и текущего
+      // лимитов: суммы разных валют не складываются в effectiveLimit (конвертация
+      // прошлого лимита не делаем намеренно — нет курса, значит нет и переноса).
+      const currentByCategory = new Map(
+        budgetItems.filter((b) => b.categoryId !== TOTAL_BUDGET_CATEGORY_ID).map((b) => [b.categoryId, b]),
+      );
       for (const b of await prevBudgets) {
         if (b.categoryId === TOTAL_BUDGET_CATEGORY_ID) continue;
+        const curBudget = currentByCategory.get(b.categoryId);
+        if (!curBudget || curBudget.currency !== b.currency) continue;
         const spent = spentForBudget(prevTxs as EnrichedTx[], b, rates).spent;
         prevStats.set(b.categoryId, { limit: b.amountMinor, spent });
       }
