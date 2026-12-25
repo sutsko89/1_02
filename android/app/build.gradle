@@ -27,8 +27,8 @@ android {
         applicationId 'site.zai_ai.kaznachei_si8l.twa'
         minSdk 24          // T0.2: совместимость с выпущенным v1.4.0
         targetSdk 35       // T0.2: целевой API 35
-        versionCode 21     // строго +1 к v2.1.1 (versionCode 20)
-        versionName "2.1.2"
+        versionCode 22     // строго +1 к v2.1.2 (versionCode 21)
+        versionName "2.1.3"
         // v1.7.0: OAuth-клиент Google (drive.file) — только из env/GitHub Secrets,
         // по умолчанию пусто (приложение сообщит о незавершённой настройке).
         buildConfigField 'String', 'GDRIVE_CLIENT_ID', "\"${gdriveClientId.replace('\\', '\\\\').replace('"', '\\"')}\""
