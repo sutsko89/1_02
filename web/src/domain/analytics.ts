@@ -215,6 +215,64 @@ export function analyticsTotals(txs: readonly AnalyticsTx[], currentBase: string
   return { income, expense, fees, expenseTotal: expense + fees, debtOutflow, debtInflow, skippedWithoutRate: skipped };
 }
 
+export interface DayGroup<T = unknown> {
+  date: string; // "YYYY-MM-DD"
+  /** Доходы дня в базовой валюте (операции без курса не входят). */
+  income: number;
+  /** Расходы дня в базовой валюте (операции без курса не входят). */
+  expense: number;
+  /**
+   * v2.1.3 (W-2): в дне вошли доходы/расходы больше чем в одной валюте —
+   * в UI помечается «смешанные валюты» (итоги дня показаны в базовой).
+   */
+  mixedCurrencies: boolean;
+  /** Сколько доходов/расходов дня пропущено из итога: курса нет (pickRate → null). */
+  skippedWithoutRate: number;
+  /** Все операции дня (включая переводы и пропущенные без курса) в исходном порядке. */
+  items: T[];
+}
+
+/**
+ * v2.1.3 (W-2): группировка ленты по датам с итогами дня в ТЕКУЩЕЙ базовой
+ * валюте. Раньше заголовок дня складывал amountMinor в СВОИХ валютах операций
+ * (10 USD + 500 RUB = 510 «безымянных единиц») — итог был верен только для
+ * одноязычного дня. Теперь каждая операция конвертируется txAmountInBase
+ * (снимок exchangeRateToBase для tx.baseCurrencyCode === currentBase, иначе
+ * живой курс по pickRate; курса нет → пропуск с подсчётом, как в
+ * analyticsTotals — единые инварианты со «Статистикой» и сводкой периода).
+ * Переводы в итогах дня не участвуют (как и раньше), но остаются в items.
+ * Операции с debtId в заголовке дня учитываются (как раньше), но теперь
+ * тоже в базовой валюте. Дни сортируются по убыванию даты.
+ */
+export function dayGroups<T extends AnalyticsTx>(txs: readonly T[], currentBase: string, rates: readonly RateLike[]): DayGroup<T>[] {
+  const byDate = new Map<string, { income: number; expense: number; currencies: Set<string>; skipped: number; items: T[] }>();
+  for (const t of txs) {
+    const g = byDate.get(t.date) ?? { income: 0, expense: 0, currencies: new Set<string>(), skipped: 0, items: [] };
+    if (t.type === "income" || t.type === "expense") {
+      const amount = txAmountInBase(t, currentBase, rates);
+      if (amount === null) {
+        g.skipped += 1;
+      } else {
+        if (t.type === "income") g.income += amount;
+        else g.expense += amount;
+        g.currencies.add(t.currency);
+      }
+    }
+    g.items.push(t);
+    byDate.set(t.date, g);
+  }
+  return Array.from(byDate.entries())
+    .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+    .map(([date, g]) => ({
+      date,
+      income: g.income,
+      expense: g.expense,
+      mixedCurrencies: g.currencies.size > 1,
+      skippedWithoutRate: g.skipped,
+      items: g.items,
+    }));
+}
+
 export interface DonutSegment {
   /** categoryId | "__system_transfer_fee__" | "__uncategorized__". */
   key: string;

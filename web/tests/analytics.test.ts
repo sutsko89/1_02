@@ -10,6 +10,7 @@ import {
   analyticsRange,
   analyticsTotals,
   compareWithPrevious,
+  dayGroups,
   expenseSegments,
   monthlyBars,
   spendByTags,
@@ -404,5 +405,95 @@ describe("v2.1.2 (P3): addDays через Date.UTC и feeInBase без двой�
     });
     const totals = analyticsTotals([t], "RUB", []);
     expect(totals.fees).toBe(34); // round(101×0.333) — единственное округление
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v2.1.3 (W-2): итоги дня — группировка с конвертацией в базовую валюту
+// (txAmountInBase → pickRate), пометка «смешанные валюты», пропуск без курса.
+// ---------------------------------------------------------------------------
+describe("v2.1.3 (W-2) — dayGroups: итоги дня в базовой валюте", () => {
+  it("мультивалютный день: суммы конвертируются (снимок exchangeRateToBase), mixedCurrencies = true", () => {
+    const rub = tx({ id: "t-rub", type: "expense", amountMinor: 50000, date: "2026-12-20" }); // 500 RUB
+    const usd = tx({
+      id: "t-usd",
+      type: "expense",
+      amountMinor: 1000,
+      currency: "USD",
+      baseCurrencyCode: "RUB",
+      exchangeRateToBase: 90,
+      date: "2026-12-20",
+      categoryId: null,
+    }); // 1000¢ × 90 = 900 RUB
+    const groups = dayGroups([rub, usd], "RUB", []);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].income).toBe(0);
+    expect(groups[0].expense).toBe(140000); // 500 + 900 RUB, а не 51000 «единиц»
+    expect(groups[0].mixedCurrencies).toBe(true);
+    expect(groups[0].skippedWithoutRate).toBe(0);
+    expect(groups[0].items).toHaveLength(2);
+  });
+
+  it("живой курс по pickRate (прямая пара) — конвертация без снимка", () => {
+    const t = tx({
+      id: "t-eur",
+      type: "expense",
+      amountMinor: 2000,
+      currency: "EUR",
+      baseCurrencyCode: "EUR", // операция создана в базе EUR — снимок не поможет
+      exchangeRateToBase: 1,
+      date: "2026-12-20",
+      categoryId: null,
+    });
+    const groups = dayGroups([t], "RUB", [
+      { fromCurrency: "EUR", toCurrency: "RUB", rate: 100, source: "manual" },
+    ]);
+    expect(groups[0].expense).toBe(200000); // 20 EUR × 100
+    expect(groups[0].mixedCurrencies).toBe(false); // одна валюта — пометки нет
+    expect(groups[0].skippedWithoutRate).toBe(0);
+  });
+
+  it("курса нет — операция пропущена из итога и посчитана в skippedWithoutRate", () => {
+    const rub = tx({ id: "t-rub", type: "expense", amountMinor: 50000, date: "2026-12-20" });
+    const noRate = tx({
+      id: "t-usd",
+      type: "expense",
+      amountMinor: 1000,
+      currency: "USD",
+      baseCurrencyCode: "USD",
+      exchangeRateToBase: 1,
+      date: "2026-12-20",
+      categoryId: null,
+    });
+    const groups = dayGroups([rub, noRate], "RUB", []);
+    expect(groups[0].expense).toBe(50000); // только RUB
+    expect(groups[0].skippedWithoutRate).toBe(1);
+    expect(groups[0].mixedCurrencies).toBe(false); // пропущенная валюта не «смешивает» итог
+    expect(groups[0].items).toHaveLength(2); // операция остаётся в ленте дня
+  });
+
+  it("переводы не входят в итоги дня, но остаются в items; дни — по убыванию даты", () => {
+    const tr = tx({ id: "t-tr", type: "transfer", amountMinor: 100000, date: "2026-12-19", categoryId: null, feeMinor: 0 });
+    const inc = tx({ id: "t-inc", type: "income", amountMinor: 70000, date: "2026-12-19" });
+    const exp = tx({ id: "t-exp", type: "expense", amountMinor: 30000, date: "2026-12-20" });
+    const groups = dayGroups([tr, inc, exp], "RUB", []);
+    expect(groups.map((g) => g.date)).toEqual(["2026-12-20", "2026-12-19"]);
+    expect(groups[0].expense).toBe(30000);
+    expect(groups[1].income).toBe(70000);
+    expect(groups[1].expense).toBe(0); // перевод в итог не попал
+    expect(groups[1].items.map((i) => i.id)).toEqual(["t-tr", "t-inc"]); // порядок ленты сохранён
+  });
+
+  it("доходы и расходы одной валюты: mixed = false; две валюты — mixed = true", () => {
+    const d1 = [
+      tx({ id: "a1", type: "income", amountMinor: 100, date: "2026-12-20" }),
+      tx({ id: "a2", type: "expense", amountMinor: 100, date: "2026-12-20", categoryId: null }),
+    ];
+    expect(dayGroups(d1, "RUB", [])[0].mixedCurrencies).toBe(false);
+    const d2 = [
+      ...d1,
+      tx({ id: "a3", type: "expense", amountMinor: 100, currency: "USD", baseCurrencyCode: "RUB", exchangeRateToBase: 90, date: "2026-12-20", categoryId: null }),
+    ];
+    expect(dayGroups(d2, "RUB", [])[0].mixedCurrencies).toBe(true);
   });
 });

@@ -363,12 +363,21 @@ export function QuickInputSheet({ open, onClose, onSaved, defaultType = "expense
           {preview != null && /[\-+*/]/.test(expr) && (
             <p className="text-xs text-muted">= {fmtMoney(Math.round(preview * 100), fromAcc?.currency ?? "RUB")}</p>
           )}
-          {/* v1.5.1: превью зачисления / предупреждение 1:1 для кросс-валютного перевода */}
-          {transferRate && preview != null && (
-            <p className={`text-xs ${transferRate.rate ? "text-muted" : "font-medium text-amber-600 dark:text-amber-400"}`}>
-              {transferRate.rate
-                ? `Зачисление ≈ ${fmtMoney(Math.round(preview * 100 * transferRate.rate), transferRate.to.currency)}`
-                : `Курса нет — зачисление 1:1 (${transferRate.to.currency})`}
+          {/* v1.5.1: превью зачисления для кросс-валютного перевода */}
+          {transferRate && transferRate.rate != null && preview != null && (
+            <p className="text-xs text-muted">
+              Зачисление ≈ {fmtMoney(Math.round(preview * 100 * transferRate.rate), transferRate.to.currency)}
+            </p>
+          )}
+          {/* v2.1.3 (W-6): ЯВНОЕ предупреждение об отсутствии курса — видно
+              сразу после выбора кросс-валютной пары, ДО ввода суммы (раньше
+              появлялось только после ввода, а до сохранения пользователь
+              узнавал о проблеме лишь из confirm-диалога). Подсказка ведёт в
+              «Валюты», как в диалоге перевода. */}
+          {transferRate && transferRate.rate == null && (
+            <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
+              Курса {transferRate.from.currency} → {transferRate.to.currency} нет — зачисление 1:1 по сумме списания.
+              Задайте курс в разделе «Валюты»
             </p>
           )}
         </div>
