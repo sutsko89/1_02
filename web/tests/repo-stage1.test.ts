@@ -377,3 +377,32 @@ describe("v1.6.1 — personal-счета (T2.4)", () => {
     expect(updated.visibility).toBe("shared");
   });
 });
+
+// ---------------------------------------------------------------------------
+// v2.1.3 (W-4): тип счёта — миграционный дефолт debit, выбор «Накопления»
+// в AccountDialog сохраняется и делает счёт доступным целям (GoalsTab
+// фильтрует a.type === "savings").
+// ---------------------------------------------------------------------------
+describe("v2.1.3 (W-4) — тип счёта: дефолт debit и «Накопления»", () => {
+  it("счёт без type (legacy/миграция) получает дефолт debit", async () => {
+    const { saveAccount, listAccounts } = await import("@/db/repo");
+    const acc = await saveAccount({ name: "Старый счёт", currency: "RUB" });
+    expect(acc.type).toBe("debit");
+    const list = await listAccounts();
+    expect(list.find((a) => a.id === acc.id)?.type).toBe("debit");
+  });
+
+  it("тип сохраняется при редактировании и меняется (debit → savings)", async () => {
+    const { saveAccount, listAccounts } = await import("@/db/repo");
+    const acc = await saveAccount({ name: "Копилка", type: "savings", currency: "RUB" });
+    expect(acc.type).toBe("savings");
+    // Общий баланс «Обзора» не учитывает savings — счёт существует и виден в списках
+    const list = await listAccounts();
+    expect(list.find((a) => a.id === acc.id)?.type).toBe("savings");
+    // Смена типа в диалоге (редактирование без type в input не затирает существующий)
+    const edited = await saveAccount({ id: acc.id, name: "Копилка", isArchived: false });
+    expect(edited.type).toBe("savings");
+    const changed = await saveAccount({ id: acc.id, name: "Копилка", type: "credit" });
+    expect(changed.type).toBe("credit");
+  });
+});

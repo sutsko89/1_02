@@ -40,6 +40,19 @@ const INPUT_CLS =
   "w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm text-main focus:border-emerald-500 focus:outline-none";
 const LABEL_CLS = "mb-1 block text-xs font-medium text-muted";
 
+/**
+ * v2.1.3 (W-4): типы счёта схемы v2 в UI AccountDialog. Подсказка объясняет
+ * эффект: общий баланс «Обзора» учитывает только cash/debit с includeInTotal
+ * (domain/overview.ts), счёт-копилка для целей — только savings (GoalsTab).
+ */
+const ACCOUNT_TYPE_OPTIONS: Array<{ value: Account["type"]; label: string; hint: string }> = [
+  { value: "debit", label: "Дебетовая карта", hint: "Обычный счёт — входит в общий баланс «Обзора»" },
+  { value: "cash", label: "Наличные", hint: "Наличные деньги — входит в общий баланс «Обзора»" },
+  { value: "credit", label: "Кредитная карта", hint: "Кредитка — не входит в общий баланс «Обзора»" },
+  { value: "savings", label: "Накопления", hint: "Копилка для целей; не входит в общий баланс «Обзора»" },
+  { value: "debt", label: "Долг", hint: "Долг/рассрочка — не входит в общий баланс «Обзора»" },
+];
+
 function currencyOptions(current: string) {
   const known = CURRENCIES.some((c) => c.code === current);
   return [
@@ -696,6 +709,10 @@ export function AccountDialog({
 }): ReactNode {
   const [name, setName] = useState("");
   const [icon, setIcon] = useState("💳");
+  // v2.1.3 (W-4): тип счёта в UI (cash/debit/credit/savings/debt — схема v2).
+  // «Накопления» — счёт-копилка для целей (GoalsTab фильтрует a.type === "savings"),
+  // savings/credit/debt не входят в общий баланс «Обзора» (overview.ts).
+  const [accountType, setAccountType] = useState<Account["type"]>("debit");
   const [initialBalance, setInitialBalance] = useState("");
   const [isActive, setIsActive] = useState(true);
   const [visibility, setVisibility] = useState<"shared" | "personal">("shared");
@@ -708,12 +725,17 @@ export function AccountDialog({
     if (account) {
       setName(account.name);
       setIcon(account.icon || "💳");
+      // v2.1.3 (W-4): миграционный дефолт debit — у счетов, созданных до
+      // появления типа в UI (или пришедших из старых бэкапов без type), поле
+      // может быть undefined; показываем и сохраняем «Дебетовая» вместо пустоты.
+      setAccountType(account.type ?? "debit");
       setInitialBalance(fromMinor(account.initialBalanceMinor).toString());
       setIsActive(!account.isArchived);
       setVisibility(account.visibility ?? "shared");
     } else {
       setName("");
       setIcon("💳");
+      setAccountType("debit");
       setInitialBalance("");
       setIsActive(true);
       setVisibility("shared");
@@ -753,6 +775,10 @@ export function AccountDialog({
         id: account?.id,
         name: name.trim(),
         icon,
+        // v2.1.3 (W-4): тип сохраняется всегда — редактирование счёта без типа
+        // больше не «приклеивает» его к дефолту молча: берём выбранное в диалоге
+        // (для legacy-счетов это миграционный debit).
+        type: accountType,
         initialBalanceMinor,
         isArchived: !isActive,
         currency: account?.currency,
@@ -810,6 +836,29 @@ export function AccountDialog({
                 </button>
               ))}
             </div>
+          </div>
+          <div>
+            <label className={LABEL_CLS}>Тип счёта</label>
+            <div className="grid grid-cols-2 gap-2">
+              {ACCOUNT_TYPE_OPTIONS.map((o) => (
+                <button
+                  key={o.value}
+                  type="button"
+                  onClick={() => setAccountType(o.value)}
+                  className={`rounded-lg py-2 text-sm font-medium transition ${
+                    accountType === o.value
+                      ? "bg-emerald-600 text-white"
+                      : "bg-surface-2 text-muted active:bg-surface-3"
+                  }`}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1 text-[11px] text-faint">
+              {/* v2.1.3 (W-4): подсказка объясняет, на что влияет тип */}
+              {ACCOUNT_TYPE_OPTIONS.find((o) => o.value === accountType)?.hint}
+            </p>
           </div>
           <div>
             <label className={LABEL_CLS}>Видимость счёта (T2.4)</label>
@@ -1472,6 +1521,14 @@ export function RecurringDialog({
 
 export async function applyTemplate(t: Template, fallbackAccountId: string | null): Promise<void> {
   const accountId = t.accountId || fallbackAccountId || "";
+  // v2.1.3 (W-1): guard против молчаливой битой записи — Transaction.accountId
+  // обязателен по схеме v2 (непустая ссылка), а saveTransaction пустой accountId
+  // расхода/дохода не валидирует. Раньше шторка «По шаблону» проверяла это
+  // до вызова только у себя — применённый из другого места шаблон без счёта
+  // сохранял операцию с accountId="".
+  if (!accountId) {
+    throw new Error("У шаблона не указан счёт — выберите счёт в фильтре счетов или укажите счёт в шаблоне");
+  }
   let currency = t.currency;
   let toAmountMinor: number | null = null;
   if (t.type === "transfer") {

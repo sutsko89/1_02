@@ -15,16 +15,16 @@ import { Select } from "@/components/ui";
 import { useBackClose } from "@/domain/back-close";
 import { SwipeRow } from "@/components/swipe-row";
 import { QuickInputSheet } from "@/components/quick-input";
-import { AccountDialog, TransactionDialog } from "@/components/dialogs";
+import { AccountDialog, TransactionDialog, applyTemplate } from "@/components/dialogs";
 import { confirmRequest, toast } from "@/components/feedback";
-import { Account, Category, EnrichedTx, Member, Tag } from "@/types-ui";
+import { Account, Category, EnrichedTx, Member, Tag, Template } from "@/types-ui";
 import { buildCsv } from "@/domain/csv";
 import { saveOrDownload } from "@/domain/bridge";
 import { filterTxByScope } from "@/domain/sync/scope";
 import { ScopeFilter } from "@/db/schema";
 import { fmtMoney, haptic } from "@/domain/preferences";
 import { dayLabel, localIso, todayIso } from "@/domain/format";
-import { analyticsTotals } from "@/domain/analytics";
+import { analyticsTotals, dayGroups } from "@/domain/analytics";
 import { debounceSearch } from "@/domain/search";
 import {
   balancesForAccounts,
@@ -71,7 +71,11 @@ function periodRange(period: Period, customFrom: string, customTo: string): { fr
   return { from: "", to: "" };
 }
 
-type Row = { kind: "header"; date: string; income: number; expense: number } | { kind: "tx"; tx: EnrichedTx };
+// v2.1.3 (W-2): заголовок дня несёт флаги конвертации итогов (mixed —
+// «смешанные валюты», skipped — сколько операций дня без курса).
+type Row =
+  | { kind: "header"; date: string; income: number; expense: number; mixed: boolean; skipped: number }
+  | { kind: "tx"; tx: EnrichedTx };
 
 export interface OperationsPreset {
   dateFrom?: string;
@@ -125,7 +129,7 @@ export function OperationsTab({
   const [templateSheetOpen, setTemplateSheetOpen] = useState(false);
   // v1.6.1: Android Back закрывает открытую шторку до выхода из приложения.
   useBackClose(templateSheetOpen, () => setTemplateSheetOpen(false));
-  const [templates, setTemplates] = useState<Array<{ id: string; categoryName: string; description: string; amountMinor: number; currency: string; accountId: string; categoryId: string | null; type: "income" | "expense" | "transfer" }>>([]);
+  const [templates, setTemplates] = useState<Array<Template & { categoryName: string }>>([]);
   const [accOpen, setAccOpen] = useState(false);
   const [accEditing, setAccEditing] = useState<Account | null>(null);
   const [baseCurrency, setBaseCurrency] = useState("RUB");
@@ -247,24 +251,27 @@ export function OperationsTab({
     return { income: t.income, expense: t.expense, fees: t.fees, balance: t.income - t.expenseTotal, skipped: t.skippedWithoutRate };
   }, [visibleTxs, baseCurrency, rates]);
 
-  const groups = useMemo(() => {
-    const byDate = new Map<string, { income: number; expense: number; items: EnrichedTx[] }>();
-    for (const t of visibleTxs) {
-      const g = byDate.get(t.date) ?? { income: 0, expense: 0, items: [] };
-      if (t.type === "income") g.income += t.amountMinor;
-      else if (t.type === "expense") g.expense += t.amountMinor;
-      g.items.push(t);
-      byDate.set(t.date, g);
-    }
-    return Array.from(byDate.entries()).sort((a, b) => (a[0] < b[0] ? 1 : -1));
-  }, [visibleTxs]);
+  // Лента: группировка по датам.
+  // v2.1.3 (W-2): итоги дня — в ТЕКУЩЕЙ базовой валюте через dayGroups
+  // (txAmountInBase → pickRate, единые инварианты со сводкой периода и
+  // «Статистикой»): раньше заголовок дня складывал amountMinor в СВОИХ
+  // валютах операций (10 USD + 500 RUB = 510 «безымянных единиц»). Без курса
+  // операция пропускается из итога с подсчётом; mixed — в дне несколько валют.
+  const groups = useMemo(() => dayGroups(visibleTxs, baseCurrency, rates), [visibleTxs, baseCurrency, rates]);
 
   // Плоский список строк для виртуализации (> 300 записей, T1.6.5).
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = [];
-    for (const [date, group] of groups) {
-      out.push({ kind: "header", date, income: group.income, expense: group.expense });
-      for (const tx of group.items) out.push({ kind: "tx", tx });
+    for (const g of groups) {
+      out.push({
+        kind: "header",
+        date: g.date,
+        income: g.income,
+        expense: g.expense,
+        mixed: g.mixedCurrencies,
+        skipped: g.skippedWithoutRate,
+      });
+      for (const tx of g.items) out.push({ kind: "tx", tx });
     }
     return out;
   }, [groups]);
@@ -380,6 +387,21 @@ export function OperationsTab({
       await load();
       toast("Скопировано на сегодня", "success");
     })();
+  }
+
+  // v2.1.3 (W-2): правая часть заголовка дня — итоги в базовой валюте + пометки.
+  // mixed: в дне несколько валют — пользователь должен видеть, что итог
+  // конвертирован; skipped: N операций дня без курса (в итог не вошли).
+  function renderDayTotals(income: number, expense: number, mixed: boolean, skipped: number): ReactNode {
+    return (
+      <p className="text-xs text-faint tabular-nums">
+        {income > 0 && <span className="text-emerald-600">+{fmtMoney(income, baseCurrency)}</span>}
+        {income > 0 && expense > 0 && " · "}
+        {expense > 0 && <span className="text-red-500">−{fmtMoney(expense, baseCurrency)}</span>}
+        {mixed && <span className="ml-1 font-medium text-amber-600 dark:text-amber-400">· смешанные валюты</span>}
+        {skipped > 0 && <span className="ml-1">· {skipped} без курса</span>}
+      </p>
+    );
   }
 
   function renderTx(t: EnrichedTx): ReactNode {
@@ -667,15 +689,12 @@ export function OperationsTab({
             const cats = await listCategories({ activeOnly: false });
             const catName = new Map(cats.map((c) => [c.id, c.name]));
             setTemplates(
+              // v2.1.3 (W-1): храним полный Template (вместе с toAccountId) —
+              // раньше при применении шаблона перевода из шторки терялся счёт
+              // зачисления (toAccountId: null в inline-saveTransaction).
               templatesFull.map((t) => ({
-                id: t.id,
+                ...t,
                 categoryName: t.categoryId ? catName.get(t.categoryId) ?? "" : "",
-                description: t.description,
-                amountMinor: t.amountMinor,
-                currency: t.currency,
-                accountId: t.accountId,
-                categoryId: t.categoryId,
-                type: t.type,
               })),
             );
             setTemplateSheetOpen(true);
@@ -715,11 +734,7 @@ export function OperationsTab({
                   {row.kind === "header" ? (
                     <div className="flex items-center justify-between bg-bg px-1 py-1.5">
                       <p className="text-xs font-semibold text-muted">{dayLabel(row.date)}</p>
-                      <p className="text-xs text-faint tabular-nums">
-                        {row.income > 0 && <span className="text-emerald-600">+{fmtMoney(row.income, baseCurrency)}</span>}
-                        {row.income > 0 && row.expense > 0 && " · "}
-                        {row.expense > 0 && <span className="text-red-500">−{fmtMoney(row.expense, baseCurrency)}</span>}
-                      </p>
+                      {renderDayTotals(row.income, row.expense, row.mixed, row.skipped)}
                     </div>
                   ) : (
                     <div className="pb-2">
@@ -739,20 +754,14 @@ export function OperationsTab({
       ) : (
         <div className="space-y-3">
           {groups.length === 0 && <p className="py-8 text-center text-sm text-faint">Операций не найдено</p>}
-          {groups.map(([date, group]) => (
-            <div key={date}>
+          {groups.map((g) => (
+            <div key={g.date}>
               <div className="mb-1.5 flex items-center justify-between px-1">
-                <p className="text-xs font-semibold text-muted">{dayLabel(date)}</p>
-                <p className="text-xs text-faint tabular-nums">
-                  {group.income > 0 && (
-                    <span className="text-emerald-600">+{fmtMoney(group.income, baseCurrency)}</span>
-                  )}
-                  {group.income > 0 && group.expense > 0 && " · "}
-                  {group.expense > 0 && <span className="text-red-500">−{fmtMoney(group.expense, baseCurrency)}</span>}
-                </p>
+                <p className="text-xs font-semibold text-muted">{dayLabel(g.date)}</p>
+                {renderDayTotals(g.income, g.expense, g.mixedCurrencies, g.skippedWithoutRate)}
               </div>
               <div className="space-y-2">
-                {group.items.map((t) => (
+                {g.items.map((t) => (
                   <SwipeRow
                     key={t.id}
                     onSwipeLeft={() => swipeDelete(t)}
@@ -784,27 +793,22 @@ export function OperationsTab({
                     key={t.id}
                     onClick={() =>
                       void (async () => {
-                        // v1.5.1: accountId обязателен по схеме — шаблон без счёта
-                        // при фильтре «Все счета» больше не создаёт операцию с
-                        // пустым accountId (молчаливая битая запись).
-                        const accountId = t.accountId || (accountFilter !== "all" ? accountFilter : "");
-                        if (!accountId) {
-                          toast("У шаблона не указан счёт — выберите счёт в фильтре или откройте операцию вручную", "error", 4500);
-                          return;
+                        // v2.1.3 (W-1): единый путь через applyTemplate (dialogs.tsx)
+                        // вместо inline-копии с багами: счёт берётся из шаблона или
+                        // фильтра счетов (без него — ЯВНАЯ ошибка, не битая запись с
+                        // пустым accountId); переводы сохраняют toAccountId;
+                        // кросс-валютные конвертируются по курсу, а при отсутствии
+                        // курса — ЯВНАЯ ошибка, не молчаливая 1:1. try/catch + toast —
+                        // сбой больше не остаётся необработанным rejection.
+                        try {
+                          await applyTemplate(t, accountFilter !== "all" ? accountFilter : null);
+                          haptic();
+                          setTemplateSheetOpen(false);
+                          await load();
+                          toast("Операция создана по шаблону", "success");
+                        } catch (e) {
+                          toast(e instanceof Error ? e.message : "Не удалось применить шаблон", "error", 5000);
                         }
-                        const { saveTransaction } = await import("@/db/repo");
-                        await saveTransaction({
-                          type: t.type,
-                          amountMinor: t.amountMinor,
-                          currency: t.currency,
-                          accountId,
-                          toAccountId: null,
-                          categoryId: t.categoryId,
-                          date: todayIso(),
-                          description: t.description,
-                        });
-                        setTemplateSheetOpen(false);
-                        await load();
                       })()
                     }
                     className="flex w-full items-center justify-between rounded-lg bg-surface-2 px-3 py-3 text-left active:bg-surface-3"

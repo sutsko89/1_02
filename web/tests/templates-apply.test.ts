@@ -100,3 +100,38 @@ describe("v2.1.2 (P1-08) — applyTemplate: переводы", () => {
     expect(txs[0].toAccountId).toBe(r2.id);
   });
 });
+
+// ---------------------------------------------------------------------------
+// v2.1.3 (W-1): шторка «По шаблону» в «Операциях» применяет шаблоны строго
+// через applyTemplate. Контракты: шаблон расхода/дохода без счёта (и без
+// фолбэка из фильтра) — ЯВНАЯ ошибка вместо молчаливой битой записи с
+// пустым accountId (saveTransaction пустой accountId не валидирует);
+// фолбэк-счёт из фильтра используется, если у шаблона счёта нет.
+// ---------------------------------------------------------------------------
+describe("v2.1.3 (W-1) — applyTemplate: счёт обязателен, фолбэк фильтра", () => {
+  it("расход без счёта (fallback null) — ЯВНАЯ ошибка, записи не создаёт", async () => {
+    await saveAccount({ name: "Карта", type: "debit", currency: "RUB" });
+    await expect(
+      applyTemplate(tpl({ type: "expense", currency: "RUB", amountMinor: 25000, accountId: "" }), null),
+    ).rejects.toThrow(/У шаблона не указан счёт/);
+    expect(await savedTxs()).toHaveLength(0);
+  });
+
+  it("расход без счёта в шаблоне — берётся фолбэк-счёт из фильтра", async () => {
+    const card = await saveAccount({ name: "Карта", type: "debit", currency: "RUB" });
+    await applyTemplate(tpl({ type: "expense", currency: "RUB", amountMinor: 25000, accountId: "" }), card.id);
+    const txs = await savedTxs();
+    expect(txs).toHaveLength(1);
+    expect(txs[0].accountId).toBe(card.id);
+    expect(txs[0].type).toBe("expense");
+  });
+
+  it("счёт шаблона приоритетнее фолбэка фильтра", async () => {
+    const tplAcc = await saveAccount({ name: "Счёт шаблона", type: "cash", currency: "RUB" });
+    const filterAcc = await saveAccount({ name: "Счёт фильтра", type: "debit", currency: "RUB" });
+    await applyTemplate(tpl({ type: "expense", currency: "RUB", amountMinor: 25000, accountId: tplAcc.id }), filterAcc.id);
+    const txs = await savedTxs();
+    expect(txs).toHaveLength(1);
+    expect(txs[0].accountId).toBe(tplAcc.id);
+  });
+});
